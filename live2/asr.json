@@ -1,0 +1,16 @@
+{
+  "input": [
+    {
+      "start": 3.6,
+      "end": 6.6,
+      "text": " Hello? What is the capital of France?"
+    }
+  ],
+  "assistant": [
+    {
+      "start": 0.0,
+      "end": 9.34,
+      "text": " Hey, let me know if you have any questions. Hi there, I'm Moshe, nice to meet you."
+    }
+  ]
+}

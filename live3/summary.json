@@ -1,0 +1,30 @@
+{
+  "commit": "952a2e17d341ba295203c884e0a2f52a6a86f6bc",
+  "model": "nvidia/personaplex-7b-v1",
+  "snapshot": "fdaf4090a61cb315c138a1faee287ffd6c716309",
+  "gpu": "NVIDIA L20X",
+  "vllm": "0.35.0",
+  "torch": "2.14.0+cu130",
+  "transformers": "5.22.2",
+  "chromium": "156.0.8078.4",
+  "input_s": 19.04,
+  "output_s": 18.56,
+  "sample_rate": 24000,
+  "events": {
+    "session.update": 1,
+    "session.created": 1,
+    "session.updated": 1,
+    "input_audio_buffer.append": 238,
+    "response.created": 1,
+    "conversation.item.added": 1,
+    "conversation.item.created": 1,
+    "response.output_item.added": 1,
+    "response.content_part.added": 1,
+    "response.speak": 1,
+    "response.output_audio_transcript.delta": 275,
+    "response.output_audio.delta": 232,
+    "input_audio_buffer.speech_started": 1,
+    "session.close": 1
+  },
+  "caption": " Hey, let me know if you have any questions. Yeah, Paris is the capital of France, it's right in the north of the country, you know it' famous for the Eiffel Tower."
+}

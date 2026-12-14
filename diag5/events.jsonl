@@ -1,0 +1,742 @@
+{"ms": 294, "direction": "client", "type": "session.update", "session": {"model": "nvidia/personaplex-7b-v1", "modalities": ["audio", "text"], "input_audio_format": "pcm_f32le", "output_audio_format": "pcm16", "sample_rate_hz": 24000, "voice": "NATF2.pt", "instructions": "You are a wise and friendly teacher. Answer questions or provide advice in a clear and engaging way.", "turn_detection": null}}
+{"ms": 1808, "direction": "server", "type": "session.created"}
+{"ms": 2339, "direction": "server", "type": "session.updated"}
+{"ms": 2420, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 0, "format": "pcm_f32le"}
+{"ms": 2500, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 1920, "format": "pcm_f32le"}
+{"ms": 2580, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 3840, "format": "pcm_f32le"}
+{"ms": 2660, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 5760, "format": "pcm_f32le"}
+{"ms": 2740, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 7680, "format": "pcm_f32le"}
+{"ms": 2819, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 9600, "format": "pcm_f32le"}
+{"ms": 2899, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 11520, "format": "pcm_f32le"}
+{"ms": 2980, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 13440, "format": "pcm_f32le"}
+{"ms": 3012, "direction": "server", "type": "response.created", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf"}
+{"ms": 3041, "direction": "server", "type": "conversation.item.added"}
+{"ms": 3041, "direction": "server", "type": "conversation.item.created"}
+{"ms": 3042, "direction": "server", "type": "response.output_item.added", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf"}
+{"ms": 3042, "direction": "server", "type": "response.content_part.added", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf"}
+{"ms": 3042, "direction": "server", "type": "response.speak", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf"}
+{"ms": 3045, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " Hey"}
+{"ms": 3059, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 15360, "format": "pcm_f32le"}
+{"ms": 3105, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 0, "format": "pcm16", "sha256": "6de51b8f6abd8a983938ab86bebe7933f3bdb8f59e25d4379590228232efaf91"}
+{"ms": 3139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 17280, "format": "pcm_f32le"}
+{"ms": 3140, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 3140, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 3220, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 19200, "format": "pcm_f32le"}
+{"ms": 3222, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 1920, "format": "pcm16", "sha256": "e677608adeae919ff3ebef6763755218851cf0a4566f3cac3d323bca423d25ad"}
+{"ms": 3222, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 3299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 21120, "format": "pcm_f32le"}
+{"ms": 3380, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 23040, "format": "pcm_f32le"}
+{"ms": 3460, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 24960, "format": "pcm_f32le"}
+{"ms": 3539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 26880, "format": "pcm_f32le"}
+{"ms": 3541, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 3840, "format": "pcm16", "sha256": "a2185f3fdc225ff02d76ca975a745865effa99794f2b11a06e7734b3d2037603"}
+{"ms": 3541, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 3542, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " let"}
+{"ms": 3621, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 28800, "format": "pcm_f32le"}
+{"ms": 3700, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 30720, "format": "pcm_f32le"}
+{"ms": 3708, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 5760, "format": "pcm16", "sha256": "3613e48ba8823fda5ecb6f4102c9b7ec56def83f90aea4aeffc331ee96e62470"}
+{"ms": 3708, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 3779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 32640, "format": "pcm_f32le"}
+{"ms": 3859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 34560, "format": "pcm_f32le"}
+{"ms": 3939, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 36480, "format": "pcm_f32le"}
+{"ms": 4019, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 38400, "format": "pcm_f32le"}
+{"ms": 4043, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 7680, "format": "pcm16", "sha256": "bf635c2af11a984916ba166f24a5c39b78510ab30e967ed6d2648af8d8d5ed76"}
+{"ms": 4043, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 4043, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " me"}
+{"ms": 4098, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 40320, "format": "pcm_f32le"}
+{"ms": 4132, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 9600, "format": "pcm16", "sha256": "e7af6fa599c4329bbff1faeed1d1fd698e0700ee67e2bc9c46c182ed2bbd01b1"}
+{"ms": 4134, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 4179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 42240, "format": "pcm_f32le"}
+{"ms": 4251, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 11520, "format": "pcm16", "sha256": "6c82089bb5b0e996cd6f70ec0c506f49049a6d1f90f757f6e8d6d01c408f9b9d"}
+{"ms": 4251, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 4251, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " know"}
+{"ms": 4258, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 44160, "format": "pcm_f32le"}
+{"ms": 4339, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 46080, "format": "pcm_f32le"}
+{"ms": 4420, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 48000, "format": "pcm_f32le"}
+{"ms": 4499, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 49920, "format": "pcm_f32le"}
+{"ms": 4579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 51840, "format": "pcm_f32le"}
+{"ms": 4582, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 13440, "format": "pcm16", "sha256": "de80b2d5453e41eb14c629cfe6e8c80aaf2a7a043d317d9d0faa7e9a936483d2"}
+{"ms": 4642, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 4659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 53760, "format": "pcm_f32le"}
+{"ms": 4740, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 55680, "format": "pcm_f32le"}
+{"ms": 4742, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 15360, "format": "pcm16", "sha256": "65b67d86e6c58be4db9cbffb9469ed9cfecfd407cd20c180aa6101cbce4f9859"}
+{"ms": 4783, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 4783, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " if"}
+{"ms": 4820, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 57600, "format": "pcm_f32le"}
+{"ms": 4900, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 59520, "format": "pcm_f32le"}
+{"ms": 4978, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 61440, "format": "pcm_f32le"}
+{"ms": 5005, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 17280, "format": "pcm16", "sha256": "5bc4ce625152f2d81b9da2a11abba8dd2ac79f773257dafb52423471a674f556"}
+{"ms": 5045, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 5060, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 63360, "format": "pcm_f32le"}
+{"ms": 5140, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 65280, "format": "pcm_f32le"}
+{"ms": 5219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 67200, "format": "pcm_f32le"}
+{"ms": 5285, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 19200, "format": "pcm16", "sha256": "45464efd61af1707da5cc9264561126c8fb00d642e9ff8b4745fc93036d9d546"}
+{"ms": 5299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 69120, "format": "pcm_f32le"}
+{"ms": 5299, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 5300, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " you"}
+{"ms": 5300, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 21120, "format": "pcm16", "sha256": "98c2ce2ed8cd9f94a26b81f23ccfdf9f6b5c010f02c3df1cd90ad3728df125e0"}
+{"ms": 5300, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 5301, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " have"}
+{"ms": 5380, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 71040, "format": "pcm_f32le"}
+{"ms": 5459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 72960, "format": "pcm_f32le"}
+{"ms": 5539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 74880, "format": "pcm_f32le"}
+{"ms": 5625, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 76800, "format": "pcm_f32le"}
+{"ms": 5628, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 23040, "format": "pcm16", "sha256": "aa52900bd94084a8676fff03112fdde00e225b4480d7727e7ea111da575bcccf"}
+{"ms": 5628, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 5699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 78720, "format": "pcm_f32le"}
+{"ms": 5777, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 24960, "format": "pcm16", "sha256": "42eadbabba147cfe34cd7c35b819913a0038b14ee5e2462cf97e7d55f309ffab"}
+{"ms": 5777, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 5777, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " any"}
+{"ms": 5778, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 80640, "format": "pcm_f32le"}
+{"ms": 5859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 82560, "format": "pcm_f32le"}
+{"ms": 5938, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 84480, "format": "pcm_f32le"}
+{"ms": 6019, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 86400, "format": "pcm_f32le"}
+{"ms": 6098, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 88320, "format": "pcm_f32le"}
+{"ms": 6179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 90240, "format": "pcm_f32le"}
+{"ms": 6259, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 92160, "format": "pcm_f32le"}
+{"ms": 6340, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 94080, "format": "pcm_f32le"}
+{"ms": 6419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 96000, "format": "pcm_f32le"}
+{"ms": 6498, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 97920, "format": "pcm_f32le"}
+{"ms": 6579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 99840, "format": "pcm_f32le"}
+{"ms": 6659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 101760, "format": "pcm_f32le"}
+{"ms": 6739, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 103680, "format": "pcm_f32le"}
+{"ms": 6743, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 26880, "format": "pcm16", "sha256": "bb07caccc5d16a2863ff0f5d1d7c5d2c073bf4ef8e021b2d75304fe5fa67668d"}
+{"ms": 6783, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 6783, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 28800, "format": "pcm16", "sha256": "969534daca8a3216cfe514f4bc783b154f15f6c1eecc83802c239e420ca57c0c"}
+{"ms": 6784, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 6784, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " questions"}
+{"ms": 6818, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 105600, "format": "pcm_f32le"}
+{"ms": 6898, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 107520, "format": "pcm_f32le"}
+{"ms": 6979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 109440, "format": "pcm_f32le"}
+{"ms": 7059, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 111360, "format": "pcm_f32le"}
+{"ms": 7139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 113280, "format": "pcm_f32le"}
+{"ms": 7219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 115200, "format": "pcm_f32le"}
+{"ms": 7299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 117120, "format": "pcm_f32le"}
+{"ms": 7379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 119040, "format": "pcm_f32le"}
+{"ms": 7459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 120960, "format": "pcm_f32le"}
+{"ms": 7539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 122880, "format": "pcm_f32le"}
+{"ms": 7618, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 124800, "format": "pcm_f32le"}
+{"ms": 7699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 126720, "format": "pcm_f32le"}
+{"ms": 7779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 128640, "format": "pcm_f32le"}
+{"ms": 7859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 130560, "format": "pcm_f32le"}
+{"ms": 7940, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 132480, "format": "pcm_f32le"}
+{"ms": 8019, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 134400, "format": "pcm_f32le"}
+{"ms": 8099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 136320, "format": "pcm_f32le"}
+{"ms": 8179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 138240, "format": "pcm_f32le"}
+{"ms": 8258, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 140160, "format": "pcm_f32le"}
+{"ms": 8339, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 142080, "format": "pcm_f32le"}
+{"ms": 8419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 144000, "format": "pcm_f32le"}
+{"ms": 8499, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 145920, "format": "pcm_f32le"}
+{"ms": 8579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 147840, "format": "pcm_f32le"}
+{"ms": 8659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 149760, "format": "pcm_f32le"}
+{"ms": 8719, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 30720, "format": "pcm16", "sha256": "a9329cc724ec2dd48bb5b3516c1b655a72c75ea33ea05f69f89d554f2cab990b"}
+{"ms": 8739, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 151680, "format": "pcm_f32le"}
+{"ms": 8740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 8740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "."}
+{"ms": 8741, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 32640, "format": "pcm16", "sha256": "86753591eca09eb9ffc744b5c6cba8abae6161681d5b689897bfca32d3df6275"}
+{"ms": 8742, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 8819, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 153600, "format": "pcm_f32le"}
+{"ms": 8899, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 155520, "format": "pcm_f32le"}
+{"ms": 8979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 157440, "format": "pcm_f32le"}
+{"ms": 9060, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 159360, "format": "pcm_f32le"}
+{"ms": 9139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 161280, "format": "pcm_f32le"}
+{"ms": 9213, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 34560, "format": "pcm16", "sha256": "5db3d0c922e39e4e0b038ce69d33eaf0a0a33c38efbb79ec17f864956cb41046"}
+{"ms": 9213, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 9219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 163200, "format": "pcm_f32le"}
+{"ms": 9299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 165120, "format": "pcm_f32le"}
+{"ms": 9379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 167040, "format": "pcm_f32le"}
+{"ms": 9459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 168960, "format": "pcm_f32le"}
+{"ms": 9539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 170880, "format": "pcm_f32le"}
+{"ms": 9618, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 172800, "format": "pcm_f32le"}
+{"ms": 9699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 174720, "format": "pcm_f32le"}
+{"ms": 9751, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 36480, "format": "pcm16", "sha256": "3a379a07853f2a837837a48f2d1862055429a4a43cc5866f50b67856c9b7335c"}
+{"ms": 9780, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 176640, "format": "pcm_f32le"}
+{"ms": 9781, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 9782, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 38400, "format": "pcm16", "sha256": "66049d342e4127620bd2b56c7957114ed4ec2fd6a9d3f5810c17b74e1797995e"}
+{"ms": 9783, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 9859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 178560, "format": "pcm_f32le"}
+{"ms": 9939, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 180480, "format": "pcm_f32le"}
+{"ms": 10020, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 182400, "format": "pcm_f32le"}
+{"ms": 10099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 184320, "format": "pcm_f32le"}
+{"ms": 10179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 186240, "format": "pcm_f32le"}
+{"ms": 10242, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 40320, "format": "pcm16", "sha256": "0fe0290ed3b2e674dfff244fbe51c2961ed4298bc922d19b3bcdd55250d3d590"}
+{"ms": 10242, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 10243, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 42240, "format": "pcm16", "sha256": "a2c9207995717b1d51740282891d451730d6d8468df4370a6e6a0c71dfb504c0"}
+{"ms": 10244, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 10245, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 44160, "format": "pcm16", "sha256": "01dd65e10d2ff7302aed0ac36375929199df765a5170b89b130ed6b46e2d38d2"}
+{"ms": 10245, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 10259, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 188160, "format": "pcm_f32le"}
+{"ms": 10339, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 190080, "format": "pcm_f32le"}
+{"ms": 10419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 192000, "format": "pcm_f32le"}
+{"ms": 10499, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 193920, "format": "pcm_f32le"}
+{"ms": 10579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 195840, "format": "pcm_f32le"}
+{"ms": 10659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 197760, "format": "pcm_f32le"}
+{"ms": 10721, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 46080, "format": "pcm16", "sha256": "a9ba72bcc160f7042effd0c620b40ba250841074a9e1f2973c8cde6beb08dff4"}
+{"ms": 10738, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 199680, "format": "pcm_f32le"}
+{"ms": 10739, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 10740, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 48000, "format": "pcm16", "sha256": "0c1ea6f87bb5f9aa215ce9ab61399821b4e624e606caef0759b9893db34df829"}
+{"ms": 10740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 10819, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 201600, "format": "pcm_f32le"}
+{"ms": 10899, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 203520, "format": "pcm_f32le"}
+{"ms": 10979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 205440, "format": "pcm_f32le"}
+{"ms": 11059, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 207360, "format": "pcm_f32le"}
+{"ms": 11138, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 209280, "format": "pcm_f32le"}
+{"ms": 11196, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 49920, "format": "pcm16", "sha256": "486afa049edee31d4ce58a6437e53029509153b3791375f74008c19d1e2072b4"}
+{"ms": 11196, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11196, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 51840, "format": "pcm16", "sha256": "7fd1144a6753ac92e7dfbe01f8dfe57d32379bde4db5b55f027cb14118fab65f"}
+{"ms": 11197, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11197, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 53760, "format": "pcm16", "sha256": "909fc168b15fbb9390de8f43bd2a946b7afbc23ce6941de3f187090af21eb6d6"}
+{"ms": 11197, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11198, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 55680, "format": "pcm16", "sha256": "1af46e32c56dd75c6abd36ac47609c2eb4db68db8df51863580a9e2f3ebd2a0b"}
+{"ms": 11198, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11198, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 57600, "format": "pcm16", "sha256": "69c8c450ae0569e1ff983ff0b48f0f531ff047e51513c08a7e4ee22fdcc5076b"}
+{"ms": 11219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 211200, "format": "pcm_f32le"}
+{"ms": 11244, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11285, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 59520, "format": "pcm16", "sha256": "6f737a8ef18973e9f3c5e289bf179c210b6f8cf6465b141b2b88de260661f785"}
+{"ms": 11286, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11286, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 61440, "format": "pcm16", "sha256": "29ef0a48190a88af1c65c1ff65d6975573a3acb9c6bbb5de45cf18a4de227efe"}
+{"ms": 11287, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11287, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 63360, "format": "pcm16", "sha256": "8494d7c81224f3b113d461c0f21718c5d5e0b3ca7bdf7237de7a4b1ba9f68128"}
+{"ms": 11288, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11289, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 65280, "format": "pcm16", "sha256": "0b03ffb50982f0afc692152d0df093c991b7373e06e99916cd0d14e8b303dfe2"}
+{"ms": 11289, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11290, "direction": "server", "type": "input_audio_buffer.speech_started"}
+{"ms": 11299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 213120, "format": "pcm_f32le"}
+{"ms": 11379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 215040, "format": "pcm_f32le"}
+{"ms": 11460, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 216960, "format": "pcm_f32le"}
+{"ms": 11540, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 218880, "format": "pcm_f32le"}
+{"ms": 11620, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 220800, "format": "pcm_f32le"}
+{"ms": 11685, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 67200, "format": "pcm16", "sha256": "743719ab26eb16ef088d1f4e8c4517801a540976ef3b43a3244d3ab12b4213ea"}
+{"ms": 11698, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 222720, "format": "pcm_f32le"}
+{"ms": 11699, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11700, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 69120, "format": "pcm16", "sha256": "5d15090fea207824b20e4111f1cd12ad6d62a1e5d79a77024e9c6ce59afccf6f"}
+{"ms": 11700, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11701, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 71040, "format": "pcm16", "sha256": "7e72a5426c2537735190555e40e3bda27e2a624fb17bfe2aed99a9c390c5864b"}
+{"ms": 11702, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11702, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 72960, "format": "pcm16", "sha256": "540a299d1588318884a7ea4a744e38be764c4e5de4654a94cfb90839d82e93ea"}
+{"ms": 11702, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11703, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 74880, "format": "pcm16", "sha256": "0dc0b6a8ee92ae1d94d29d462b91dfa92014e4eb3722d3efedf36680321e248e"}
+{"ms": 11703, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11704, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 76800, "format": "pcm16", "sha256": "a956f0793157cbffcf98b0cc81b9bf04fecf703a9f20f95a17efca50d1e583c1"}
+{"ms": 11704, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11705, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 78720, "format": "pcm16", "sha256": "f4ce58b830ebc2fe26ee49584b12d777ec70587600ae49ef2018034681ed6afc"}
+{"ms": 11705, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11705, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 80640, "format": "pcm16", "sha256": "253f5867b64174c41e5511961a0a08020d7582925e7903e69edb3a723cfb15f6"}
+{"ms": 11706, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11706, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 82560, "format": "pcm16", "sha256": "62395e4aebaaa52ded0fc913bb70f7ebeedc39742ba50e283405d75d824ae836"}
+{"ms": 11740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11741, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 84480, "format": "pcm16", "sha256": "220133c09f653638fae17b01f43a940359a1e69451227c06fdf82e6107526cb3"}
+{"ms": 11742, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11742, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 86400, "format": "pcm16", "sha256": "99b682cdfecc9856faf5e6d8db0209a7a6e5f90d74ec05c9fc8da5f3ec19c8b1"}
+{"ms": 11743, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11744, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 88320, "format": "pcm16", "sha256": "0813a66a9c2f523b3b14dd9ba23f68494cb1fd979ebc4c23fc3b7a6fd8a57a45"}
+{"ms": 11744, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11744, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 90240, "format": "pcm16", "sha256": "c78b3ea94d2cb49ebb64fa95a61185c30f60f813fc88415811767b2ea1035fd1"}
+{"ms": 11745, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11745, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 92160, "format": "pcm16", "sha256": "f232fa253d9e63bd3ad12f80f5569fd5a24eebb7b15ac671ec2650f230509860"}
+{"ms": 11746, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 11746, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 94080, "format": "pcm16", "sha256": "bc1dafa153907039f767c3a11bbe0f1f1329ed130f5ef0473c9454e9e89a7bd1"}
+{"ms": 11779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 224640, "format": "pcm_f32le"}
+{"ms": 11859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 226560, "format": "pcm_f32le"}
+{"ms": 11941, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 228480, "format": "pcm_f32le"}
+{"ms": 12019, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 230400, "format": "pcm_f32le"}
+{"ms": 12099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 232320, "format": "pcm_f32le"}
+{"ms": 12166, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12166, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 96000, "format": "pcm16", "sha256": "e2ccf4b06e783f7527b57ebae7062a33981bb28277a0ed0c850304213073b88c"}
+{"ms": 12166, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12167, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 97920, "format": "pcm16", "sha256": "6dc8505950ab408d724122462ac1025583416c8ff34423c149818299c1e62095"}
+{"ms": 12167, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12168, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 99840, "format": "pcm16", "sha256": "421c9344869083d8155dcf7a9734b0238f74c580af74a4a7b093a7b90cf41c5f"}
+{"ms": 12168, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12168, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 101760, "format": "pcm16", "sha256": "ce062dd1b13953123e7ba3b9e8b1ec3e8d347d813990438613c1779f9b84bae5"}
+{"ms": 12169, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12169, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 103680, "format": "pcm16", "sha256": "b30147187f5f5a2b13cb9e92790fededc82c89b7d46be1c1279b84b9a3adcdbf"}
+{"ms": 12174, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12175, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 105600, "format": "pcm16", "sha256": "f7ac6894d2e10b1ff80b396216a55be957bdc70a46a9237c8303c7be6295250a"}
+{"ms": 12175, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12176, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 107520, "format": "pcm16", "sha256": "89b2827d8d3e500a5a829bf4ff0a0645c362464edda17934152aff14085d6d41"}
+{"ms": 12176, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12177, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 109440, "format": "pcm16", "sha256": "ef1aaebc757af8fb46aac2b2315c6849653e4fff2f01ca25f725d6722861a214"}
+{"ms": 12177, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12177, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 111360, "format": "pcm16", "sha256": "2aab0f8ffdda5802845ee3dbd7c4bb5f8db4764c067212fe4f349c661a51564e"}
+{"ms": 12178, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12178, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 113280, "format": "pcm16", "sha256": "73b9a7cd1d914ede4f1b71521d6fc82e03a9e3b0f683cbce24377a5785ee2c3d"}
+{"ms": 12178, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12179, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 115200, "format": "pcm16", "sha256": "112508778aaa59c0c526fe631fa58d8e398d165b8270755cac10bc780550bc97"}
+{"ms": 12179, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12180, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 117120, "format": "pcm16", "sha256": "8f5198be6b1baf87718cd697f45712282ca7a69e8ac82432c5b084009ddd35f6"}
+{"ms": 12180, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12181, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 234240, "format": "pcm_f32le"}
+{"ms": 12207, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 119040, "format": "pcm16", "sha256": "b8536abbe92aa655b2f8590733b4d6df82106643ae146aee87c0c244343cb739"}
+{"ms": 12250, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12250, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 120960, "format": "pcm16", "sha256": "88f9326d6312df5068fc45d9c504cb441adc30ca4ea277a0e0564b2a26ae5ca9"}
+{"ms": 12251, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12251, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 122880, "format": "pcm16", "sha256": "39eb32e146c92c83bbc6b5cb5fbfc535dbd8906649d6004bf6e774dfadb50643"}
+{"ms": 12252, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12252, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " Yeah"}
+{"ms": 12253, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 124800, "format": "pcm16", "sha256": "0557f6f35de25fb309ca1e1bd365d5894d76b9f82b1d9ea3abb037df51098b63"}
+{"ms": 12253, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12254, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 12254, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 126720, "format": "pcm16", "sha256": "ff3adb77a537f49653b79c52d81b849e362053b73a652d6faf1c01facc2f15e2"}
+{"ms": 12255, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12258, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 236160, "format": "pcm_f32le"}
+{"ms": 12340, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 238080, "format": "pcm_f32le"}
+{"ms": 12419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 240000, "format": "pcm_f32le"}
+{"ms": 12499, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 241920, "format": "pcm_f32le"}
+{"ms": 12580, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 243840, "format": "pcm_f32le"}
+{"ms": 12647, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 128640, "format": "pcm16", "sha256": "975c416f86c427298bdbfff0b3ddb323ddc793c5f45a1b301b38f3d27d2fb366"}
+{"ms": 12658, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 245760, "format": "pcm_f32le"}
+{"ms": 12659, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12659, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " you"}
+{"ms": 12660, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 130560, "format": "pcm16", "sha256": "50f64e3020d79f5f225100ac41610ab88c2dd0e2fe0cde69669463c3a1e73572"}
+{"ms": 12661, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12661, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 132480, "format": "pcm16", "sha256": "bd5d73c07c5939645c7ed7b4556a415d946a1d89f1666859cb47056bd1fbe1a4"}
+{"ms": 12662, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12662, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " can"}
+{"ms": 12663, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 134400, "format": "pcm16", "sha256": "7aaf604787be796ba4537ce9de724e9cee18f93a2872a411167635ee611aed97"}
+{"ms": 12664, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12665, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 136320, "format": "pcm16", "sha256": "ef412f2baa661897a15ac3ec58819b8869b263818e58a114fff5f85ef2873b53"}
+{"ms": 12700, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12700, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " start"}
+{"ms": 12739, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 247680, "format": "pcm_f32le"}
+{"ms": 12749, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 138240, "format": "pcm16", "sha256": "19425492ec2ac0478f40bc7f6faf1fae153123fa3dc14217009d0a2c95ba04ce"}
+{"ms": 12749, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 12819, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 249600, "format": "pcm_f32le"}
+{"ms": 12900, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 251520, "format": "pcm_f32le"}
+{"ms": 12979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 253440, "format": "pcm_f32le"}
+{"ms": 13059, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 255360, "format": "pcm_f32le"}
+{"ms": 13134, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 140160, "format": "pcm16", "sha256": "e7644a564e7307d8fe7f98fcaa9a8debf1e01fe926e27759bcf0a81a3bd31494"}
+{"ms": 13134, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13134, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 142080, "format": "pcm16", "sha256": "a49b069c364c6de1a736f008c0fdee62e75e2d9c41ed670cfbc82e47f4485ad4"}
+{"ms": 13135, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13135, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " a"}
+{"ms": 13138, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 257280, "format": "pcm_f32le"}
+{"ms": 13142, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 144000, "format": "pcm16", "sha256": "10d455b320f8363444a7088a33a9065a62a232b3e1bc78311fa4646562e90eae"}
+{"ms": 13182, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13183, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " simple"}
+{"ms": 13185, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 145920, "format": "pcm16", "sha256": "73ef654deb7b8ea87a2e655c1b8c8bac34a0f84c22f118a7ddad2a82a506a05e"}
+{"ms": 13186, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13188, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 147840, "format": "pcm16", "sha256": "b4f5682ca84199a315cc09b9d13dd5aefa6021a3153be7eb83bd9bac228ee9ff"}
+{"ms": 13189, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13190, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 149760, "format": "pcm16", "sha256": "7eeeee0a4d826a2561c74483ceeeeeaa5b4861ca6ea23fdf388e73379ca953b5"}
+{"ms": 13190, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13192, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 151680, "format": "pcm16", "sha256": "4f854b7803e6614d923204c19d9b77496a668a637450f3b4610560021698a59d"}
+{"ms": 13193, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13194, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " garden"}
+{"ms": 13219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 259200, "format": "pcm_f32le"}
+{"ms": 13244, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 153600, "format": "pcm16", "sha256": "49f63d89c37b2ced1b647727fd940843ab4e84b270ca18b869efb09cda12f1e6"}
+{"ms": 13284, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13284, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 13285, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 155520, "format": "pcm16", "sha256": "2030f64d3e0eacdbce4dfa6edcfdb8525f8510d095b72b812492f532589f2284"}
+{"ms": 13286, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 261120, "format": "pcm_f32le"}
+{"ms": 13379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 263040, "format": "pcm_f32le"}
+{"ms": 13458, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 264960, "format": "pcm_f32le"}
+{"ms": 13539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 266880, "format": "pcm_f32le"}
+{"ms": 13619, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 268800, "format": "pcm_f32le"}
+{"ms": 13645, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 157440, "format": "pcm16", "sha256": "fdd78fcb913c7cb52a312773e841ec3849500472c26999a2a2ac06296e5edcaf"}
+{"ms": 13687, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13689, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 159360, "format": "pcm16", "sha256": "012eee481d96971e165c935cc3cd46d177142acc86ac9efd0800b4dee3b01154"}
+{"ms": 13690, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13691, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 161280, "format": "pcm16", "sha256": "37bac2205fda92524a676d1f81d55538ee7a97e183fd60c430444f9cf2c1ba22"}
+{"ms": 13691, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13692, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 163200, "format": "pcm16", "sha256": "1252911ec77995a1cf1be3211c5932264ff642bf5e32b288252b34c39cad401f"}
+{"ms": 13692, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13693, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 165120, "format": "pcm16", "sha256": "149bd3ba28f0c8d29502ad5c2a171863e3c1ca82a2eb7ba173a7910ba7d43529"}
+{"ms": 13693, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13694, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " plant"}
+{"ms": 13694, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 167040, "format": "pcm16", "sha256": "6cbeadb047c2d59b3781b7d502193b97c530437398a0c2195b68f70cbbbf7eca"}
+{"ms": 13695, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13696, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 168960, "format": "pcm16", "sha256": "6858935900820523bca37a498d80feebea33803c3c9858c308b2488364d860d9"}
+{"ms": 13696, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13697, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 170880, "format": "pcm16", "sha256": "31d0ba53f205a31b89add78baccfa43f2815a68bff8a4fbcf44b9fe477eb12fc"}
+{"ms": 13697, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13698, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " some"}
+{"ms": 13699, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 172800, "format": "pcm16", "sha256": "8d5433d3d0c0f6df8b1b9fc78addeb9106364b5aef96b883b35ec7b1ac18adaa"}
+{"ms": 13699, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13724, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 174720, "format": "pcm16", "sha256": "31c3f45f53c34869f1faf7857cf822908b1dfb44d1800147d328f4cebef61d53"}
+{"ms": 13724, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13724, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " herbs"}
+{"ms": 13780, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 270720, "format": "pcm_f32le"}
+{"ms": 13780, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 272640, "format": "pcm_f32le"}
+{"ms": 13785, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 176640, "format": "pcm16", "sha256": "503e1bbfb55af6ceb1fcd4dfc6d57e170c852376bd85fc1f23a63273ae3fa1d2"}
+{"ms": 13786, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 13859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 274560, "format": "pcm_f32le"}
+{"ms": 13939, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 276480, "format": "pcm_f32le"}
+{"ms": 14021, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 278400, "format": "pcm_f32le"}
+{"ms": 14100, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 280320, "format": "pcm_f32le"}
+{"ms": 14133, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 178560, "format": "pcm16", "sha256": "0f5fb3a273b6944f8d3aafa0ea38f73dbdff3f11da4835df3aa5797e72fdfbbe"}
+{"ms": 14135, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14136, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 180480, "format": "pcm16", "sha256": "8a03b2bcd20496a5c84e0c76945e55567572f1c940e50d7fc79b4c7228f3621d"}
+{"ms": 14137, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14140, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 182400, "format": "pcm16", "sha256": "dc14def9c37cb97f51e7df7bf5775a365a3b78a70d2b633192896167c5577f83"}
+{"ms": 14141, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14144, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 184320, "format": "pcm16", "sha256": "ed1be82d2a41825cd94c6b81289adf65bdcb6ce0fcd1ed97b8c943c4f4f88691"}
+{"ms": 14144, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14145, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " like"}
+{"ms": 14146, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 186240, "format": "pcm16", "sha256": "33e29f278f69222b0cc8346d5312d296dfbd77ee396751e18a1543854c872b3e"}
+{"ms": 14146, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14147, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 188160, "format": "pcm16", "sha256": "2c5787bd37c6f5d0868d2a7fef9a0ec63b9c644cd2b01543768508f782b509f7"}
+{"ms": 14147, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14148, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " basil"}
+{"ms": 14149, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 190080, "format": "pcm16", "sha256": "318dd9ec52ae523cd15ab89cbf578263e4746844473daacd3d2255583f0c366d"}
+{"ms": 14149, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14150, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 14150, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 192000, "format": "pcm16", "sha256": "8f6260fa41f61e7f1b1785e9d5d2433bc4c449c75a64a35d185d21a19f8b83a7"}
+{"ms": 14151, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14151, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 193920, "format": "pcm16", "sha256": "4127fa5b30ab3e6486724473566f7b5b21a17bcbe2e910621678b30c3d352c0e"}
+{"ms": 14152, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14153, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 195840, "format": "pcm16", "sha256": "8eea9f9461b6d7c55966b5cf70deabfb331e32a427fab811924657190a0aa200"}
+{"ms": 14153, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14154, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 197760, "format": "pcm16", "sha256": "134be49c2c5af077046c1562f78b9fec54787aedcf77070c7ab37b9d071051d1"}
+{"ms": 14154, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14155, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 199680, "format": "pcm16", "sha256": "e1afb02303e6667db8037ba36f8104614924bd9bed4437e68e28fd308f3963f8"}
+{"ms": 14155, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14156, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " min"}
+{"ms": 14180, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 201600, "format": "pcm16", "sha256": "c4417958650171ab41338a55981d4800ae7655256ced4edcedf565bb00e984c4"}
+{"ms": 14182, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14183, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "t"}
+{"ms": 14184, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 282240, "format": "pcm_f32le"}
+{"ms": 14245, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 203520, "format": "pcm16", "sha256": "37297857548ce472483854753c27f814047578ec81de450f68b5b27a52834728"}
+{"ms": 14259, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 284160, "format": "pcm_f32le"}
+{"ms": 14260, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14261, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 14264, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 205440, "format": "pcm16", "sha256": "8d2ce02d45978f25218416f5bbfacc81c66b8ef6d09c12237394be2c4f8ec231"}
+{"ms": 14265, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14341, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 286080, "format": "pcm_f32le"}
+{"ms": 14419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 288000, "format": "pcm_f32le"}
+{"ms": 14498, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 289920, "format": "pcm_f32le"}
+{"ms": 14579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 291840, "format": "pcm_f32le"}
+{"ms": 14621, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 207360, "format": "pcm16", "sha256": "b8dbe65caa3b9440160ed57ae2041db54e79f177465c26e479a07c0c26944148"}
+{"ms": 14622, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14625, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 209280, "format": "pcm16", "sha256": "f0a589182f0eb4aae430c19741c33da489a3b503a6496bc02caf4b082a25c1b4"}
+{"ms": 14626, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14627, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " or"}
+{"ms": 14628, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 211200, "format": "pcm16", "sha256": "2c9bba7a9ec8cb9b2e4d3082167722ce447cd2838cf71977ca303185995213c8"}
+{"ms": 14629, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14630, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 213120, "format": "pcm16", "sha256": "802210539fe8551d1b0d17a3f1ab75151412083208cb6062dc32bc8053407524"}
+{"ms": 14630, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14631, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " rose"}
+{"ms": 14632, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 215040, "format": "pcm16", "sha256": "bd95f1d63d06f6ae1399ac5649cb1985b3009072f587cad920063bc28ce2c69a"}
+{"ms": 14632, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14633, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "m"}
+{"ms": 14634, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 216960, "format": "pcm16", "sha256": "6d6c8981859e888e530f3cd4f16740fb8bd23b523e00195a57c351f2995b5597"}
+{"ms": 14634, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14635, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "ary"}
+{"ms": 14636, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 218880, "format": "pcm16", "sha256": "1efa24b7f288e1ce9d1592084244a8c444323f39f05dc30edcdc4c0c72684663"}
+{"ms": 14636, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14637, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 14638, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 220800, "format": "pcm16", "sha256": "8742a128adcb4a502a1dde20caf97ebc1bd1dd2e5865c7f15ba9684eb4b762e0"}
+{"ms": 14638, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14639, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 222720, "format": "pcm16", "sha256": "71ac5f41a487b4629a499f11735d4e6e412aa302bd4ef382d74b3552dc841f62"}
+{"ms": 14640, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14641, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 224640, "format": "pcm16", "sha256": "b7f2f99de2fa0ecaa942c8b1a430d74de0e6f86c5dd276631749e630bdf37386"}
+{"ms": 14641, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14642, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 226560, "format": "pcm16", "sha256": "fed386c1a73dcf92e7e4973a97a4380d4f984e0c65d03b2bd068cb85fe6f8592"}
+{"ms": 14643, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14643, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 228480, "format": "pcm16", "sha256": "b57f47e026cfa049cc11147099d95033c530b3e914b2d3662156f6aed56346f8"}
+{"ms": 14644, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14644, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 230400, "format": "pcm16", "sha256": "72e2c118205cbeb2aed95462b4e4ae99f9174596aace06a2e2c4e3376db1ff9c"}
+{"ms": 14645, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14646, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 232320, "format": "pcm16", "sha256": "dad51af81b179e2e5e3f2447529841326f387e4b4220f43b55d831cb281b5fc5"}
+{"ms": 14646, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14647, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 234240, "format": "pcm16", "sha256": "ce9ce4c82138681cc09d62e1fb391afe7011bc2bd228f73c3e0c077f65705482"}
+{"ms": 14648, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14648, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 236160, "format": "pcm16", "sha256": "6b1beffbbe9231c2f5654cee2f2589e5cca09db3b2c498d8ab0293f9aa6ec329"}
+{"ms": 14649, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14650, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 238080, "format": "pcm16", "sha256": "f1f5c04dec9b54ce6903ea78c2655bc251f6b8aeb072c85a48346a99ac5c3317"}
+{"ms": 14650, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14651, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " share"}
+{"ms": 14652, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 240000, "format": "pcm16", "sha256": "0ee195574c7a6b1ff4b151dbbd981563b03a3ac2012a333dd3f79a2bec17dd26"}
+{"ms": 14652, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14653, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 241920, "format": "pcm16", "sha256": "64629de918d771244f6672f1addb83679acabc82f1a48c45abd1f80cf1f052f1"}
+{"ms": 14653, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14654, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 243840, "format": "pcm16", "sha256": "1f5700e2aa852fc4406f89f3e6040916281008b384fc89c4c1ba413dedf05d28"}
+{"ms": 14655, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14655, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " a"}
+{"ms": 14658, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 293760, "format": "pcm_f32le"}
+{"ms": 14737, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 245760, "format": "pcm16", "sha256": "51b2d64eae7459d7adf75a62d6fd89a962dd1631f7c94dfae483de88b2f278fa"}
+{"ms": 14738, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 295680, "format": "pcm_f32le"}
+{"ms": 14740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14741, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " picnic"}
+{"ms": 14742, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 247680, "format": "pcm16", "sha256": "40ed2e8ff5c1324147789cdc83ce783c60e65e0bd8c8acf7f76b0d0f40a9a468"}
+{"ms": 14743, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14782, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 249600, "format": "pcm16", "sha256": "cba603e29a5422366268aac8be928a0bf9ba0dc11423491ad7cc47acc1611c7b"}
+{"ms": 14783, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 14820, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 297600, "format": "pcm_f32le"}
+{"ms": 14899, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 299520, "format": "pcm_f32le"}
+{"ms": 14979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 301440, "format": "pcm_f32le"}
+{"ms": 15060, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 303360, "format": "pcm_f32le"}
+{"ms": 15101, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 251520, "format": "pcm16", "sha256": "1195091fa3e861d910440aa03f259f8e30e733e259349fd11ce6a484e4b1a6af"}
+{"ms": 15139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 305280, "format": "pcm_f32le"}
+{"ms": 15141, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15148, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 253440, "format": "pcm16", "sha256": "8eeff9c2184f0eaf477949f13df2773af8a1e54dbeffec632515fb81320e707f"}
+{"ms": 15149, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15150, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 255360, "format": "pcm16", "sha256": "51cd633a8d63b7bd996d8371125d0fb9758dfbd9e172eef534f4a1df0c723d10"}
+{"ms": 15151, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15152, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " with"}
+{"ms": 15152, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 257280, "format": "pcm16", "sha256": "129285f39c500b15c612f1fe10aa8eee0969ed50968bb4507b51b7ad9c8d0170"}
+{"ms": 15153, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15154, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 259200, "format": "pcm16", "sha256": "709f2ac2f449dfb1bdc136fb0ee09a0853b10018e285924ca7830a384b86d2ce"}
+{"ms": 15155, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15155, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " friends"}
+{"ms": 15156, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 261120, "format": "pcm16", "sha256": "c56f0af9e90bb2ab5073a8814853043415f5983674aa3b0c6ef844d0688d5260"}
+{"ms": 15157, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15158, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ","}
+{"ms": 15159, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 263040, "format": "pcm16", "sha256": "cd592b25669ac0e9ae972b9191cdf5c7d562f5ea9acf91ea327efb34eb62f3e6"}
+{"ms": 15160, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15161, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 264960, "format": "pcm16", "sha256": "6a0dcb7871e65815677e7e339e5427e1679ad022630c8c4e74b7e2df75614055"}
+{"ms": 15162, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15162, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 266880, "format": "pcm16", "sha256": "4b9b1abe80d1854bd01b69b1b14b65c1dad75656ed2f2adb18660a2d53517881"}
+{"ms": 15163, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15164, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 268800, "format": "pcm16", "sha256": "56708340020096b5c359a39876ec5b545eb2a631a125fc6f7c3773af30859286"}
+{"ms": 15165, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15165, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 270720, "format": "pcm16", "sha256": "6ab101d1886487e64dab0320ebf93edc6ce973c17188beb24c2b7d0cbaa110f9"}
+{"ms": 15166, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15167, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 272640, "format": "pcm16", "sha256": "989efca5d003f865cf962f649bf6d279570944ad62557b811f14e94ba71ad7c2"}
+{"ms": 15167, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15168, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " or"}
+{"ms": 15169, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 274560, "format": "pcm16", "sha256": "d7a217a30f9115c5e19dccf894b16c7e9dc20897033d5b99407517431489f95f"}
+{"ms": 15169, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15170, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 276480, "format": "pcm16", "sha256": "314fce0fcc84e8f8817e317fe1a26b7544f4d265fd0415cec4b0dab6f8d83176"}
+{"ms": 15171, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15172, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " even"}
+{"ms": 15173, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 278400, "format": "pcm16", "sha256": "c6617db1d6a0a70807294b8b97da97c5065728f9e57e37f909cb320f0d7a08f1"}
+{"ms": 15174, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15175, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 280320, "format": "pcm16", "sha256": "f4056784f612e0d5b73dfbdaadfc8311ffe01b1e9ecba7a4aaa9f588e12ba3ed"}
+{"ms": 15175, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15190, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 282240, "format": "pcm16", "sha256": "02386e3c0ca661f1188bbb3c2d0ae74079194b04f3600294a27ef3a8fdef849c"}
+{"ms": 15190, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15191, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 284160, "format": "pcm16", "sha256": "c197c3021fac034d3d91bd75899678ee2e8d506d3be6f81898b636fe5815dfab"}
+{"ms": 15192, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15192, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " do"}
+{"ms": 15193, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 286080, "format": "pcm16", "sha256": "9bbdb0f05a76bd215c3a91cb3c7f9bccf14abb9f7131f13075a2115dcce11e2b"}
+{"ms": 15194, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15195, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 288000, "format": "pcm16", "sha256": "726e6c6d7f1a9d711382e95916248a1372ea6954b8beacdcad1cc5fb0ef80cfa"}
+{"ms": 15196, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15196, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " a"}
+{"ms": 15197, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 289920, "format": "pcm16", "sha256": "62d3727e745485c4a1cc2ca87ef4e1fed0579fdf6c160d9cf7eaa08c5c78d6d8"}
+{"ms": 15198, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15198, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " movie"}
+{"ms": 15220, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 307200, "format": "pcm_f32le"}
+{"ms": 15249, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 291840, "format": "pcm16", "sha256": "5554add5f1a95ff2e3bdb11d297a1a981c5848d53d4c9f148e2a2b6721df0abd"}
+{"ms": 15289, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15299, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 309120, "format": "pcm_f32le"}
+{"ms": 15355, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 293760, "format": "pcm16", "sha256": "8214c0df324fa539b20678284dc65140f451b66f0250e79a84560a11da7e2489"}
+{"ms": 15379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 311040, "format": "pcm_f32le"}
+{"ms": 15381, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15425, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 295680, "format": "pcm16", "sha256": "b69d8954f5e55d9ad68d2c3bf5d5e2c20052b9f0279a663c427b0107b69bb88b"}
+{"ms": 15426, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 312960, "format": "pcm_f32le"}
+{"ms": 15488, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 297600, "format": "pcm16", "sha256": "3fddd31a64d8bff4470198604ef1f0e4d19ccf1b9f4ec417d72fb9a0bbbd120c"}
+{"ms": 15529, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15532, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " night"}
+{"ms": 15534, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 299520, "format": "pcm16", "sha256": "a019b88fe59999143967a06853eddefbb7b835953082861e4ecbb486243e325a"}
+{"ms": 15539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 314880, "format": "pcm_f32le"}
+{"ms": 15567, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15619, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 316800, "format": "pcm_f32le"}
+{"ms": 15650, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 301440, "format": "pcm16", "sha256": "805ebcfc7754866c55f1577f5ccda7dc71f6ec625578c7f3c094f9658fe1df00"}
+{"ms": 15651, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15667, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 303360, "format": "pcm16", "sha256": "63641aba1ade532e573f93e8e3ebe3b226be23193b8d79ad143d84f33478f52a"}
+{"ms": 15668, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 318720, "format": "pcm_f32le"}
+{"ms": 15772, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " with"}
+{"ms": 15779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 320640, "format": "pcm_f32le"}
+{"ms": 15799, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 305280, "format": "pcm16", "sha256": "7d4425ab90ca3dca572c8d10a9b4ead2efd0e3e8a5ce2e810abf9c9f514fbc39"}
+{"ms": 15840, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 322560, "format": "pcm_f32le"}
+{"ms": 15878, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 307200, "format": "pcm16", "sha256": "4197617a2baf3e5f45661efd85a098a4d04c59b3b99846e59f1ab42c1c9ee7c2"}
+{"ms": 15918, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 15920, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " pop"}
+{"ms": 15921, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 309120, "format": "pcm16", "sha256": "72e28fb139b19224ee689719a87cdf7342746326a9fc64d759942b35302e1291"}
+{"ms": 15939, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 324480, "format": "pcm_f32le"}
+{"ms": 15970, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16011, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "corn"}
+{"ms": 16018, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 326400, "format": "pcm_f32le"}
+{"ms": 16056, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 311040, "format": "pcm16", "sha256": "6a952306db33ca808c55b06ff3a2b27fd203b6ec833a52c12703f9968f8a0e52"}
+{"ms": 16098, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16099, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 312960, "format": "pcm16", "sha256": "871302d65ae7d286d5257b54e758bc61069ab3ca5c5e798986232807921f5b02"}
+{"ms": 16099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 328320, "format": "pcm_f32le"}
+{"ms": 16133, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16170, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 314880, "format": "pcm16", "sha256": "87ace78fc497b267f9a102d1cf2e44fc7498dd3d5a50770898e5f3dab264e23f"}
+{"ms": 16171, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 330240, "format": "pcm_f32le"}
+{"ms": 16259, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 332160, "format": "pcm_f32le"}
+{"ms": 16340, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 334080, "format": "pcm_f32le"}
+{"ms": 16344, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 316800, "format": "pcm16", "sha256": "77f60a25f26ec008840020a3c3a523535229f233804b207d55852c3021a2ebb1"}
+{"ms": 16344, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16383, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 318720, "format": "pcm16", "sha256": "0d866b1820557977cedbb257435f1737eb4f1968921fa072fa23404f75bff03e"}
+{"ms": 16383, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16385, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " and"}
+{"ms": 16420, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 336000, "format": "pcm_f32le"}
+{"ms": 16454, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 320640, "format": "pcm16", "sha256": "87d75d0d1c3f1738bf65142368aef7e64bb1b583436eb6fba1b95519f8143269"}
+{"ms": 16495, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16498, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 337920, "format": "pcm_f32le"}
+{"ms": 16525, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 322560, "format": "pcm16", "sha256": "2dffbc96d29913eebd63f1adbb3aa0f7b49c4976dfbd35760db0d3f086b7e80e"}
+{"ms": 16569, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16570, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " some"}
+{"ms": 16571, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 324480, "format": "pcm16", "sha256": "8582cd42e7f5507bce04169e786f41ac62ec3f444a6a54aa4ede4e4b39173238"}
+{"ms": 16580, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 339840, "format": "pcm_f32le"}
+{"ms": 16644, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 341760, "format": "pcm_f32le"}
+{"ms": 16660, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 326400, "format": "pcm16", "sha256": "49c380f5b17bfe57c5d0de4a72bd87b5e1f0ccf23a3418e70d6320dd00df34f5"}
+{"ms": 16661, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16702, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " good"}
+{"ms": 16739, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 343680, "format": "pcm_f32le"}
+{"ms": 16772, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 328320, "format": "pcm16", "sha256": "6f94d2b2a3156c3641d6940e2b86cdbcca30c2c8fd514e3e674ec1d2f74b68a8"}
+{"ms": 16813, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16819, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 345600, "format": "pcm_f32le"}
+{"ms": 16855, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 330240, "format": "pcm16", "sha256": "f0af16b5a7cd9a06fc26b419a90fe8755e5d088db480c3b8d4b27a70e402d1d2"}
+{"ms": 16896, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16899, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": " music"}
+{"ms": 16901, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 347520, "format": "pcm_f32le"}
+{"ms": 16947, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 332160, "format": "pcm16", "sha256": "9e6826236b3b4134da908b32b316fab8f5b4a16e4b5fe1d8c7b10cfc0e46c787"}
+{"ms": 16979, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 349440, "format": "pcm_f32le"}
+{"ms": 16981, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 16982, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": "."}
+{"ms": 16983, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 334080, "format": "pcm16", "sha256": "1b380e9beeeaa65408ad75bb6fe430add1e01178ec1f3315ebc944de488be634"}
+{"ms": 17022, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17060, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 351360, "format": "pcm_f32le"}
+{"ms": 17104, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 336000, "format": "pcm16", "sha256": "6f20e1e58dd7bb27d3f7128f9491860585089596616515bf01d168d36e055c67"}
+{"ms": 17139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 353280, "format": "pcm_f32le"}
+{"ms": 17140, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17182, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 337920, "format": "pcm16", "sha256": "a3bd085ecb9a5906e0dc3c37460c20f2949b8583936b4a37d1ebf0fe9c0809f9"}
+{"ms": 17182, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17219, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 355200, "format": "pcm_f32le"}
+{"ms": 17248, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 339840, "format": "pcm16", "sha256": "5dc06d79bad60b8291b465cf836052ac447a229c2f9cfe59d6f969cb020ee404"}
+{"ms": 17289, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17298, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 357120, "format": "pcm_f32le"}
+{"ms": 17327, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 341760, "format": "pcm16", "sha256": "b2ed99bc4682171b2cd4b38fdf7574d39b04605616be179bf1d7a7dbf6a9fa35"}
+{"ms": 17368, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 359040, "format": "pcm_f32le"}
+{"ms": 17456, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 343680, "format": "pcm16", "sha256": "17801c3202fafbf8a267f9b83693b96b65d8a1d96a81f25df148b2a1183e2785"}
+{"ms": 17459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 360960, "format": "pcm_f32le"}
+{"ms": 17462, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17502, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 345600, "format": "pcm16", "sha256": "dcc4408bc3c9dd72034db10a6607ae7e34d510ee9437f507b2cd6425ab28cab3"}
+{"ms": 17503, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17540, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 362880, "format": "pcm_f32le"}
+{"ms": 17583, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 347520, "format": "pcm16", "sha256": "e0b4cac78e24dec1749d26e27a9a3cd26eca0241fa17ccdd26f88565e01a29d7"}
+{"ms": 17619, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 364800, "format": "pcm_f32le"}
+{"ms": 17621, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17662, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 349440, "format": "pcm16", "sha256": "22d8fa75e181b10642237d4b565802485ea20e1c7f4c48f209e82ff931d9f572"}
+{"ms": 17664, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 366720, "format": "pcm_f32le"}
+{"ms": 17763, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 351360, "format": "pcm16", "sha256": "a2d38dfeaa672d144ea7d851c38c148a6093d8bb6ddc4a1e9bdb3c2d55cd7c3d"}
+{"ms": 17779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 368640, "format": "pcm_f32le"}
+{"ms": 17780, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 370560, "format": "pcm_f32le"}
+{"ms": 17865, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 353280, "format": "pcm16", "sha256": "f29ca1ea06edf65fe25a253632306e9ab86b4dece59d8d103f89580b7300ffa8"}
+{"ms": 17868, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17895, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 355200, "format": "pcm16", "sha256": "5f552cd6e3fee3f2ac2d487b6300aa7f4eb37f16fcee60665e9e2f9e818c0f4c"}
+{"ms": 17896, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 17938, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 372480, "format": "pcm_f32le"}
+{"ms": 17963, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 357120, "format": "pcm16", "sha256": "664bdbf19c54ffcaa7e94b375ed0ab5e997005a85e40c1c1159f5972987df324"}
+{"ms": 18003, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18019, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 374400, "format": "pcm_f32le"}
+{"ms": 18099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 376320, "format": "pcm_f32le"}
+{"ms": 18146, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 359040, "format": "pcm16", "sha256": "77c0ac66d7892d0aedf73821ba3f7a09388349fd1e70f793e50be677a9660842"}
+{"ms": 18180, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 378240, "format": "pcm_f32le"}
+{"ms": 18182, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18183, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 360960, "format": "pcm16", "sha256": "0777dcd73bdba7d7993bc5af7bfbe0c31a541a7bec3f3ee465a50b0c681b03e5"}
+{"ms": 18184, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18222, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 362880, "format": "pcm16", "sha256": "ff4738928db69641e498b687471e9e36bd90d885f18a4ae201d5da806ec1a856"}
+{"ms": 18223, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18259, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 380160, "format": "pcm_f32le"}
+{"ms": 18293, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 364800, "format": "pcm16", "sha256": "a02faabebc637eea386d308de33cfe482c23d2db0bd8636a20b69a454a9543ec"}
+{"ms": 18334, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18339, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 382080, "format": "pcm_f32le"}
+{"ms": 18372, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 366720, "format": "pcm16", "sha256": "6cc29a8c0866a7d0229cc41f8935e9b782c8fc38e00dac1184101a9ca2dfac90"}
+{"ms": 18412, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 384000, "format": "pcm_f32le"}
+{"ms": 18482, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 368640, "format": "pcm16", "sha256": "6724d8efe0576e7c43633eff8eaf8b4ed6aa197ca9168ba508c514eba2657612"}
+{"ms": 18499, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 385920, "format": "pcm_f32le"}
+{"ms": 18500, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18543, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 370560, "format": "pcm16", "sha256": "f596d3794cadce0deb4d12c73bf4ff218cf4d8bc5781950ae7ae8ea49986856d"}
+{"ms": 18544, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18579, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 387840, "format": "pcm_f32le"}
+{"ms": 18659, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 389760, "format": "pcm_f32le"}
+{"ms": 18704, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 372480, "format": "pcm16", "sha256": "f38cbe2a9a1ba25ed75ab19ab82126a19497a3dd120c9632be55f88086553e85"}
+{"ms": 18739, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 391680, "format": "pcm_f32le"}
+{"ms": 18741, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18742, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 374400, "format": "pcm16", "sha256": "88d0f3e0d3713fb8e13d872a981844c5c8e6c37a3075577f457ad190d7431485"}
+{"ms": 18743, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18743, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 376320, "format": "pcm16", "sha256": "bb7039fb31707a529b8efed7e9217da9211797fd6575b1938aa7156be3096b0d"}
+{"ms": 18744, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18818, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 393600, "format": "pcm_f32le"}
+{"ms": 18883, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 378240, "format": "pcm16", "sha256": "e52d1ac342c2563c50707134a819441860af2f95a39ee6a428fe4e1e287e4437"}
+{"ms": 18884, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 18899, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 395520, "format": "pcm_f32le"}
+{"ms": 18962, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 380160, "format": "pcm16", "sha256": "36c1945fc15f7359d527e93e531a3b78fa4c8c792b8a4d95a5ae1313e54a0101"}
+{"ms": 18978, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 397440, "format": "pcm_f32le"}
+{"ms": 18980, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19040, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 382080, "format": "pcm16", "sha256": "c33f48ee43a5814b7aec5f8a960d7414740f0530f5b4be77ced2df4543dc2718"}
+{"ms": 19044, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19058, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 399360, "format": "pcm_f32le"}
+{"ms": 19094, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 384000, "format": "pcm16", "sha256": "08adb9844b78801bf79eef3238f179c52a5a35bf310498f8465035ee5d417af2"}
+{"ms": 19136, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19139, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 401280, "format": "pcm_f32le"}
+{"ms": 19218, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 403200, "format": "pcm_f32le"}
+{"ms": 19252, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 385920, "format": "pcm16", "sha256": "7a9b3084ca5dbb6585acd55fb4e98b459cfed2a7a7a0201b9c5d5a8921117580"}
+{"ms": 19292, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19293, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 387840, "format": "pcm16", "sha256": "0db3da1c587f4c0c649b07f64d2726bb57c0b15e828c1fd2735c0e1368160478"}
+{"ms": 19294, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19298, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 405120, "format": "pcm_f32le"}
+{"ms": 19340, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 389760, "format": "pcm16", "sha256": "5d1f94c4262de04a735168ae093023fe6b10982aa04e145f4fc81c634d6bad30"}
+{"ms": 19379, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 407040, "format": "pcm_f32le"}
+{"ms": 19381, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19432, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 391680, "format": "pcm16", "sha256": "9779cda998f91a489776d45405c868a713597a97a257902406bcc5cce1dcfbe6"}
+{"ms": 19459, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 408960, "format": "pcm_f32le"}
+{"ms": 19460, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19502, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 393600, "format": "pcm16", "sha256": "ae0e5ae073be9ae87c8b1ab07510ea1f7b3097068b07ecbb063436f0c84dbce6"}
+{"ms": 19504, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19539, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 410880, "format": "pcm_f32le"}
+{"ms": 19597, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 395520, "format": "pcm16", "sha256": "b42690f535fbea76be330e84199ac4b5f87d5fbd2653a4570bc8479eaa10c171"}
+{"ms": 19620, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 412800, "format": "pcm_f32le"}
+{"ms": 19622, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19699, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 414720, "format": "pcm_f32le"}
+{"ms": 19739, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 397440, "format": "pcm16", "sha256": "1cd75e8247440d9140b0ae60ca5d880826031f3d1a5def4c6b0c145cb7b759b7"}
+{"ms": 19740, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19741, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 399360, "format": "pcm16", "sha256": "67cdb0647a240b4ed01494a06dd825ba75cfe8e11fc72d07c01b3251fc6244d6"}
+{"ms": 19742, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19779, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 416640, "format": "pcm_f32le"}
+{"ms": 19829, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 401280, "format": "pcm16", "sha256": "bd73e1bd8c7c9c967e87548dd82d2b4c2c25a63cdcd9ad57187a441287163dec"}
+{"ms": 19830, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19859, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 418560, "format": "pcm_f32le"}
+{"ms": 19888, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 403200, "format": "pcm16", "sha256": "baa72bbb3506bd1f207d525cabf21477319a69f086be310ff97820d91c731874"}
+{"ms": 19930, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 19939, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 420480, "format": "pcm_f32le"}
+{"ms": 19968, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 405120, "format": "pcm16", "sha256": "f5c8e874abc4dab2130cd7caf33898fa732cf49daf42c1707110964addc150d0"}
+{"ms": 20008, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20020, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 422400, "format": "pcm_f32le"}
+{"ms": 20049, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 407040, "format": "pcm16", "sha256": "3a6c0845719405f9c35e1c77dd9d69e88760b23e193a37ccd0c189a7c36c8bed"}
+{"ms": 20090, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20099, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 424320, "format": "pcm_f32le"}
+{"ms": 20149, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 408960, "format": "pcm16", "sha256": "e766c59c0b2886d5b7a3fe7993acba38413edebd9726b1ff9eb8a6d45ec888cc"}
+{"ms": 20179, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 426240, "format": "pcm_f32le"}
+{"ms": 20181, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20183, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 410880, "format": "pcm16", "sha256": "0ad86a2ca977d5fdb1a8e9f15a803e1ca8b882621219600e3878ad76809553ce"}
+{"ms": 20258, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 428160, "format": "pcm_f32le"}
+{"ms": 20294, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20335, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 412800, "format": "pcm16", "sha256": "1f167139d0377d23ee9d63b70cfee5ff1072b80a2a1374afb02c3b35b10184c5"}
+{"ms": 20336, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20339, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 430080, "format": "pcm_f32le"}
+{"ms": 20344, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 414720, "format": "pcm16", "sha256": "5e5575f5e923c3439a0999d83d8c0208262d75ca9c61f1254c57ae4f44e4a87a"}
+{"ms": 20391, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20419, "direction": "client", "type": "input_audio_buffer.append", "samples": 1920, "offset_samples": 432000, "format": "pcm_f32le"}
+{"ms": 20434, "direction": "client", "type": "session.close"}
+{"ms": 20457, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 416640, "format": "pcm16", "sha256": "e702d48fb7acb6b715ef92eda643fa8116168d85bb9a97acf1514fd1b25f500c"}
+{"ms": 20497, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20541, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 418560, "format": "pcm16", "sha256": "4bf16f437ebe837205cceb3841799130a16c79c6242e000cd77e70a21485b3f1"}
+{"ms": 20541, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20624, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 420480, "format": "pcm16", "sha256": "d4b7cce72a757413fa6eb9429f541b80e745485a3d9515e86ce222f532bfe40e"}
+{"ms": 20624, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20748, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 422400, "format": "pcm16", "sha256": "8b6fc08129143315f045b9baa13a17901a69d34484c7f6432e58e23a1b710795"}
+{"ms": 20748, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20748, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 424320, "format": "pcm16", "sha256": "561a265fba591ef966838b5ef3d94c2709d0a1c4529d1b102382a47e59c77e22"}
+{"ms": 20902, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20902, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 426240, "format": "pcm16", "sha256": "d8c21524d54a97fd75d218a45e3747e3d8a7cbb249e49cc0cd086d1e6d84dc82"}
+{"ms": 20902, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 20988, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 428160, "format": "pcm16", "sha256": "1c39b85b9dbf3bc5d7c2ecd2c7f69f8c040834fc2d548a0ce66111f433d6a3c7"}
+{"ms": 20988, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 21597, "direction": "server", "type": "response.output_audio.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "samples": 1920, "offset_samples": 430080, "format": "pcm16", "sha256": "336b80e5e3d96ca54a87b061fd7e006ebcfb62f528fdf6ff6f7501fdec46c8c2"}
+{"ms": 21597, "direction": "server", "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-8c824558060943c18b5296c1304112a1-0-3023cebf", "delta": ""}
+{"ms": 21597, "direction": "server", "type": "session.closed"}

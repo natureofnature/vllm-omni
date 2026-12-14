@@ -1,0 +1,26 @@
+{
+  "input": [
+    {
+      "start": 2.51,
+      "end": 4.51,
+      "text": " What is the capital city of France?"
+    }
+  ],
+  "assistant": [
+    {
+      "start": 0.0,
+      "end": 7.82,
+      "text": " Hey let me know if you have any questions. Yeah you can start a simple garden, plant some herbs"
+    },
+    {
+      "start": 7.82,
+      "end": 13.58,
+      "text": " like basil, mint or rosemary, share a picnic with friends or even do a movie night with popcorn and"
+    },
+    {
+      "start": 13.58,
+      "end": 14.7,
+      "text": " some good music."
+    }
+  ]
+}

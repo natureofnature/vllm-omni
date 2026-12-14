@@ -1,0 +1,26 @@
+{
+  "input": [
+    {
+      "start": 0.0,
+      "end": 3.0,
+      "text": " Hello. What is the capital of France?"
+    }
+  ],
+  "assistant": [
+    {
+      "start": 0.0,
+      "end": 5.74,
+      "text": " Hey, let me know if you have any, maybe you're not really putting yourself out there, you know,"
+    },
+    {
+      "start": 5.74,
+      "end": 10.22,
+      "text": " try joining a club or a hobby group, go to local events, be open to meeting new people,"
+    },
+    {
+      "start": 10.22,
+      "end": 13.98,
+      "text": " sometimes just starting a small chat at a coffee shop can spark things, okay?"
+    }
+  ]
+}
