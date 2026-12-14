@@ -1,0 +1,100 @@
+{"session": 0, "sample_rate": 24000, "appends": [191202.030561188, 191203.031455877, 191204.032190073, 191205.032783869, 191206.031804972, 191207.031574441, 191208.032012746, 191209.031611973, 191210.032831014, 191211.031178632, 191212.025779849, 191213.029924933, 191214.029242929, 191215.029608273, 191216.034609824, 191217.032296206, 191218.033607158, 191219.032912823, 191220.032179868, 191221.0322724, 191222.03228299, 191223.026885467, 191224.028640662, 191225.028948586, 191226.029914284, 191227.032271475, 191228.033562926, 191229.033901339, 191230.033455597, 191231.033656649, 191232.024366544, 191233.024336085, 191234.025621356, 191235.026342513]}
+{"session": 0, "received": 191202.008441298, "type": "session.created", "response_id": null}
+{"session": 0, "received": 191202.008595139, "type": "session.updated", "response_id": null}
+{"session": 0, "received": 191216.038221684, "type": "input_audio_buffer.speech_started", "response_id": null}
+{"session": 0, "received": 191216.682404974, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191216.682473175, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 1000}]}
+{"session": 0, "received": 191216.816910951, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191216.816973011, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 2000}]}
+{"session": 0, "received": 191216.941163403, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191216.941212664, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 3000}]}
+{"session": 0, "received": 191217.066647306, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.066703967, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 4000}]}
+{"session": 0, "received": 191217.192470292, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.192518062, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 5000}]}
+{"session": 0, "received": 191217.317961735, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.318007835, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 6000}]}
+{"session": 0, "received": 191217.442993774, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.443042074, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 7000}]}
+{"session": 0, "received": 191217.567087645, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.567132416, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 8000}]}
+{"session": 0, "received": 191217.692189135, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.692237655, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 9000}]}
+{"session": 0, "received": 191217.81922802, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.819278511, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 10000}]}
+{"session": 0, "received": 191217.943542024, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191217.943598984, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 11000}]}
+{"session": 0, "received": 191218.069339229, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.06940827, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 12000}]}
+{"session": 0, "received": 191218.194471929, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.194529769, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 13000}]}
+{"session": 0, "received": 191218.322288491, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.322343091, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 14000}]}
+{"session": 0, "received": 191218.448184977, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.448242207, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 15000}]}
+{"session": 0, "received": 191218.576507303, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.576558523, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 16000}]}
+{"session": 0, "received": 191218.703166695, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191218.703217566, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 17000}]}
+{"session": 0, "received": 191219.167284378, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191219.167337579, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 18000}]}
+{"session": 0, "received": 191220.167592952, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191220.167655542, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 19000}]}
+{"session": 0, "received": 191224.164389899, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191225.166950441, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191226.171115055, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191227.172870751, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191228.172291707, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191229.172112446, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191230.178455088, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191231.179963762, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191232.107777004, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191232.569072084, "type": "response.created", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.569148535, "type": "conversation.item.added", "response_id": null}
+{"session": 0, "received": 191232.569162935, "type": "conversation.item.created", "response_id": null}
+{"session": 0, "received": 191232.569204645, "type": "response.output_item.added", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.569244485, "type": "response.content_part.added", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.569624408, "type": "response.speak", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.571067, "type": "response.output_audio.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.571269532, "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350", "text": " No, she's wearing glasses"}
+{"session": 0, "received": 191232.571288152, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "speak", "end_ms": 20000}]}
+{"session": 0, "received": 191232.587157141, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191232.651340694, "type": "response.output_audio.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.651460715, "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350", "text": " right now."}
+{"session": 0, "received": 191232.651472916, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "speak", "end_ms": 21000}]}
+{"session": 0, "received": 191232.701804416, "type": "response.output_audio.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.701959547, "type": "response.output_audio_transcript.delta", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350", "text": ""}
+{"session": 0, "received": 191232.701971397, "type": "response.output_audio.done", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.701980827, "type": "response.output_audio_transcript.done", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.701991997, "type": "response.content_part.done", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.702004787, "type": "response.output_item.done", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350"}
+{"session": 0, "received": 191232.702016398, "type": "conversation.item.done", "response_id": null}
+{"session": 0, "received": 191232.702137459, "type": "response.done", "response_id": "resp-duplex-d602a26e362a4076ac0a1b8c53cf9916-0-50bd9350", "status": "completed"}
+{"session": 0, "received": 191232.702193749, "type": "rate_limits.updated", "response_id": null}
+{"session": 0, "received": 191232.702207089, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "speak", "end_ms": 22000}]}
+{"session": 0, "received": 191232.70232569, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 23000}]}
+{"session": 0, "received": 191232.70233632, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 24000}]}
+{"session": 0, "received": 191232.70234506, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 25000}]}
+{"session": 0, "received": 191232.70235594, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 26000}]}
+{"session": 0, "received": 191232.702418941, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 27000}]}
+{"session": 0, "received": 191232.702428441, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 28000}]}
+{"session": 0, "received": 191232.702437041, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 29000}]}
+{"session": 0, "received": 191232.702489901, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 30000}]}
+{"session": 0, "received": 191232.702531722, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 31000}]}
+{"session": 0, "received": 191232.838618701, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191233.089360825, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191233.105505086, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191233.105595707, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 32000}]}
+{"session": 0, "received": 191233.34151417, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191233.592668847, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191233.844393789, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191234.094737959, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191234.106736387, "type": "response.listen", "response_id": null}
+{"session": 0, "received": 191234.106796388, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "listen", "end_ms": 33000}]}
+{"session": 0, "received": 191234.345511943, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191234.596289407, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191234.847111862, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191235.042427874, "type": "playback.acknowledged", "response_id": null}
+{"session": 0, "received": 191235.04322638, "type": "session.stats", "response_id": null}
+{"session": 0, "received": 191235.063284714, "type": "input_audio_buffer.processed", "response_id": null, "units": [{"decision": "aborted", "end_ms": 34000}]}
+{"session": 0, "received": 191235.1045339, "type": "session.closed", "response_id": null}

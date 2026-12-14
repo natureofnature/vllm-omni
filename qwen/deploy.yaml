@@ -1,0 +1,4 @@
+base_config: /bench/a/vllm_omni/deploy/qwen3_omni_duplex.yaml
+duplex_session: {max_sessions: 8, collect_stats: true}
+async_chunk: true
+stages: [{stage_id: 0, enable_prefix_caching: true}]
