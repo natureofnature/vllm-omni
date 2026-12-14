@@ -1,0 +1,16 @@
+{
+  "input": [
+    {
+      "start": 2.54,
+      "end": 6.54,
+      "text": " What is the capital city of France?"
+    }
+  ],
+  "assistant": [
+    {
+      "start": 0.0,
+      "end": 8.62,
+      "text": " Hey, let me know if you have any questions. Yeah, the capital of France is Paris. That's the one you're thinking of."
+    }
+  ]
+}

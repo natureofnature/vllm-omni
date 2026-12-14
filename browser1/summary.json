@@ -1,0 +1,30 @@
+{
+  "commit": "ae3feb0a248ac2f9032fc0b74ecba6654b5be818",
+  "model": "nvidia/personaplex-7b-v1",
+  "snapshot": "fdaf4090a61cb315c138a1faee287ffd6c716309",
+  "gpu": "NVIDIA L20X",
+  "vllm": "0.35.0",
+  "torch": "2.14.0+cu130",
+  "transformers": "5.22.2",
+  "chromium": "156.0.8078.4",
+  "input_s": 18.56,
+  "output_s": 16.64,
+  "sample_rate": 24000,
+  "events": {
+    "session.update": 1,
+    "session.created": 1,
+    "session.updated": 1,
+    "input_audio_buffer.append": 232,
+    "response.created": 1,
+    "conversation.item.added": 1,
+    "conversation.item.created": 1,
+    "response.output_item.added": 1,
+    "response.content_part.added": 1,
+    "response.speak": 1,
+    "response.output_audio_transcript.delta": 238,
+    "response.output_audio.delta": 208,
+    "input_audio_buffer.speech_started": 1,
+    "session.close": 1
+  },
+  "caption": " Hey, let me know if you have any questions. Yeah, the capital of France is Paris, that's the one you' thinking of."
+}
