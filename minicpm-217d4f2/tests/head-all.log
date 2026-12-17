@@ -1,0 +1,8 @@
+created: 4/4 workers
+4 workers [49684 items]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[200]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[404]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[500]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[503]
+FAILED tests/model_executor/models/minicpmo_4_5/duplex/test_input.py::test_video_only_bypasses_partial_microphone_audio_and_restores_on_rollback
+= 878 failed, 48329 passed, 364 skipped, 1 xfailed, 363 warnings, 297 errors, 3 subtests passed in 2464.87s (0:41:04) =

@@ -1,0 +1,3 @@
+tests/diffusion/attention/test_ulysses_uaa.py::test_default_ulysses_import_does_not_require_optional_symmem_backend
+tests/host_weight_runtime/test_runtime_resolution.py::test_domain_lock_timeout_and_fresh_runtime_recovery[required-failed]
+tests/metrics/test_stat_logger.py::test_memory_snapshots_aggregate_shared_frontends

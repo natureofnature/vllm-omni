@@ -1,0 +1,50 @@
+base-all {'error': 296, 'skipped': 363, 'passed': 48339, 'failure': 856} unique ids 49853
+common failure signatures [("ModuleNotFoundError: No module named 'torchmetrics'", 196), ('collection failure', 137), ('RuntimeError: No CUDA GPUs are available', 110), ('huggingface_hub.errors.LocalEntryNotFoundError: Cannot find an appropriate cached snapshot fold', 102), ('failed on setup with "ValueError: ProcessGroupNCCL is only supported with GPUs, no GPUs found!"', 73)]
+common skip reasons [('collection skipped', 44), ('Fish kvcache Triton attention is not available', 38), ('Requires a reviewed vLLM version without the upstream fix; retirement checks remain u', 24), ('CUDA is unavailable', 23)]
+head-all {'error': 297, 'skipped': 365, 'passed': 48326, 'failure': 878} unique ids 49865
+common failure signatures [("ModuleNotFoundError: No module named 'torchmetrics'", 196), ('collection failure', 137), ('RuntimeError: No CUDA GPUs are available', 108), ('huggingface_hub.errors.LocalEntryNotFoundError: Cannot find an appropriate cached snapshot fold', 102), ('failed on setup with "ValueError: ProcessGroupNCCL is only supported with GPUs, no GPUs found!"', 73)]
+common skip reasons [('collection skipped', 44), ('Fish kvcache Triton attention is not available', 38), ('Requires a reviewed vLLM version without the upstream fix; retirement checks remain u', 24), ('CUDA is unavailable', 23)]
+shared failed ids 1139
+candidate only 35 base only 12
+final4-diff {'passed': 28, 'failure': 2, 'skipped': 5} unique ids 35
+base-diff {'passed': 29, 'failure': 1, 'skipped': 5} unique ids 35
+final4-three {'passed': 2, 'failure': 1} unique ids 3
+base-three {'passed': 2, 'failure': 1} unique ids 3
+exact44 {'passed': 487} unique ids 487
+final4 rerun latest outcome Counter({'passed': 29, 'skipped': 5, 'failure': 1})
+Columns: test ID, full base, full candidate, first rerun candidate, first rerun base, timer rerun candidate, timer rerun base
+tests.buildkite.test_cuda_dynamic_shards::test_history_scan_keeps_going_when_a_hit_breaks_the_miss_streak passed error passed passed - -
+tests.buildkite.test_cuda_dynamic_shards::test_source_filter_does_not_plan_cuda_shards passed error passed passed - -
+tests.buildkite.test_cuda_dynamic_shards::test_unmeasured_file_stays_weight_zero_and_still_runs passed failure passed passed - -
+tests.diffusion.attention.test_ulysses_uaa::test_default_ulysses_import_does_not_require_optional_symmem_backend passed failure failure passed passed passed
+tests.diffusion.distributed.test_comm::test_fused_qkv_all_to_all_matches_three_4d_exchanges_cpu[4] passed failure passed passed - -
+tests.diffusion.distributed.test_expert_parallel_layout::test_non_moe_ep_fails_before_vllm_ep_remap passed failure passed passed - -
+tests.diffusion.distributed.test_pipeline_parallel::test_predict_noise[pp2-no_cfg] passed failure passed passed - -
+tests.diffusion.distributed.test_pipeline_parallel::test_predict_noise[pp3-no_cfg] passed failure passed passed - -
+tests.diffusion.distributed.test_pipeline_parallel::test_scheduler_step[pp2-cfg2-true_cfg] passed failure passed passed - -
+tests.diffusion.distributed.test_pipeline_parallel::test_scheduler_step[pp2-no_cfg] passed failure passed passed - -
+tests.e2e.features.fullduplex.test_mage_vl_serving::test_mage_vl_rejects_duplicate_session_and_releases_disconnect passed failure passed passed - -
+tests.e2e.features.fullduplex.test_mage_vl_serving::test_mage_vl_websocket_runs_gate_and_generation passed failure passed passed - -
+tests.helpers.tests.test_runtime_stage_cli::test_stage_cli_builds_headless_replica_cmd passed failure passed passed - -
+tests.host_weight_runtime.test_runtime_resolution::test_domain_lock_timeout_and_fresh_runtime_recovery[preferred-canonical_fallback] passed failure passed passed - -
+tests.host_weight_runtime.test_runtime_resolution::test_domain_lock_timeout_and_fresh_runtime_recovery[required-failed] passed failure failure passed passed passed
+tests.metrics.test_stat_logger::test_memory_snapshots_aggregate_shared_frontends passed failure passed failure failure failure
+tests.model_executor.models.cosyvoice3.test_cosyvoice3_dspark::test_ras_dynamic_dynamo_tracing_matches_eager_across_shapes passed failure passed passed - -
+tests.model_executor.models.higgs_audio_v3.test_higgs_audio_v3.TestSamplerMethods::test_terminal_rampdown_frame_is_emitted_before_done passed failure passed passed - -
+tests.model_executor.models.minicpmo_4_5.duplex.test_input::test_video_only_bypasses_partial_microphone_audio_and_restores_on_rollback passed failure passed passed - -
+tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output::test_codec_penalty_carries_previous_segment_through_reordered_slots[16-cuda] skipped failure skipped skipped - -
+tests.model_executor.models.minicpmo_4_5.test_minicpmo_talker_output::test_codec_penalty_carries_previous_segment_through_reordered_slots[3-cuda] skipped failure skipped skipped - -
+tests.model_executor.models.minicpmo_4_5.test_talker_batching::test_cpu_codec_transport_preserves_embedding_and_owns_delta[3-dtype0-cuda] skipped failure skipped skipped - -
+tests.model_executor.models.minicpmo_4_5.test_talker_cuda_state::test_native_prelude_capture_warmup_is_rejected skipped failure skipped skipped - -
+tests.model_executor.models.minicpmo_4_5.test_talker_cuda_state::test_native_sampling_matches_independent_generators_and_history[True-False-cuda] skipped failure skipped skipped - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_batched_chunked_decode_groups_exact_phases passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_batched_stateful_growing_suffix_matches_per_request[xvec] passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_batched_stateful_rolling_suffix_matches_per_request[icl] passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_dummy_request_does_not_record_pre_capture_shape_fallback passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_eager_backend_max_batch_size_splits_each_phase_group passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_xvec_delta_chunks_route_through_all_reachable_graph_phases passed failure passed passed - -
+tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode::test_xvec_first_chunk_uses_prefixless_initializer passed failure passed passed - -
+tests.model_executor.models.test_breeze_tts_2::test_reference_encoder_loads_flat_codec_checkpoint_and_matches_its_codes passed failure passed passed - -
+tests.quantization.test_quack_fp8_runtime::test_compiled_dispatch_falls_back_on_quack_failure passed failure passed passed - -
+tests.quantization.test_quack_fp8_runtime::test_dispatch_custom_op_contract[True-False] passed failure passed passed - -
+tests.quantization.test_quack_fp8_runtime::test_scale_validation_does_not_recompile_for_each_layer[True-out_dtype0] passed failure passed passed - -

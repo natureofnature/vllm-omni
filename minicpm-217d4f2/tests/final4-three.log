@@ -1,0 +1,2 @@
+FAILED tests/metrics/test_stat_logger.py::test_memory_snapshots_aggregate_shared_frontends
+1 failed, 2 passed, 17 warnings in 182.53s (0:03:02)

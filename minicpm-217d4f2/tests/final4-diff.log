@@ -1,0 +1,3 @@
+FAILED tests/diffusion/attention/test_ulysses_uaa.py::test_default_ulysses_import_does_not_require_optional_symmem_backend
+FAILED tests/host_weight_runtime/test_runtime_resolution.py::test_domain_lock_timeout_and_fresh_runtime_recovery[required-failed]
+2 failed, 28 passed, 5 skipped, 18 warnings in 430.96s (0:07:10)

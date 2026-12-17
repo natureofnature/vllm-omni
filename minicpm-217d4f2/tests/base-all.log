@@ -1,0 +1,7 @@
+created: 4/4 workers
+4 workers [49672 items]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[200]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[500]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[404]
+FAILED tests/benchmarks/duplex/test_omni_duplex_eval_serving.py::test_profile_stop_preserves_completed_benchmark[503]
+= 856 failed, 48339 passed, 362 skipped, 1 xfailed, 362 warnings, 296 errors, 3 subtests passed in 2676.06s (0:44:36) =

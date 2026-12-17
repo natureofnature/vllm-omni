@@ -1,0 +1,7 @@
+E   AssertionError: assert [({'end_ms': ...': 'speak'},)] == [({'end_ms': ...: 'listen'},)]
+E   AssertionError: assert ['input_audio...er.processed'] == ['error', 'in...er.processed']
+E   AssertionError: assert 32000 == 32008
+FAILED tests/engine/duplex/test_minicpmo_input_clock.py::test_thinker_only_drain_reports_listen_after_speech
+FAILED tests/engine/duplex/test_minicpmo_input_clock.py::test_manual_input_clock_rejects_joint_frames_before_buffering
+FAILED tests/engine/duplex/test_minicpmo_input_clock.py::test_joint_frame_budget_follows_buffered_pcm_until_clear
+3 failed, 21 deselected, 2 warnings in 2.57s

@@ -1,0 +1,468 @@
+{
+  "date": "20261217-093532",
+  "endpoint_type": "openai-realtime-duplex",
+  "backend": "openai-realtime-duplex",
+  "label": null,
+  "model_id": "openbmb/MiniCPM-o-4_5",
+  "tokenizer_id": "<MODEL>",
+  "num_prompts": 1,
+  "request_rate": "inf",
+  "burstiness": 1.0,
+  "max_concurrency": 1,
+  "duration": 34.58653613401111,
+  "completed": 1,
+  "failed": 0,
+  "total_input_tokens": 0,
+  "total_output_tokens": 16,
+  "request_throughput": 0.02891298498714467,
+  "request_goodput": null,
+  "output_throughput": 0.46260775979431473,
+  "total_token_throughput": 0.46260775979431473,
+  "total_audio_duration_s": 2.4,
+  "total_audio_frames": 57600,
+  "audio_throughput": 0.06939116396914721,
+  "total_images": 0,
+  "image_throughput": 0.0,
+  "average_pixels_per_image": 0.0,
+  "mean_denoise_step_latency_ms": 0.0,
+  "total_video_duration_s": 0,
+  "total_video_frames": 0,
+  "video_throughput": 0.0,
+  "mean_video_rtf": 0.0,
+  "median_video_rtf": 0.0,
+  "percentiles_video_rtf": [
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "mean_video_generation_ms": 0.0,
+  "median_video_generation_ms": 0.0,
+  "percentiles_video_generation_ms": [
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "mean_peak_memory_mb": 0.0,
+  "median_peak_memory_mb": 0.0,
+  "percentiles_peak_memory_mb": [
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "stage_durations_mean": {},
+  "stage_durations_p50": {},
+  "stage_durations_p99": {},
+  "max_output_tokens_per_s": null,
+  "max_concurrent_requests": 1,
+  "rtfx": 0.0,
+  "num_ttft_samples": 1,
+  "num_tpot_samples": 1,
+  "num_itl_samples": 0,
+  "num_audio_ttfp_samples": 1,
+  "num_audio_rtf_samples": 1,
+  "benchmark_end_time": "2026-12-17T09:35:32.238708",
+  "request_cached_tokens": [
+    null
+  ],
+  "request_latencies_s": [
+    33.491043083005934
+  ],
+  "request_audio_ttfp_s": [
+    0.969113
+  ],
+  "timed_out_requests": 0,
+  "cancelled_after_timeout_requests": 0,
+  "request_audio_metrics": [
+    null
+  ],
+  "duplex_request_metrics": [
+    {
+      "sample_id": "3",
+      "split": "PR_correction",
+      "session_id": "3",
+      "request_index": 0,
+      "response_id": "resp-duplex-9dfa79a877054f90bb532be6b239305b-0-78b6a062",
+      "source": "server_request_start_and_client_receive",
+      "measurement_origin": {
+        "ttft": "accepted native-append start to first non-empty text output; pending turns keep the latest append before first output, so overlapping user speech shortens TTFT",
+        "ttfp": "accepted native-append start to first audio output; pending turns keep the latest append before first output, so overlapping user speech shortens TTFP",
+        "tpot": "Stage-0 engine mean time per output token",
+        "rtf": "response.created client receive to last audio packet divided by emitted audio duration"
+      },
+      "ttft_ms": 969.1129340062616,
+      "ttfp_ms": 969.1129340062616,
+      "audio_generation_ms": 151.409,
+      "audio_duration_ms": 2400.0,
+      "response_created_to_first_text_ms": 2.438,
+      "response_created_to_first_audio_ms": 2.34,
+      "tpot_ms": 19.849450000597592,
+      "client_ttfp_ms": 976.72,
+      "client_audio_generation_ms": 1125.788,
+      "client_measurement_origin": {
+        "ttfp": "last input_audio_buffer.append client send before this response.created receive (after the previous response.created receive or after_s) to first audio packet",
+        "rtf": "last input_audio_buffer.append client send before this response.created receive (after the previous response.created receive or after_s) to last audio packet divided by emitted audio duration"
+      },
+      "rtf": 0.063087,
+      "client_rtf": 0.469078,
+      "stages": {
+        "0": {
+          "source": "engine_stage_metrics",
+          "output_unit_type": "text",
+          "output_token_count": 16,
+          "ttft_ms": 138.0443572998047,
+          "tpot_ms": 19.849450000597592,
+          "itls_ms": [
+            23.230178994708695,
+            19.783231007750146,
+            19.287756993435323,
+            19.39746800053399,
+            19.335877004778013,
+            19.224545991164632,
+            19.210757003747858,
+            20.13817400438711,
+            19.56878899363801,
+            19.513909006491303,
+            19.53093899646774,
+            20.043593001901172,
+            19.77763100876473
+          ],
+          "inter_token_interval_ms": {
+            "count": 13,
+            "mean": 19.85,
+            "p50": 19.531,
+            "p95": 23.23,
+            "max": 23.23
+          }
+        },
+        "1": {
+          "source": "engine_stage_metrics",
+          "output_unit_type": "stream",
+          "output_unit_count": 60,
+          "ttfc_ms": 142.4570083618164,
+          "tpop_ms": 0.007688999176025391,
+          "icls_ms": [],
+          "inter_chunk_interval_ms": {
+            "count": 0,
+            "mean": 0.0,
+            "p50": 0.0,
+            "p95": 0.0,
+            "max": 0.0
+          }
+        }
+      },
+      "stage0_tokens": {
+        "source": "engine_stage_metrics",
+        "output_unit_type": "text",
+        "output_token_count": 16,
+        "ttft_ms": 138.0443572998047,
+        "tpot_ms": 19.849450000597592,
+        "itls_ms": [
+          23.230178994708695,
+          19.783231007750146,
+          19.287756993435323,
+          19.39746800053399,
+          19.335877004778013,
+          19.224545991164632,
+          19.210757003747858,
+          20.13817400438711,
+          19.56878899363801,
+          19.513909006491303,
+          19.53093899646774,
+          20.043593001901172,
+          19.77763100876473
+        ],
+        "inter_token_interval_ms": {
+          "count": 13,
+          "mean": 19.85,
+          "p50": 19.531,
+          "p95": 23.23,
+          "max": 23.23
+        }
+      },
+      "stage_metrics": {
+        "0": {
+          "num_tokens_in": 5181,
+          "num_tokens_out": 16,
+          "stage_gen_time_ms": 674.2855850170599,
+          "postprocess_time_ms": 0.0,
+          "audio_duration_s": 0.0,
+          "image_pixels": 0,
+          "output_unit_count": 16,
+          "serving_time_to_first_output_ms": 160.71701049804688,
+          "vllm_ttft_ms": 138.0443572998047,
+          "inter_output_latencies_ms": [
+            22.134065628051758,
+            20.151376724243164,
+            18.94998550415039,
+            19.17719841003418,
+            19.29926872253418,
+            19.763946533203125,
+            18.551111221313477,
+            19.255399703979492,
+            19.802570343017578,
+            18.97430419921875,
+            19.121170043945312,
+            18.30577850341797,
+            18.90707015991211
+          ],
+          "inter_output_latency_ms": 19.41486505361704,
+          "vllm_itls_ms": [
+            23.230178994708695,
+            19.783231007750146,
+            19.287756993435323,
+            19.39746800053399,
+            19.335877004778013,
+            19.224545991164632,
+            19.210757003747858,
+            20.13817400438711,
+            19.56878899363801,
+            19.513909006491303,
+            19.53093899646774,
+            20.043593001901172,
+            19.77763100876473
+          ],
+          "vllm_itl_ms": 19.849450000597592,
+          "vllm_tpot_ms": 19.849450000597592,
+          "stage_id": 0,
+          "final_output_type": null,
+          "finish_reason": "stop",
+          "rx_transfer_bytes": 0,
+          "rx_decode_time_ms": 0.0,
+          "rx_in_flight_time_ms": 0.0,
+          "audio_frames": 0,
+          "audio_sample_rate": 0,
+          "denoise_step_latency_ms": 0.0,
+          "output_unit_type": "text",
+          "image_time_to_first_output_ms": 0.0,
+          "time_per_output_unit_ms": 18.71669292449951,
+          "orchestrator_dispatch_wait_ms": 0.1311610103584826,
+          "orchestrator_dispatch_wait_max_ms": 0.04989000444766134,
+          "orchestrator_dispatch_batches": 3
+        },
+        "1": {
+          "num_tokens_in": 0,
+          "num_tokens_out": 60,
+          "stage_gen_time_ms": 21237.338658014778,
+          "postprocess_time_ms": 0.0,
+          "audio_duration_s": 0.0,
+          "image_pixels": 0,
+          "output_unit_count": 60,
+          "serving_time_to_first_output_ms": 142.4570083618164,
+          "vllm_ttft_ms": 8864.2737865448,
+          "inter_output_latencies_ms": [],
+          "inter_output_latency_ms": 0.0,
+          "vllm_itls_ms": [],
+          "vllm_itl_ms": 0.0,
+          "stage_id": 1,
+          "final_output_type": null,
+          "finish_reason": "stop",
+          "rx_transfer_bytes": 0,
+          "rx_decode_time_ms": 0.0,
+          "rx_in_flight_time_ms": 0.0,
+          "audio_frames": 0,
+          "audio_sample_rate": 0,
+          "denoise_step_latency_ms": 0.0,
+          "output_unit_type": "stream",
+          "image_time_to_first_output_ms": 0.0,
+          "time_per_output_unit_ms": 0.007688999176025391,
+          "orchestrator_dispatch_wait_ms": 0.03278000804129988,
+          "orchestrator_dispatch_wait_max_ms": 0.03278000804129988,
+          "orchestrator_dispatch_batches": 1
+        }
+      }
+    }
+  ],
+  "num_duplex_response_ttft_ms_samples": 1,
+  "mean_duplex_response_ttft_ms": 969.113,
+  "median_duplex_response_ttft_ms": 969.113,
+  "p99_duplex_response_ttft_ms": 969.113,
+  "num_duplex_response_ttfp_ms_samples": 1,
+  "mean_duplex_response_ttfp_ms": 969.113,
+  "median_duplex_response_ttfp_ms": 969.113,
+  "p99_duplex_response_ttfp_ms": 969.113,
+  "num_duplex_client_ttfp_ms_samples": 1,
+  "mean_duplex_client_ttfp_ms": 976.72,
+  "median_duplex_client_ttfp_ms": 976.72,
+  "p99_duplex_client_ttfp_ms": 976.72,
+  "num_duplex_client_rtf_samples": 1,
+  "mean_duplex_client_rtf": 0.469078,
+  "median_duplex_client_rtf": 0.469078,
+  "p99_duplex_client_rtf": 0.469078,
+  "duplex_session_metrics": [
+    {
+      "sample_id": "3",
+      "split": "PR_correction",
+      "session_id": "3",
+      "audio_turn_count": 1,
+      "ttft_ms": {
+        "count": 1,
+        "mean": 969.113,
+        "p50": 969.113,
+        "p99": 969.113
+      },
+      "ttfp_ms": {
+        "count": 1,
+        "mean": 969.113,
+        "p50": 969.113,
+        "p99": 969.113
+      },
+      "rtf": {
+        "count": 1,
+        "mean": 0.063087,
+        "p50": 0.063087,
+        "p99": 0.063087
+      },
+      "client_ttfp_ms": {
+        "count": 1,
+        "mean": 976.72,
+        "p50": 976.72,
+        "p99": 976.72
+      },
+      "client_rtf": {
+        "count": 1,
+        "mean": 0.469078,
+        "p50": 0.469078,
+        "p99": 0.469078
+      },
+      "tpot_ms": {
+        "count": 1,
+        "mean": 19.849,
+        "p50": 19.849,
+        "p99": 19.849
+      },
+      "stages": {
+        "0": {
+          "ttft_ms": {
+            "count": 1,
+            "mean": 138.044,
+            "p50": 138.044,
+            "p99": 138.044
+          },
+          "tpot_ms": {
+            "count": 1,
+            "mean": 19.849,
+            "p50": 19.849,
+            "p99": 19.849
+          }
+        },
+        "1": {
+          "ttfc_ms": {
+            "count": 1,
+            "mean": 142.457,
+            "p50": 142.457,
+            "p99": 142.457
+          },
+          "tpop_ms": {
+            "count": 1,
+            "mean": 0.008,
+            "p50": 0.008,
+            "p99": 0.008
+          }
+        }
+      },
+      "stream_ttft_ms": 29988.215,
+      "stream_ttfp_ms": 29988.117,
+      "stream_rtf": 12.557161,
+      "stream_audio_generation_ms": 30137.186,
+      "stream_audio_duration_ms": 2400.0,
+      "stream_measurement_origin": {
+        "ttft": "input stream start to first non-empty text delta",
+        "ttfp": "input stream start to first audio packet",
+        "rtf": "input stream start-to-last-audio receive time divided by total emitted audio duration; includes concurrent realtime input"
+      },
+      "unit_lags_s": [
+        14.023446810999303,
+        13.160774382995442,
+        12.288593657998717,
+        11.419843360999948,
+        10.552416564009036,
+        9.685282561011263,
+        8.813442637998378,
+        7.9450643729942385,
+        7.075752812001156,
+        6.216514742001891,
+        5.349443198996596,
+        4.477551194999251,
+        3.609805065992987,
+        2.7416523530118866,
+        1.869703390999348,
+        1.005932372994721,
+        0.13936543400632218,
+        0.14221487699251156,
+        0.14093594699807,
+        10.978069438002422,
+        10.060017540003173,
+        9.134118278001552,
+        8.131551560989465,
+        7.1317788180022035,
+        6.130333401990356,
+        5.1276467939896975,
+        4.127160574993468,
+        3.1274251819995698,
+        2.1264741600025445,
+        1.126434784004232,
+        0.13721164599701297
+      ],
+      "units_expected": 31,
+      "units_completed": 31,
+      "units_on_time": 4,
+      "units_missed": 27,
+      "sessions_failed": 0
+    }
+  ],
+  "unit_lag_s": {
+    "count": 31,
+    "p50": 6.130333401990356,
+    "p90": 11.419843360999948,
+    "p99": 13.764645082598143,
+    "max": 14.023446810999303
+  },
+  "units_expected": 31,
+  "units_completed": 31,
+  "units_on_time": 4,
+  "units_missed": 27,
+  "sessions_failed": 0,
+  "unit_miss_rate": 0.8709677419354839,
+  "duplex_stream_ttft_ms": {
+    "count": 1,
+    "mean": 29988.215,
+    "p50": 29988.215,
+    "p99": 29988.215
+  },
+  "duplex_stream_ttfp_ms": {
+    "count": 1,
+    "mean": 29988.117,
+    "p50": 29988.117,
+    "p99": 29988.117
+  },
+  "duplex_stream_rtf": {
+    "count": 1,
+    "mean": 12.557161,
+    "p50": 12.557161,
+    "p99": 12.557161
+  },
+  "omni_duplex_eval": {
+    "response_root": "responses",
+    "published": 1,
+    "published_with_unfinished_responses": 0,
+    "failed_diagnostics": 0,
+    "admission_without_result": [],
+    "artifact_errors": [],
+    "duplex_retried_samples": 0,
+    "duplex_retry_count": 0,
+    "duplex_admission_retry_count": 0,
+    "duplex_admission_wait_ms_total": 390.8497689990327
+  },
+  "request_count": 1,
+  "successful_audio_requests": 1,
+  "duplex_metric_aggregation": "session",
+  "mean_ttft_ms": 969.113,
+  "median_ttft_ms": 969.113,
+  "p99_ttft_ms": 969.113,
+  "mean_tpot_ms": 19.8494500005976,
+  "median_tpot_ms": 19.8494500005976,
+  "p99_tpot_ms": 19.8494500005976
+}
