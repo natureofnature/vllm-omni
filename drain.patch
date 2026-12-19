@@ -1,0 +1,48 @@
+diff --git a/vllm_omni/benchmarks/omniinteract.py b/vllm_omni/benchmarks/omniinteract.py
+index 16d3f6122..6c181983a 100644
+--- a/vllm_omni/benchmarks/omniinteract.py
++++ b/vllm_omni/benchmarks/omniinteract.py
+@@ -1051,6 +1051,7 @@ class _RealtimeSession:
+             )
+ 
+         self.events = EventCollector()
++        self.last_commit_from: int | None = None
+         self._client = DuplexClient(
+             self.url,
+             model=config.model,
+@@ -1084,6 +1085,7 @@ class _RealtimeSession:
+         await self._client.send(event)
+ 
+     async def commit(self) -> None:
++        self.last_commit_from = len(self.events.events)
+         await self._client.commit()
+ 
+     async def send_playback_ack(self, response_id: str, played_ms: int) -> None:
+@@ -1255,7 +1257,8 @@ async def run_omniinteract_case(
+             try:
+                 input_duration_s = len(pcm) / (PCM16_SAMPLE_RATE * PCM16_BYTES_PER_SAMPLE)
+                 upload_timeout_s = config.timeout_s + input_duration_s
+-                if _wants_annotation_video_clock(client):
++                annotation_clock = _wants_annotation_video_clock(client)
++                if annotation_clock:
+                     from vllm_omni.model_executor.models.aura_omni.benchmarks.omniinteract_clock import (
+                         ANNOTATION_VIDEO_FPS,
+                         stream_annotation_clock,
+@@ -1298,8 +1301,15 @@ async def run_omniinteract_case(
+                         settle_s=_COMPLETION_SETTLE_S,
+                     )
+                 else:
+-                    commit_from = len(client.events.events)
+-                    await client.commit()
++                    if annotation_clock:
++                        # The clock commits each input turn itself. Drain the
++                        # last real commit, whose reply may already be in the collector.
++                        commit_from = client.last_commit_from
++                        if commit_from is None:
++                            raise ValueError("Annotation clock finished without committing input")
++                    else:
++                        commit_from = len(client.events.events)
++                        await client.commit()
+                     await wait_for_session_completion(
+                         client,
+                         playback,

@@ -1,0 +1,141 @@
+{
+  "e_baseline-0-0.wav": {
+    "dataset_id": "0",
+    "text": "The girl playing the violin is wearing an orange dress.",
+    "seconds": 4.16,
+    "rms": 2841.76,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        167.09,
+        96000
+      ],
+      [
+        292.32,
+        72960
+      ]
+    ],
+    "sha256": "e19ffe7b10bf0b0f420bb47d12db6790f3d35d6d4dd498f50031eb8459bdded2"
+  },
+  "e_baseline-90-0.wav": {
+    "dataset_id": "90",
+    "text": "He's playing the guitar.",
+    "seconds": 1.6,
+    "rms": 2484.747,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        88.31,
+        46080
+      ]
+    ],
+    "sha256": "5df1467fa58a29d06146da7486514db0148451bd703c4516e275609b56ca64af"
+  },
+  "e_dflash-0-0.wav": {
+    "dataset_id": "0",
+    "text": "The girl playing the violin is wearing an orange dress.",
+    "seconds": 3.6,
+    "rms": 3173.415,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        165.45,
+        96000
+      ],
+      [
+        247.13,
+        46080
+      ]
+    ],
+    "sha256": "d8281bb45eb6273fff4d5892ecb556f7498fe4b6212259096f00855ab265ac00"
+  },
+  "e_dflash-90-0.wav": {
+    "dataset_id": "90",
+    "text": "Yes, he's playing an acoustic guitar.",
+    "seconds": 3.92,
+    "rms": 2649.707,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        171.86,
+        96000
+      ],
+      [
+        279.33,
+        61440
+      ]
+    ],
+    "sha256": "81cfab9e25921e789f3ea225fdf0768a90585c729146bf8a7ccce4464805b775"
+  },
+  "f_baseline-0-0.wav": {
+    "dataset_id": "0",
+    "text": "The girl playing the violin is wearing an orange dress.",
+    "seconds": 3.68,
+    "rms": 1964.561,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        175.99,
+        96000
+      ],
+      [
+        261.6,
+        49920
+      ]
+    ],
+    "sha256": "1853c9d9ea3e8a1442eb79f859a8a43c59106bebba4287b4abf84151a38cb428"
+  },
+  "f_baseline-90-0.wav": {
+    "dataset_id": "90",
+    "text": "Yes, he's playing the bass.",
+    "seconds": 2.16,
+    "rms": 2918.489,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        163.36,
+        72960
+      ]
+    ],
+    "sha256": "0a311790a47b2f80e9ef0c44049d914375bb2e9700e99874db895650f6d30d6b"
+  },
+  "f_dflash-0-0.wav": {
+    "dataset_id": "0",
+    "text": "The girl playing the violin is wearing an orange dress.",
+    "seconds": 4.16,
+    "rms": 2272.786,
+    "packets": [
+      [
+        0.0,
+        30720
+      ],
+      [
+        160.65,
+        96000
+      ],
+      [
+        284.79,
+        72960
+      ]
+    ],
+    "sha256": "5c002c3fcc60109302ef0db63175e3782feb732e07ab2373f7c61d9c10e0c9ac"
+  }
+}

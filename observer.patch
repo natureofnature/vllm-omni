@@ -1,0 +1,19 @@
+--- a/vllm_omni/core/sched/omni_scheduler_mixin.py
++++ b/vllm_omni/core/sched/omni_scheduler_mixin.py
+@@ -32,6 +32,8 @@
+ from vllm.v1.metrics.stats import SchedulerStats
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
++
++from vllm_omni.core.sched.aura_bench_counts import attach as _aura_bench_attach
+ 
+ from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
+ from vllm_omni.core.sched.omni_scheduling_coordinator import (
+@@ -1613,6 +1615,7 @@
+         cudagraph_stats: CUDAGraphStat | None,
+         perf_stats: PerfStats | None,
+     ) -> None:
++        _aura_bench_attach(self, spec_decoding_stats)
+         pending = getattr(self, "_pending_kv_connector_stats", None)
+         if pending is not None:
+             kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending
