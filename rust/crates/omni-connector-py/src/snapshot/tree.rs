@@ -98,6 +98,7 @@ impl<'py> Copier<'py> {
         if value.is_instance(&self.tensor)? {
             self.tensor(value)
         } else if let Ok(mapping) = value.cast::<PyDict>() {
+            super::rows::ordinary(mapping)?;
             let out = PyDict::new(py);
             for k in mapping.keys().iter() {
                 out.set_item(&k, self.apply(&value.get_item(&k)?, depth + 1)?)?;
@@ -141,6 +142,8 @@ fn merge<'py>(
     if depth > 64 {
         return Err(PyValueError::new_err("snapshot nesting limit exceeded"));
     }
+    super::rows::ordinary(base)?;
+    super::rows::ordinary(extra)?;
     let merged = base.copy()?;
     for (k, value) in extra.iter() {
         if let (Some(current), Ok(additions)) = (base.get_item(&k)?, value.cast::<PyDict>()) {

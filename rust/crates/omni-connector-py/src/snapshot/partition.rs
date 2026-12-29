@@ -156,6 +156,7 @@ pub(super) fn partition_output<'py>(
     finalize: Option<Bound<'py, PyAny>>,
     client_keys: Option<Vec<String>>,
 ) -> PyResult<Rows<'py>> {
+    super::rows::ordinary(payload)?;
     if async_chunk && payload.is_empty() {
         return Ok((None, None));
     }

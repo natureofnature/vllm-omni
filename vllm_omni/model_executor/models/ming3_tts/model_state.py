@@ -75,6 +75,8 @@ class _LatentRowsSnapshot(PackedOutputSnapshot):
     cannot overwrite them before the runner's copy completes.
     """
 
+    _native_row_layout = "paired_latents"
+
     def __init__(
         self, latent: torch.Tensor, emitted: torch.Tensor, *, latent_key: str, flag_key: str, partitioned: bool
     ) -> None:

@@ -7,6 +7,7 @@
 mod partition;
 mod qwen;
 mod routing;
+mod rows;
 mod tree;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -17,6 +18,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SNAPSHOT_API_VERSION", 1)?;
     module.add_class::<SnapshotPlan>()?;
     module.add_function(wrap_pyfunction!(copy_prepacked_output, module)?)?;
+    module.add_function(wrap_pyfunction!(rows::row_snapshot_partitioned, module)?)?;
+    module.add_function(wrap_pyfunction!(rows::copy_row_snapshot, module)?)?;
     module.add_function(wrap_pyfunction!(qwen::qwen3_frame_finalizer, module)?)?;
     module.add_function(wrap_pyfunction!(tree::copy_output_tree, module)?)?;
     module.add_function(wrap_pyfunction!(tree::merge_output_trees, module)?)?;
@@ -244,6 +247,7 @@ struct SnapshotPlan {
 impl SnapshotPlan {
     #[new]
     fn new(payload: &Bound<'_, PyDict>) -> PyResult<Self> {
+        rows::ordinary(payload)?;
         let py = payload.py();
         let torch = py.import("torch")?;
         let tensor = torch.getattr("Tensor")?;

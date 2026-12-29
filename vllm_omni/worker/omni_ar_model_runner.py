@@ -78,6 +78,9 @@ _PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
 
 
+_PACKED_TYPES = (PackedOutputSnapshot, NativePackedOutputSnapshot)
+
+
 def _snapshot_backend(runner: object) -> ModuleType | None:
     if getattr(getattr(runner, "_omni_data_plane", None), "backend", None) == "rust_full":
         return import_module("_omni_shm")
@@ -646,8 +649,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if finalize_multimodal is not None or streaming_audio is not None:
                 raise ValueError("Mooncake Thinker captures cannot use model-owned output materialization")
             finalize_output = mooncake_rewrite.finalize(finalize_output)
+        snapshots = _snapshot_backend(self)
         defer_full_payload_d2h = (
             need_pooler
+            and not (snapshots is not None and isinstance(multimodal_outputs, _PACKED_TYPES))
             and not async_chunk
             and prefix_cache_rewrite is None
             and mooncake_rewrite is None
@@ -656,7 +661,6 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self, "_omni_data_plane", None) is not None
             and bool(getattr(self._omni_data_plane, "_can_send", False))
         )
-        snapshots = _snapshot_backend(self)
         frame_hook = getattr(self.model, "make_frame_finalizer", None)
         if (
             callable(frame_hook)
@@ -934,16 +938,17 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return slices or None
 
     def _retain_multimodal_outputs(self, outputs: dict[str, Any]) -> dict[str, Any]:
+        # Model-owned slabs carry the late producer event. A dict traversal
+        # would drop both the event and the mapping from slabs to request rows.
+        if isinstance(outputs, _PACKED_TYPES):
+            if type(outputs) not in _PACKED_TYPES and (native := _snapshot_backend(self)) is not None:
+                native.row_snapshot_partitioned(outputs)
+            return outputs
         if not bool(getattr(self.model_config, "async_chunk", False)) or not outputs:
             return outputs
         if getattr(self.model, "mm_outputs_fresh_per_step", False):
             # Freshly allocated each step and filled after sampling; nothing
             # overwrites them before the host copy.
-            return outputs
-        # A producer-side PackedOutputSnapshot already owns its device slabs
-        # for this forward and carries the event that makes them visible to
-        # the output copy stream. Repacking it would add a second GPU copy.
-        if isinstance(outputs, (PackedOutputSnapshot, NativePackedOutputSnapshot)):
             return outputs
         slot_index = self._async_mm_snapshot_cursor
         if self._async_mm_snapshot_pending[slot_index]:
@@ -1249,9 +1254,9 @@ def _async_copy_mm(
     """Non-blocking D2H copy of multimodal output tensors."""
     if not mm_outputs:
         return {}
-    if isinstance(mm_outputs, PackedOutputSnapshot):
-        if mm_outputs.producer_event is not None:
-            mm_outputs.producer_event.wait(copy_stream)
+    if isinstance(mm_outputs, _PACKED_TYPES):
+        if (event := mm_outputs.producer_event) is not None:
+            event.wait(copy_stream)
         return mm_outputs.copy_to_cpu(
             lambda tensor: _async_copy_tensor(tensor, copy_stream=copy_stream, pin_memory=pin_memory)
         )
@@ -1271,17 +1276,18 @@ def _native_copy_mm(
     *,
     copy_stream: torch.Stream,
     pin_memory: bool,
-) -> dict[str, Any]:
-    if not payload:
-        return {}
+    num_reqs: int | None = None,
+) -> dict[str, Any] | RequestOutputSnapshot:
     copy_tensor = partial(_async_copy_tensor, copy_stream=copy_stream, pin_memory=pin_memory)
-    if isinstance(payload, (PackedOutputSnapshot, NativePackedOutputSnapshot)):
-        if payload.producer_event is not None:
-            payload.producer_event.wait(copy_stream)
-        if isinstance(payload, NativePackedOutputSnapshot):
-            return payload.copy_to_cpu(copy_tensor)
-        return native.copy_prepacked_output(payload._leaves, payload._spec, payload._groups, copy_tensor)
-    return native.copy_output_tree(payload, copy_tensor)
+    if isinstance(payload, _PACKED_TYPES):
+        if (event := payload.producer_event) is not None:
+            event.wait(copy_stream)
+        if type(payload) is NativePackedOutputSnapshot:
+            return payload._plan.copy_to_cpu(copy_tensor)
+        if type(payload) is PackedOutputSnapshot:
+            return native.copy_prepacked_output(payload._leaves, payload._spec, payload._groups, copy_tensor)
+        return native.copy_row_snapshot(payload, copy_tensor, num_reqs)
+    return native.copy_output_tree(payload, copy_tensor) if payload else {}
 
 
 def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -1654,7 +1660,29 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self._partition_async_payload = (
             self._async_chunk if partition_async_payload is None else bool(partition_async_payload)
         )
-        self._defer_full_payload_d2h = bool(defer_full_payload_d2h)
+        # Retain the packed producer and its backing slabs through the
+        # completion event. A model may publish its event after capture.
+        self._packed_owners: tuple[dict, ...] = ()
+        if native_snapshots is not None:
+            extra = extra_multimodal_outputs[0] if extra_multimodal_outputs else None
+            self._packed_owners = tuple(
+                value for value in (multimodal_outputs, extra) if isinstance(value, _PACKED_TYPES)
+            )
+            for packed in self._packed_owners:
+                if type(packed) in _PACKED_TYPES:
+                    continue
+                if input_batch is None or input_batch.num_reqs != len(model_runner_output.req_ids):
+                    raise ValueError("Model-owned output snapshot needs a matching request batch")
+                if native_snapshots.row_snapshot_partitioned(packed, input_batch.num_reqs):
+                    if (
+                        not self._async_chunk
+                        or extra_multimodal_outputs is not None
+                        or streaming_audio is not None
+                        or finalize_multimodal is not None
+                        or finalize_pooler_payload is not None
+                    ):
+                        raise ValueError("Partitioned row snapshots require direct asynchronous output")
+        self._defer_full_payload_d2h = bool(defer_full_payload_d2h and not self._packed_owners)
         self._client_output_keys = client_output_keys
         self._finalize_output = finalize_output
         self._finalize_multimodal = finalize_multimodal
@@ -1767,10 +1795,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # Pooler output (hidden + multimodal) — async D2H
             self._hidden_cpu: torch.Tensor | None = None
             self._mm_cpu: dict[str, Any] = {}
-            self._mm_snapshot: dict[str, Any] = {}
-            copy_mm: Callable[..., dict[str, Any]] = _async_copy_mm
+            self._mm_snapshot: dict[str, Any] | RequestOutputSnapshot = {}
+            copy_mm: Callable[..., Any] = _async_copy_mm
             if native_snapshots is not None:
-                copy_mm = partial(_native_copy_mm, native_snapshots)
+                copy_mm = partial(_native_copy_mm, native_snapshots, num_reqs=self._num_reqs)
             self._streaming_audio = (
                 streaming_audio.to_cpu(
                     copy_stream, partial(_async_copy_tensor, copy_stream=copy_stream, pin_memory=pin_memory)
@@ -1861,6 +1889,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
 
     def get_output(self) -> OmniModelRunnerOutput:
         self.copy_event.synchronize()
+        self._packed_owners = ()
 
         # Sampled token ids
         sampled_token_ids: list[list[int]] = self.sampled_token_ids_np.tolist()

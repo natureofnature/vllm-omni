@@ -66,6 +66,8 @@ def _extension() -> Any:
         "decode_payload",
         "SnapshotPlan",
         "copy_prepacked_output",
+        "row_snapshot_partitioned",
+        "copy_row_snapshot",
         "qwen3_frame_finalizer",
         "partition_output",
         "copy_output_tree",

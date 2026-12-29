@@ -68,6 +68,8 @@ def _frame_seed(seed: int, frame: int) -> int:
 class _FrameRowsSnapshot(PackedOutputSnapshot):
     """One owned ``[num_reqs, 11]`` frame tensor; rows that sampled nothing are empty."""
 
+    _native_row_layout = "masked_codes"
+
     def __init__(self, frames: torch.Tensor, valid: list[bool], *, partitioned: bool) -> None:
         dict.__init__(self, {"codes": {"audio": self._rows(frames, valid)}})
         self._frames = frames

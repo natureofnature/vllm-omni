@@ -54,6 +54,8 @@ class _CodeRowsSnapshot(PackedOutputSnapshot):
     reuses; the raw-codec stage-input processor consumes NumPy rows directly.
     """
 
+    _native_row_layout = "indexed_codes"
+
     def __init__(
         self, codes: torch.Tensor, decode_rows: list[int], num_reqs: int, first_audio=None, *, partitioned: bool = False
     ) -> None:
