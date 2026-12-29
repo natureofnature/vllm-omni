@@ -20,6 +20,7 @@ import os
 import shutil
 import threading
 import time as _time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -375,6 +376,10 @@ class OrchestratorRequestState:
     finished_final_output_stage_ids: set[int] = field(default_factory=set)
     finished_stage_ids: set[int] = field(default_factory=set)
     pending_final_output: OutputMessage | None = None
+
+    # One opaque SHM stream per sample, shared by all native stages of this
+    # admission. Never use the logical ID to reclaim a newer admission.
+    shm_stream_ids: tuple[str, ...] = ()
 
     # Wall-clock timestamp when the client-facing engine request was accepted.
     request_timestamp: float = 0.0
@@ -1032,8 +1037,12 @@ class OrchestratorBase:
         """
         if not request_ids:
             return
+        release_ids: list[str] = []
+        for request_id in request_ids:
+            state = self.request_states.get(request_id)
+            release_ids.extend(getattr(state, "shm_stream_ids", ()) or (request_id,))
         for pool in self.stage_pools:
-            pool.schedule_release_request_resources(request_ids)
+            pool.schedule_release_request_resources(release_ids)
 
     def _release_request_bindings(self, request_ids: list[str]) -> None:
         """Release all stage-local route bindings for the given request ids."""
@@ -4478,6 +4487,7 @@ class Orchestrator(OrchestratorBase):
             sampling_params_list=msg.sampling_params_list,
             final_stage_id=final_stage_id,
             entry_stage_id=receiver_stage_id,
+            shm_stream_ids=self._new_shm_streams(receiver_stage_id, final_stage_id),
             final_output_stage_ids={final_stage_id},
             yield_stage_id=yield_stage_id,
             yield_stage_output=msg.stage_output,
@@ -4532,6 +4542,20 @@ class Orchestrator(OrchestratorBase):
             and self.stage_pools[stage_id].per_sample_kv
             and self.stage_pools[final_stage_id].stage_type == "diffusion"
         )
+
+    def _new_shm_streams(self, entry: int, final: int, n: int = 1) -> tuple[str, ...]:
+        """Qualify only routes where every payload peer speaks native SHM."""
+        # Parallel samples forwarded to diffusion use separate global KV keys.
+        # Diffusion receives no per-child stage payload on this route.
+        last = entry if n > 1 and self._feeds_per_sample_kv_stage(entry, final) else final
+        for stage in range(entry, last + 1):
+            config = getattr(self.stage_pools[stage], "stage_vllm_config", None)
+            model = getattr(config, "model_config", None)
+            connector = getattr(model, "stage_connector_config", None)
+            name = connector.get("name") if isinstance(connector, dict) else getattr(connector, "name", None)
+            if not uses_native_mrv2_data_plane(model) or name != "SharedMemoryConnector":
+                return ()
+        return tuple(uuid.uuid4().hex for _ in range(n))
 
     def _per_sample_kv_limit(self, stage_id: int) -> float:
         """Largest n for a per-sample KV request: the sending stage's ``max_num_seqs``."""
@@ -4683,6 +4707,7 @@ class Orchestrator(OrchestratorBase):
             sampling_params_list=sampling_params_list,
             final_stage_id=final_stage_id,
             entry_stage_id=stage_id,
+            shm_stream_ids=self._new_shm_streams(stage_id, final_stage_id, entry_n),
             final_output_stage_ids=final_output_stage_ids,
             yield_stage_id=msg.yield_stage_id,
             request_timestamp=float(msg.request_timestamp or _time.time()),
@@ -4831,11 +4856,22 @@ class Orchestrator(OrchestratorBase):
 
         self._cfg_tracker.register_companion(parent_id, role, companion_id)
 
+        # Native CFG scheduling pairs external IDs by removing the branch
+        # suffix. Qualify both halves with the *same* parent admission.
+        streams = parent_state.shm_stream_ids
+        companion_streams: tuple[str, ...] = ()
+        if streams:
+            suffix = companion_id.removeprefix(parent_id)
+            companion_streams = (
+                (streams[0] + suffix,) if suffix and suffix != companion_id else self._new_shm_streams(0, 0)
+            )
+
         companion_state = OrchestratorRequestState(
             request_id=companion_id,
             prompt=companion_prompt,
             sampling_params_list=sampling_params_list,
             final_stage_id=0,
+            shm_stream_ids=companion_streams,
             final_output_stage_ids={0},
             request_timestamp=parent_state.request_timestamp,
             trace=(

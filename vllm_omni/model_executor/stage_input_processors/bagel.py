@@ -284,12 +284,15 @@ def collect_cfg_kv_caches(
         Dict with keys like "cfg_text_past_key_values",
         "cfg_text_kv_metadata", etc.
     """
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import KVPrefetchConsumeError
+
     result: dict[str, Any] = {}
+    failure = None
 
     for role, companion_rid in cfg_request_ids.items():
         try:
             data, size = kv_transfer_manager.receive_kv_cache_for_request(companion_rid, target_device)
-            if data and "layer_blocks" in data:
+            if data is not None:
                 layer_blocks = data["layer_blocks"]
                 kv_obj = SimpleNamespace(**layer_blocks)
                 result[f"{role}_past_key_values"] = kv_obj
@@ -307,14 +310,14 @@ def collect_cfg_kv_caches(
                     role,
                     companion_rid,
                 )
-        except Exception as e:
-            logger.exception(
-                "Error collecting CFG KV cache for role=%s, rid=%s: %s",
-                role,
-                companion_rid,
-                e,
-            )
+        except Exception as exc:
+            # Drain all remaining branches before failing the request.
+            failure = failure or exc
 
+    if failure is not None:
+        if isinstance(failure, KVPrefetchConsumeError):
+            raise failure
+        raise KVPrefetchConsumeError(f"Failed to process companion KV for {request_id}") from failure
     return result
 
 

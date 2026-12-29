@@ -5048,6 +5048,191 @@ async def test_stage_pool_gives_each_sample_its_own_global_id(per_sample_kv: boo
     assert deserialize_additional_information(request.additional_information)["global_request_id"] == ["req"]
 
 
+def _native_shm_orchestrator(*, diffusion=False):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            supports_native_mrv2_data_plane=True,
+            stage_connector_config={"name": "SharedMemoryConnector"},
+            omni_kv_config={"per_sample_kv": diffusion},
+        )
+    )
+    pools = []
+    for stage, kind in enumerate(("llm", "diffusion" if diffusion else "llm")):
+        client: Any = FakeStageClient(stage_type=kind)
+        client.call_utility_async = AsyncMock()
+        pools.append(StagePool(stage, client, output_processor=FakeOutputProcessor(), stage_vllm_config=config))
+    return Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+    )
+
+
+async def _admit_shm_request(orch, n, final, tags):
+    request = OmniEngineCoreRequest.from_request(
+        _parallel_sample_request(n), additional_information=serialize_additional_information(tags)
+    )
+    await orch._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=request,
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[request.sampling_params, SamplingParams()],
+            final_stage_id=final,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+        )
+    )
+    return [args[0] for args in orch.stage_pools[0].stage_client.add_request_calls[-n:]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["breeze_tts_2", "chatterbox"])
+async def test_shm_generation_preserves_cfg_scheduler_pair(model, mocker):
+    from vllm_omni.core.sched.omni_cfg_ar_scheduler import OmniARScheduler, OmniCFGARScheduler
+
+    if model == "breeze_tts_2":
+        from vllm_omni.model_executor.models.breeze_tts_2.prompt import CFG_UNCOND_SUFFIX
+    else:
+        from vllm_omni.transformers_utils.configs.chatterbox import CFG_UNCOND_SUFFIX
+
+    def tags(role):
+        return {"cfg_group": {"role": role, "uncond_suffix": CFG_UNCOND_SUFFIX}}
+
+    orch = _native_shm_orchestrator()
+    (parent,) = await _admit_shm_request(orch, 1, 1, tags("cond"))
+    companion_id = "req" + CFG_UNCOND_SUFFIX
+    prompt = OmniEngineCoreRequest.from_request(
+        _parallel_sample_request(1), additional_information=serialize_additional_information(tags("uncond"))
+    )
+    prompt.request_id = prompt.external_req_id = companion_id
+    await orch._handle_add_companion(
+        AddCompanionRequestMessage(
+            companion_id=companion_id,
+            parent_id="req",
+            role="uncond",
+            prompt=prompt,
+            companion_prompt_text=None,
+            sampling_params_list=[prompt.sampling_params],
+        )
+    )
+    companion = orch.stage_pools[0].stage_client.add_request_calls[-1][0]
+    assert parent.external_req_id != "req"
+    assert companion.external_req_id == parent.external_req_id + CFG_UNCOND_SUFFIX
+
+    scheduler = OmniCFGARScheduler.__new__(OmniCFGARScheduler)
+    scheduler._pairs = {}
+    scheduler._request_pairs = {}
+    mocker.patch.object(OmniARScheduler, "add_request")
+    scheduler.add_request(parent)
+    scheduler.add_request(companion)
+    assert scheduler._pairs == {parent.external_req_id: {"cond": parent.request_id, "uncond": companion_id}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "final,tags,skip",
+    [
+        (0, {"omni_final_stage_id": 0}, True),
+        (0, {}, False),
+        (0, {"omni_final_stage_id": False}, False),
+        (1, {"omni_final_stage_id": 1}, False),
+    ],
+)
+async def test_parallel_sample_shm_keys_are_independent_of_chunk_counters(final, tags, skip):
+    from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+
+    orch = _native_shm_orchestrator(diffusion=final == 1)
+    wires = await _admit_shm_request(orch, 2, final, tags)
+    assert [wire.request_id for wire in wires] == ["0_req", "1_req"]
+    assert len({wire.external_req_id for wire in wires}) == 2
+    processor = orch.stage_pools[0].output_processor
+    assert [kwargs["request"].external_req_id for _, kwargs in processor.add_request_calls] == ["req", "req"]
+    plane = object.__new__(OmniRunnerDataPlane)
+    plane._stage_id = 0
+    for i, wire in enumerate(wires):
+        assert plane._request_omits_chunk_send_to_next_stage(wire.additional_information) is skip
+        if final == 1:
+            tags = deserialize_additional_information(wire.additional_information)
+            assert tags["global_request_id"] == [f"req-sample{i}"]
+    await orch._cleanup_request_ids(["req"])
+    await asyncio.gather(*(task for pool in orch.stage_pools for task in pool._release_flushers.values()))
+    orch.stage_pools[0].stage_client.call_utility_async.assert_awaited_once_with(
+        "omni_release_request_resources", [wire.external_req_id for wire in wires]
+    )
+
+
+@pytest.mark.asyncio
+async def test_mixed_connector_route_preserves_external_id():
+    orch = _native_shm_orchestrator()
+    orch.stage_pools[1]._stage_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(async_chunk=True, stage_connector_config={"name": "NixlConnector"})
+    )
+    [wire] = await _admit_shm_request(orch, 1, 1, {"omni_final_stage_id": 1})
+    assert wire.external_req_id == "req"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("atomic", [False, True])
+async def test_late_release_cannot_claim_or_unlink_reused_request(atomic):
+    from uuid import uuid4
+
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+    from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+
+    orch = _native_shm_orchestrator()
+    producer, consumer = orch.stage_pools
+    config = {"atomic_chunk_shm": atomic, "wakeup_scope": uuid4().hex}
+    receiver = SharedMemoryConnector({**config, "stage_id": 1})
+    model = SimpleNamespace(
+        stage_id=0,
+        async_chunk=True,
+        worker_type="ar",
+        custom_process_next_stage_input_func="vllm_omni.model_executor.stage_input_processors.miso_tts.talker2mimi_async_chunk",
+        stage_connector_config={"name": "SharedMemoryConnector", "extra": {**config, "stage_id": 0, "role": "sender"}},
+    )
+    plane = OmniRunnerDataPlane(SimpleNamespace(), model)
+    plane._custom_process_batch_func = lambda **kwargs: kwargs["pooling_outputs"]
+    old: list[str] = []
+    try:
+        for generation in (1, 2):
+            [wire] = await _admit_shm_request(orch, 1, 1, {"omni_final_stage_id": 1})
+            state = orch.request_states["req"]
+            await consumer.submit_initial("req", state, _parallel_sample_request(1))
+            incoming = consumer.stage_client.add_request_calls[-1][0]
+            assert incoming.external_req_id == wire.external_req_id
+            assert incoming.request_id == wire.request_id == "req"
+            await producer.submit_update("req", state, _parallel_sample_request(1))
+            assert producer.stage_client.add_request_calls[-1][0].external_req_id == wire.external_req_id
+            key = f"{wire.external_req_id}_0_0"
+            assert receiver.get("0", "1", key) is None
+            plane.register_request(SimpleNamespace(req_id="req", external_req_id=wire.external_req_id))
+            plane.complete_outputs(
+                req_ids=["req"], inter_stage_outputs=[{"generation": generation}], sampled_token_ids=[[1]]
+            )
+            if generation == 2:
+                assert wire.external_req_id != old[0]
+                assert plane.release_shm_resources(old) >= 1
+                assert not plane._deferred_shm_releases
+            plane.request_terminal({"req"})
+            assert not plane._native_requests
+            if generation == 2:
+                assert plane.release_shm_resources(old) == 0
+                assert receiver.get("0", "1", key)[0]["generation"] == 2
+            await orch._cleanup_request_ids(["req"])
+            await asyncio.gather(*(task for pool in orch.stage_pools for task in pool._release_flushers.values()))
+            old = producer.stage_client.call_utility_async.await_args.args[1]
+            assert old == [wire.external_req_id]
+    finally:
+        plane.close()
+        receiver.close()
+
+
 @pytest.mark.asyncio
 async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit(mocker) -> None:
     class FailingSecondSendClient(FakeStageClient):

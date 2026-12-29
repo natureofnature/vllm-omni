@@ -18,7 +18,13 @@ from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
-from vllm_omni.worker.delivery import DeliveryCancelledError, DeliveryState, OmniDeliveryManager
+from vllm_omni.worker.delivery import (
+    DeliveryCancelledError,
+    DeliveryState,
+    DeliveryTicket,
+    DeliveryTimeoutError,
+    OmniDeliveryManager,
+)
 from vllm_omni.worker.native_output_worker import NativeOutputWorker
 from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
@@ -1078,10 +1084,298 @@ def test_permanent_put_failure_fails_request_without_quarantine(raw_plane):
     assert raw_plane._native_output_error is None
     assert not raw_plane._delivery_manager.is_quarantined
     failures = raw_plane._permanent_send_failure_map()
-    assert "external" in failures
-    assert "send failed permanently" in failures["external"][1]
+    assert "internal" in failures
+    assert "send failed permanently" in failures["internal"][1]
     raw_plane._delivery_manager.create_ticket(request_id="other", put_key="other_0_0")
     _stop_save_thread(raw_plane)
+
+
+@pytest.fixture
+def delivery_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("vllm_omni.worker.delivery.time", SimpleNamespace(monotonic=lambda: clock.now))
+    return clock
+
+
+@pytest.mark.parametrize("waiter_first", [True, False])
+def test_in_flight_deadline_quarantines_in_both_orders(delivery_clock, waiter_first):
+    manager = OmniDeliveryManager(delivery_timeout_s=5)
+    ticket = manager.create_ticket(request_id="r", put_key="key")
+    assert ticket.mark_in_flight()
+    delivery_clock.now = 5
+    if waiter_first:
+        with pytest.raises(DeliveryTimeoutError):
+            ticket.wait()
+    assert not ticket.set_result()
+    with pytest.raises(DeliveryTimeoutError):
+        ticket.wait()
+    assert manager.is_quarantined
+    assert ticket.state is DeliveryState.FAILED
+
+
+def test_commit_before_deadline_survives_late_notification(delivery_clock, monkeypatch):
+    manager = OmniDeliveryManager(delivery_timeout_s=5)
+    ticket = manager.create_ticket(request_id="r", put_key="key")
+    assert ticket.mark_in_flight()
+    delivery_clock.now = 4.9
+    notify = ticket._event.set
+
+    def late_notify():
+        delivery_clock.now = 5.1
+        notify()
+
+    monkeypatch.setattr(ticket._event, "set", late_notify)
+    assert ticket.set_result()
+    ticket.wait()
+    assert not ticket.set_failed(RuntimeError("housekeeping failed"))
+    assert not manager.is_quarantined
+
+
+@pytest.mark.parametrize("when", ["queued", "between_attempts", "exhausted"])
+def test_output_worker_fences_failed_request_only(raw_plane, delivery_clock, monkeypatch, when):
+    plane = raw_plane
+    plane._delivery_manager = OmniDeliveryManager(delivery_timeout_s=5)
+    puts = []
+    errors: list[OmniConnectorOutput] = []
+    tickets = []
+    plane._omni_connector_output_sink = errors.append
+    gate = threading.Event()
+    save = plane._save_loop
+    wait = DeliveryTicket.wait
+    retry = plane._requeue_or_drop_failed_send
+
+    def delayed_save():
+        assert gate.wait(timeout=3)
+        save()
+
+    def observe_wait(ticket):
+        tickets.append(ticket)
+        if when == "queued" and len(tickets) == 1:
+            delivery_clock.now = ticket.deadline
+        wait(ticket)
+
+    def delayed_retry(task, **kwargs):
+        if when == "between_attempts":
+            assert task["completion"].state is DeliveryState.QUEUED
+            delivery_clock.now = task["completion"].deadline
+        retry(task, **kwargs)
+
+    def put(**kwargs):
+        key = kwargs["put_key"]
+        puts.append(key)
+        return key.startswith("other_"), 0, None
+
+    if when == "queued":
+        monkeypatch.setattr(plane, "_save_loop", delayed_save)
+    monkeypatch.setattr(DeliveryTicket, "wait", observe_wait)
+    monkeypatch.setattr(plane, "_requeue_or_drop_failed_send", delayed_retry)
+    _start_save_thread(plane, SimpleNamespace(put=put))
+    plane._MAX_SEND_RETRIES = 1
+    plane._start_output_worker(max_pending_batches=2)
+    plane.register_request(_new_request())
+    plane.register_request(_new_request("unrelated", "other"))
+    try:
+        # A tuple-producing builder queues two tickets before the first wait.
+        plane._custom_process_batch_func = lambda **kw: [({"c": 1}, {"c": 2})]
+        plane.enqueue_outputs(req_ids=["internal"], inter_stage_outputs=[{"c": 1}], sampled_token_ids=[[21]])
+        plane.drain_outputs()
+        gate.set()
+        assert tickets[0].state is DeliveryState.FAILED
+        assert tickets[1].state is DeliveryState.CANCELLED
+        assert not tickets[0].mark_in_flight()
+        assert not tickets[0].set_result()
+        assert len(errors) == 1
+        assert set(errors[0].permanent_send_failures) == {"internal"}
+        assert plane._native_requests["internal"].skip_chunk_send
+        plane._custom_process_batch_func = lambda **kw: kw["pooling_outputs"]
+        plane.enqueue_outputs(
+            req_ids=["internal", "unrelated"], inter_stage_outputs=[{"c": 3}, {"c": 4}], sampled_token_ids=[[22], [23]]
+        )
+        plane.drain_outputs()
+        assert not plane._delivery_manager.is_quarantined
+        assert plane._native_output_error is None
+        attempts = {"queued": 0, "between_attempts": 1, "exhausted": 2}[when]
+        assert puts == ["external_0_0"] * attempts + ["other_0_0"]
+        assert plane.request_terminal({"internal"}) == 0
+        assert len(errors) == 1
+        fresh = plane._delivery_manager.create_ticket(request_id="internal", put_key="fresh")
+        assert fresh.mark_in_flight()
+        assert fresh.set_result()
+    finally:
+        gate.set()
+        _stop_save_thread(plane)
+    assert not plane._pending_save_counts
+
+
+def test_full_payload_flush_exhaustion_is_not_delivery(raw_plane):
+    plane = raw_plane
+    plane._custom_process_func = None
+    _start_save_thread(plane, SimpleNamespace(put=lambda **kw: (False, 0, None)))
+    try:
+        assert plane.send_full_payload_outputs(None, {"internal": {"c": 1}}) == []
+        assert set(plane._permanent_send_failure_map()) == {"internal"}
+        assert not plane._delivery_manager.is_quarantined
+    finally:
+        _stop_save_thread(plane)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_output_worker_never_replays_uncertain_or_committed_put(raw_plane, delivery_clock, committed):
+    plane = raw_plane
+    calls = []
+
+    class Connector:
+        def put_with_commit(self, *, on_commit, **kwargs):
+            calls.append(kwargs["put_key"])
+            if committed:
+                delivery_clock.now = 0.9
+                on_commit()
+                delivery_clock.now = 1.1
+            raise OSError("transport fault")
+
+    _start_save_thread(plane, Connector())
+    plane._MAX_SEND_RETRIES = 3
+    plane._start_output_worker(max_pending_batches=2)
+    plane.register_request(_new_request())
+    try:
+        plane.enqueue_outputs(req_ids=["internal"], inter_stage_outputs=[{"c": 1}], sampled_token_ids=[[21]])
+        if committed:
+            plane.drain_outputs()
+        else:
+            with pytest.raises(RuntimeError, match="transport fault"):
+                plane.drain_outputs()
+        assert plane._delivery_manager.is_quarantined is not committed
+    finally:
+        _stop_save_thread(plane)
+    assert calls == ["external_0_0"]
+    assert not plane._pending_save_counts
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_output_worker_shm_commit_precedes_wakeup_failure(raw_plane, delivery_clock, monkeypatch, atomic):
+    config = {"wakeup_scope": uuid.uuid4().hex, "atomic_chunk_shm": atomic}
+    receiver = SharedMemoryConnector({**config, "stage_id": 1, "role": "receiver"})
+    sender = SharedMemoryConnector({**config, "stage_id": 0, "role": "sender"})
+    consumed = []
+
+    def consume_then_fail(to_stage):
+        consumed.append(receiver.get("0", to_stage, "external_0_0"))
+        delivery_clock.now = 1.1
+        raise OSError("post-publication wakeup failed")
+
+    monkeypatch.setattr(sender, "_wake_receiver", consume_then_fail)
+    _start_save_thread(raw_plane, sender)
+    raw_plane._MAX_SEND_RETRIES = 3
+    raw_plane._start_output_worker(max_pending_batches=2)
+    raw_plane.register_request(_new_request())
+    try:
+        raw_plane.enqueue_outputs(req_ids=["internal"], inter_stage_outputs=[{"c": 1}], sampled_token_ids=[[21]])
+        raw_plane.drain_outputs()
+        _stop_save_thread(raw_plane)
+        assert len(consumed) == 1 and consumed[0][0]["c"] == 1
+        assert receiver.get("0", "1", "external_0_0") is None
+        assert not raw_plane._delivery_manager.is_quarantined
+        assert not raw_plane._pending_save_counts
+    finally:
+        if raw_plane._save_thread.is_alive():
+            _stop_save_thread(raw_plane)
+        sender.close()
+        receiver.close()
+
+
+def test_stage_cancellation_is_not_a_skipped_sibling(raw_plane):
+    ticket = raw_plane._create_send_completion(request_id="internal", put_key="external_0_0")
+    assert ticket.mark_in_flight()
+    raw_plane._delivery_manager.shutdown()
+    with pytest.raises(DeliveryCancelledError):
+        raw_plane._wait_for_send(ticket, _new_request())
+
+
+def test_preparation_failure_is_local_before_attempt(raw_plane):
+    plane = raw_plane
+    ticket = plane._create_send_completion(request_id="internal", put_key="external_0_0")
+    _start_save_thread(plane, SimpleNamespace(put=lambda **kw: pytest.fail("unexpected I/O")))
+    try:
+        plane._pending_save_counts["external"] = 1
+        task = {"request_id": "external", "completion": ticket}
+        plane._requeue_or_drop_failed_send(task, error=ValueError("payload preparation failed"))
+        assert not plane._wait_for_send(ticket, _new_request())
+        assert "internal" in plane._permanent_send_failure_map()
+        assert not plane._delivery_manager.is_quarantined
+        assert not plane._pending_save_counts
+    finally:
+        _stop_save_thread(plane)
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_cleanup_flush_failure_retires_every_finished_request(raw_plane, shutdown):
+    plane = raw_plane
+    plane._custom_process_func = None
+    _start_save_thread(plane, SimpleNamespace(put=lambda **kw: (True, 1, None)))
+    _stop_save_thread(plane)
+    if shutdown:
+        plane._delivery_manager.shutdown()
+    else:
+        plane._delivery_manager = OmniDeliveryManager(delivery_timeout_s=0.02)
+    released: list[str] = []
+    plane._unlink_unconsumed = released.append
+    for req_id in ("a", "b"):
+        request = _new_request(req_id, f"external-{req_id}")
+        plane.register_request(request)
+        plane._deferred_shm_releases.add(request.external_req_id)
+        plane._pending_full_payload_send[req_id] = ({"c": 1}, request)
+
+    if shutdown:
+        with pytest.raises(RuntimeError, match="closed"):
+            plane._cleanup_finished_entries(["a", "b"])
+    else:
+        plane._cleanup_finished_entries(["a", "b"])
+        assert set(plane._permanent_send_failure_map()) == {"a", "b"}
+        fresh = plane._delivery_manager.create_ticket(request_id="a", put_key="fresh")
+        assert fresh.mark_in_flight()
+        assert fresh.set_result()
+    assert not plane._native_requests
+    assert not plane._pending_full_payload_send
+    assert not plane._failed_send_req_ids()
+    assert not plane._deferred_shm_releases
+    assert released == ["external-a", "external-b"]
+    assert plane.record.cleaned == ["a", "b"]
+
+
+def test_cleanup_flush_with_late_bookkeeping_does_not_advance_next_stream(raw_plane):
+    plane = raw_plane
+    plane._custom_process_func = None
+    plane._adaptive_states = {}
+    del plane.cleanup_finished_request  # Exercise the actual mixin teardown.
+    gate = threading.Event()
+    calls = []
+
+    class Connector:
+        def put_with_commit(self, *, put_key, on_commit, **kwargs):
+            calls.append(put_key)
+            on_commit()
+            if len(calls) == 1:
+                assert gate.wait(timeout=2)
+            return True, 1, None
+
+    _start_save_thread(plane, Connector())
+    # This fixture starts only the save loop, with no receive state to clear.
+    plane._clear_recv_delivery_state = lambda req_id: None
+    try:
+        for stream in ("old", "new"):
+            req = _new_request("reused", stream)
+            plane.register_request(req)
+            plane._pending_full_payload_send["reused"] = ({"c": 1}, req)
+            if stream == "new":
+                assert plane._pending_save_counts["old"] == 1
+                gate.set()
+            plane._cleanup_finished_entries(["reused"])
+        assert calls == ["old_0_0", "new_0_0"]
+    finally:
+        gate.set()
+        _stop_save_thread(plane)
+    assert not plane._pending_save_counts
+    assert not plane._deferred_send_cleanup
 
 
 def test_delivery_timeout_drops_queued_ticket(raw_plane):

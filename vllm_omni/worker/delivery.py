@@ -24,6 +24,10 @@ class DeliveryCancelledError(RuntimeError):
     pass
 
 
+class DeliverySkippedError(DeliveryCancelledError):
+    """A preceding ticket has already failed this request."""
+
+
 _TERMINAL_STATES = {
     DeliveryState.DELIVERED,
     DeliveryState.FAILED,
@@ -49,6 +53,7 @@ class DeliveryTicket:
         self._state = DeliveryState.QUEUED
         self._error: BaseException | None = None
         self._event = threading.Event()
+        self.request_failure = False
 
     @property
     def state(self) -> DeliveryState:
@@ -57,6 +62,17 @@ class DeliveryTicket:
 
     def mark_in_flight(self) -> bool:
         return self._manager._mark_in_flight(self)
+
+    def mark_unpublished(self) -> bool:
+        """Return to the queue only after a definitely unpublished attempt."""
+        return self._manager._mark_unpublished(self)
+
+    def fail_request(self, error: BaseException) -> bool:
+        """Reject a definitively unsent request without quarantining the stage."""
+        with self._manager._lock:
+            if self._state is not DeliveryState.QUEUED:
+                return False
+            return self._manager._fail_request_locked(self, error)
 
     def set_delivered(self) -> bool:
         return self._manager._set_delivered(self)
@@ -91,9 +107,9 @@ class DeliveryTicket:
 class OmniDeliveryManager:
     """MRv2-only connector delivery state machine.
 
-    A timeout or permanent delivery failure quarantines the whole manager.
-    This is a stage-fatal condition: no new payload may be accepted after the
-    transport can no longer prove ordered, exactly-once completion.
+    Deadline and publication decisions share one lock. Only an unresolved
+    attempt can quarantine the stage on expiry. Queued expiry and exhausted
+    retries fence just the affected request until its lifecycle ends.
     """
 
     def __init__(
@@ -110,6 +126,7 @@ class OmniDeliveryManager:
         self.shutdown_timeout_s = float(shutdown_timeout_s)
         self._lock = threading.Lock()
         self._tickets: set[DeliveryTicket] = set()
+        self._failed_requests: set[str] = set()
         self._quarantine_error: BaseException | None = None
         self._closed = False
 
@@ -130,8 +147,27 @@ class OmniDeliveryManager:
                 put_key=put_key,
                 deadline=time.monotonic() + self.delivery_timeout_s,
             )
-            self._tickets.add(ticket)
+            if request_id in self._failed_requests:
+                self._cancel_locked(ticket)
+            else:
+                self._tickets.add(ticket)
             return ticket
+
+    def release_request(self, request_id: str) -> None:
+        with self._lock:
+            self._failed_requests.discard(request_id)
+
+    def _cancel_locked(self, ticket: DeliveryTicket) -> None:
+        error = DeliverySkippedError(f"previous send failed for request {ticket.request_id!r}")
+        self._finish_locked(ticket, DeliveryState.CANCELLED, error)
+
+    def _fail_request_locked(self, ticket: DeliveryTicket, error: BaseException) -> bool:
+        self._failed_requests.add(ticket.request_id)
+        ticket.request_failure = True
+        for other in tuple(self._tickets):
+            if other is not ticket and other.request_id == ticket.request_id and other._state is DeliveryState.QUEUED:
+                self._cancel_locked(other)
+        return self._finish_locked(ticket, DeliveryState.FAILED, error)
 
     def quarantine(self, error: BaseException) -> None:
         with self._lock:
@@ -160,33 +196,50 @@ class OmniDeliveryManager:
         with self._lock:
             if ticket._state is not DeliveryState.QUEUED:
                 return False
+            if self._expire_locked(ticket):
+                return False
             ticket._state = DeliveryState.IN_FLIGHT
+            return True
+
+    def _mark_unpublished(self, ticket: DeliveryTicket) -> bool:
+        with self._lock:
+            if ticket._state is not DeliveryState.IN_FLIGHT or self._expire_locked(ticket):
+                return False
+            if ticket.request_id in self._failed_requests:
+                self._cancel_locked(ticket)
+                return False
+            ticket._state = DeliveryState.QUEUED
             return True
 
     def _set_delivered(self, ticket: DeliveryTicket) -> bool:
         with self._lock:
-            if ticket._state in _TERMINAL_STATES:
+            if ticket._state in _TERMINAL_STATES or self._expire_locked(ticket):
                 return False
             return self._finish_locked(ticket, DeliveryState.DELIVERED, None)
 
     def _set_failed(self, ticket: DeliveryTicket, error: BaseException) -> bool:
         with self._lock:
-            if ticket._state in _TERMINAL_STATES:
+            if ticket._state in _TERMINAL_STATES or self._expire_locked(ticket):
                 return False
             self._quarantine_locked(error, primary_ticket=ticket)
             return True
 
     def _timeout(self, ticket: DeliveryTicket) -> bool:
+        with self._lock:
+            return ticket._state not in _TERMINAL_STATES and self._expire_locked(ticket)
+
+    def _expire_locked(self, ticket: DeliveryTicket) -> bool:
+        if time.monotonic() < ticket.deadline:
+            return False
         error = DeliveryTimeoutError(
             "connector delivery timed out after "
             f"{self.delivery_timeout_s:.3f}s for request "
             f"{ticket.request_id!r}, key {ticket.put_key!r}"
         )
-        with self._lock:
-            if ticket._state in _TERMINAL_STATES:
-                return False
-            self._quarantine_locked(error, primary_ticket=ticket)
-            return True
+        if ticket._state is DeliveryState.QUEUED:
+            return self._fail_request_locked(ticket, error)
+        self._quarantine_locked(error, primary_ticket=ticket)
+        return True
 
     def _quarantine_locked(
         self,

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Pure-TP KV receive consensus (#5627) — CPU-testable mechanism.
 
 In pure TP (LOCAL role) each rank fetches its own KV shard independently and
@@ -17,6 +20,7 @@ import pytest
 
 from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    KVPrefetchConsumeError,
     OmniKVCacheConfig,
     OmniKVTransferManager,
     ReceiveRole,
@@ -141,6 +145,19 @@ def test_world_group_is_never_used_for_the_exchange():
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("prefetch", [True, False])
+def test_peer_consumption_failure_is_fatal_even_with_a_local_hit(monkeypatch, prefetch):
+    group = _FakeGroup(0, 2, peer_signatures=[(None, ())])
+    mgr = _manager(_topo(tp_group=group))
+    req = _req_with_kv(cfg_text=True)
+    monkeypatch.setattr(mgr, "receive_multi_kv_cache", lambda *args: True)
+    receive = mgr.consume_and_distribute_kv_cache if prefetch else mgr.receive_multi_kv_cache_distributed
+    with pytest.raises(KVPrefetchConsumeError):
+        receive(req)
+    assert group.broadcasts == [None]
+    assert not mgr._collect_request_kv_payload(req)
+
+
 def test_rank0_drops_kv_when_peer_missed_primary():
     req = _req_with_kv()
     peer_sig = (False, ())
@@ -244,14 +261,14 @@ def _wired_manager(monkeypatch, consensus_calls):
 
 
 def test_receive_multi_kv_cache_distributed_runs_consensus(monkeypatch):
-    calls = []
+    calls: list[bool] = []
     mgr = _wired_manager(monkeypatch, calls)
     assert mgr.receive_multi_kv_cache_distributed(_req_with_kv()) is False
     assert calls == [True]
 
 
 def test_consume_and_distribute_kv_cache_runs_consensus(monkeypatch):
-    calls = []
+    calls: list[bool] = []
     mgr = _wired_manager(monkeypatch, calls)
     assert mgr.consume_and_distribute_kv_cache(_req_with_kv()) is False
     assert calls == [True]

@@ -20,6 +20,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import KVPrefetchJob
 from vllm_omni.platforms import current_omni_platform
 
+from .connectors.base import PermanentTransferError
 from .factory import OmniConnectorFactory
 from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
 from .utils.env import expand_env_int
@@ -51,7 +52,11 @@ LayerKV: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
 class KVPrefetchConsumeError(RuntimeError):
-    """Payload consumed from connector but post-get processing failed — sync retry impossible."""
+    """A claimed payload cannot be retried or replaced with a local prefill."""
+
+
+# A control packet carried by the existing KV object scatter/broadcast.
+_KV_RECEIVE_FAILED = "_omni_kv_receive_failed"
 
 
 class ReceiveRole(enum.Enum):
@@ -1353,6 +1358,8 @@ class OmniKVTransferManager:
 
         try:
             return fut.result()
+        except PermanentTransferError as exc:
+            raise KVPrefetchConsumeError(f"Permanent KV prefetch failure for {request_id}") from exc
         except KVPrefetchConsumeError:
             logger.exception("KV load failed for %s (payload consumed, cannot retry)", request_id)
             raise
@@ -1458,6 +1465,7 @@ class OmniKVTransferManager:
             request_id, from_stage, to_stage, topo, hook=self.kv_recv_key_builder
         )
         pending_pairs = list(recv_key_pairs)
+        claimed = False
         received_payloads: dict[str, tuple[dict[str, Any], int]] = {}
         deferred_memory: list[Any] = []
 
@@ -1504,6 +1512,7 @@ class OmniKVTransferManager:
                     if not result:
                         continue
 
+                    claimed = True
                     raw_data, size = result
 
                     if hasattr(raw_data, "tensor") and hasattr(raw_data, "release"):
@@ -1518,7 +1527,7 @@ class OmniKVTransferManager:
                         except Exception as e:
                             logger.error("Failed to deserialize KV cache from ManagedBuffer: %s", e)
                             raw_data.release()
-                            return None, 0
+                            raise
                     elif isinstance(raw_data, (bytes, bytearray)):
                         data = KVCacheTransferData.from_bytes(raw_data)
                     elif isinstance(raw_data, torch.Tensor) and raw_data.dtype == torch.uint8 and raw_data.dim() == 1:
@@ -1529,6 +1538,8 @@ class OmniKVTransferManager:
                     else:
                         data = raw_data
 
+                    if data is None or (isinstance(data, dict) and not data):
+                        raise KVPrefetchConsumeError(f"Empty KV payload after claiming {get_key!r}")
                     received_payloads[get_key] = (data, size)
                     pending_pairs.remove((get_key, from_rank))
 
@@ -1544,6 +1555,8 @@ class OmniKVTransferManager:
                     else:
                         payload = merge_received_rank_shards(ordered_payloads, merger=self.kv_payload_merger)
                     payload = slice_received_rank_shard(payload, topo, slicer=self.kv_payload_slicer)
+                    if payload is None or (isinstance(payload, dict) and not payload):
+                        raise KVPrefetchConsumeError(f"Empty assembled KV payload after claim for {request_id}")
 
                     needs_clone = bool(deferred_memory)
                     try:
@@ -1578,6 +1591,8 @@ class OmniKVTransferManager:
                     return payload, total_size
 
                 if time.time() - start_time > timeout:
+                    if claimed:
+                        raise KVPrefetchConsumeError(f"Timed out after consuming part of the KV for {request_id}")
                     logger.error(f"Timeout waiting for KV cache for request {request_id} after {timeout}s")
                     return None, 0
 
@@ -1586,7 +1601,9 @@ class OmniKVTransferManager:
 
         except KVPrefetchConsumeError:
             raise
-        except Exception:
+        except Exception as exc:
+            if claimed or isinstance(exc, PermanentTransferError):
+                raise KVPrefetchConsumeError(f"Unrecoverable KV receive for {request_id}: {exc}") from exc
             logger.exception("Error receiving KV cache for %s", request_id)
             return None, 0
         finally:
@@ -1643,9 +1660,17 @@ class OmniKVTransferManager:
 
         data, size = self.receive_kv_cache_for_request(request_id, target_device)
         if data:
-            self.apply_kv_cache_to_request(req, data)
+            self._apply_claimed_kv(req, data, prefetched=False)
             return True
         return False
+
+    def _apply_claimed_kv(self, req: Any, data: dict[str, Any], *, prefetched: bool) -> None:
+        try:
+            if prefetched:
+                self._record_stream_for_prefetched(data)
+            self.apply_kv_cache_to_request(req, data)
+        except Exception as exc:
+            raise KVPrefetchConsumeError(f"Failed to apply claimed KV for {self._resolve_request_id(req)}") from exc
 
     def receive_multi_kv_cache(
         self,
@@ -1692,8 +1717,12 @@ class OmniKVTransferManager:
                     for key, value in cfg_kvs.items():
                         setattr(req.sampling_params, key, value)
                     logger.info("Applied CFG KV caches: %s", list(cfg_kvs.keys()))
-            except Exception:
-                logger.exception("Failed to collect CFG KV caches for %s", request_id)
+            except KVPrefetchConsumeError:
+                self._clear_request_kv_payload(req)
+                raise
+            except Exception as exc:
+                self._clear_request_kv_payload(req)
+                raise KVPrefetchConsumeError(f"Failed to collect CFG KV caches for {request_id}") from exc
 
         return primary_ok
 
@@ -1715,25 +1744,39 @@ class OmniKVTransferManager:
         # Receive every sample even after a miss, so no sender keeps a sample's KV waiting, but within one
         # shared deadline: missing samples cost one receive timeout, not one each.
         deadline = time.time() + self.config.recv_timeout
+        failure = None
         for index in range(num_samples):
-            data, _ = self.receive_kv_cache_for_request(
-                per_sample_kv_request_id(request_id, index),
-                target_device,
-                timeout=max(0.0, deadline - time.time()),
-            )
-            if not data or "layer_blocks" not in data:
-                missing.append(index)
-                continue
-            caches.append(SimpleNamespace(**data["layer_blocks"]))
-            metadata.append(data.get("metadata"))
+            try:
+                data, _ = self.receive_kv_cache_for_request(
+                    per_sample_kv_request_id(request_id, index),
+                    target_device,
+                    timeout=max(0.0, deadline - time.time()),
+                )
+                if data is None:
+                    missing.append(index)
+                    continue
+                caches.append(SimpleNamespace(**data["layer_blocks"]))
+                metadata.append(data.get("metadata"))
+            except Exception as exc:
+                failure = failure or exc
+        if failure is not None:
+            if isinstance(failure, KVPrefetchConsumeError):
+                raise failure
+            raise KVPrefetchConsumeError(f"Invalid sample KV for {request_id}") from failure
         if missing:
+            if caches:
+                raise KVPrefetchConsumeError(f"Missing samples {missing} after claiming KV for {request_id}")
             logger.error("Missing KV cache for samples %s of request %s", missing, request_id)
             return False
-        req.past_key_values = caches
-        req.kv_metadata = metadata
-        if getattr(req, "sampling_params", None) is not None:
-            req.sampling_params.past_key_values = caches
-            req.sampling_params.kv_metadata = metadata
+        try:
+            req.past_key_values = caches
+            req.kv_metadata = metadata
+            if getattr(req, "sampling_params", None) is not None:
+                req.sampling_params.past_key_values = caches
+                req.sampling_params.kv_metadata = metadata
+        except Exception as exc:
+            self._clear_request_kv_payload(req)
+            raise KVPrefetchConsumeError(f"Failed to apply sample KV for {request_id}") from exc
         return True
 
     def _extract_primary_kv_obj(self, kv_payload: dict[str, Any]) -> Any | None:
@@ -1875,8 +1918,8 @@ class OmniKVTransferManager:
         combined = combined.to(device)
         return self._unpack_kv_payload(combined)
 
-    def _tp_local_receive_consensus(self, req: Any, received: bool) -> bool:
-        """Identical-KV-state verdict across pure-TP ranks (LOCAL role).
+    def _tp_local_receive_consensus(self, req: Any, received: bool | None) -> bool | None:
+        """Agree across TP readers. None means unrecoverable, False means miss.
 
         In pure TP every rank fetches its own KV shard with an independent
         timeout and ``distribute_kv_cache`` is a no-op, so a single rank's
@@ -1891,6 +1934,10 @@ class OmniKVTransferManager:
         symmetric absence is consistent (e.g. Bagel's empty unconditional
         branch).
 
+        Only healthy reads and clean misses participate in that fallback.
+        A reader that failed after claiming a shard reports None. This is
+        terminal on every rank, even when the other readers had clean misses.
+
         The exchange runs over the stage's tensor-parallel group only: those
         are the ranks executing this request in lockstep. ``world`` would
         also contain DP replicas / PP stages working on different requests —
@@ -1902,7 +1949,8 @@ class OmniKVTransferManager:
         """
         pt = self.topo_config
         group = pt.tp_group
-        if not (pt.is_local and pt.tp_active) or group is None or pt.tp_size <= 1:
+        reader = pt.is_local or (pt.is_leader and (pt.cfg_active or pt.sp_active))
+        if not (reader and pt.tp_active) or group is None or pt.tp_size <= 1:
             return received
         if not self.config.need_recv_cache:
             return received
@@ -1910,16 +1958,20 @@ class OmniKVTransferManager:
         if request_id is None or OmniDiffusionRequest.is_dummy_run_request_id(request_id):
             return received
 
-        signature = (bool(received), tuple(sorted(self._collect_request_kv_payload(req))))
+        signature = (received, tuple(sorted(self._collect_request_kv_payload(req))))
         if group.rank_in_group == 0:
             signatures = [signature]
             signatures.extend(group.recv_object(src=src) for src in range(1, pt.tp_size))
-            consistent = all(sig == signature for sig in signatures)
+            consistent = (
+                None if any(sig[0] is None for sig in signatures) else all(sig == signature for sig in signatures)
+            )
             group.broadcast_object(consistent, src=0)
         else:
             group.send_object(signature, dst=0)
-            consistent = bool(group.broadcast_object(None, src=0))
+            consistent = group.broadcast_object(None, src=0)
 
+        if consistent is None:
+            return None
         if not consistent:
             logger.warning(
                 "KV state for %s diverged across TP ranks (this rank: received=%s, roles=%s); "
@@ -1940,40 +1992,35 @@ class OmniKVTransferManager:
         target_device: torch.device | None = None,
     ) -> bool:
         """Synchronous receive: fetch → distribute → apply (FOLLOWER skips fetch)."""
-        received = False
-        if not self.topo_config.is_follower:
-            received = self.receive_multi_kv_cache(req, cfg_kv_collect_func, target_device)
-        received = self._tp_local_receive_consensus(req, received)
-        kv_payload = self.distribute_kv_cache(req, target_device, received=received)
-        if kv_payload is not None:
-            self._apply_request_kv_payload(req, kv_payload, target_device)
-        return received or kv_payload is not None
+        return self._receive_and_distribute(req, cfg_kv_collect_func, target_device, prefetch=False)
 
     def consume_and_distribute_kv_cache(self, req: Any, target_device: torch.device | None = None) -> bool:
-        """Consume prefetched KV → apply → distribute; sync-receive on miss (no retry on consume-error)."""
-        received = False
-        payload_consumed = False
-        if self._async_prefetch and not self.topo_config.is_follower:
+        """Only an unclaimed prefetch miss can fall back to synchronous receive."""
+        return self._receive_and_distribute(req, None, target_device, prefetch=self._async_prefetch)
+
+    def _receive_and_distribute(
+        self, req: Any, cfg_kv_collect_func: Callable | None, target_device: torch.device | None, *, prefetch: bool
+    ) -> bool:
+        received: bool | None = False
+        failure = None
+        if not self.topo_config.is_follower:
             try:
-                data, _ = self.consume_prefetched_kv(req)
-                if data is not None:
-                    self._record_stream_for_prefetched(data)
-                    self.apply_kv_cache_to_request(req, data)
+                data = self.consume_prefetched_kv(req)[0] if prefetch else None
+                if data is None:
+                    received = self.receive_multi_kv_cache(req, cfg_kv_collect_func, target_device)
+                else:
+                    self._apply_claimed_kv(req, data, prefetched=True)
                     received = True
-            except KVPrefetchConsumeError:
-                logger.error(
-                    "KV prefetch consumed payload for %s but post-get failed; request cannot recover",
-                    self._resolve_request_id(req),
-                )
-                payload_consumed = True
-        # Only fall back to sync receive on miss, not when payload was
-        # already consumed from the connector (sync receive would block
-        # until timeout as the data is gone).
-        if not received and not self.topo_config.is_follower and not payload_consumed:
-            logger.debug("KV prefetch miss for %s; falling back to sync receive", self._resolve_request_id(req))
-            received = self.receive_multi_kv_cache(req, None, target_device)
+            except KVPrefetchConsumeError as exc:
+                failure = exc
+                received = None
         received = self._tp_local_receive_consensus(req, received)
         kv_payload = self.distribute_kv_cache(req, target_device, received=received)
+        if received is None or (kv_payload and kv_payload.get(_KV_RECEIVE_FAILED)):
+            self._clear_request_kv_payload(req)
+            if failure is not None:
+                raise failure
+            raise KVPrefetchConsumeError(f"A peer failed to receive KV for {self._resolve_request_id(req)}")
         if kv_payload is not None:
             self._apply_request_kv_payload(req, kv_payload, target_device)
         return received or kv_payload is not None
@@ -1995,7 +2042,7 @@ class OmniKVTransferManager:
                 continue
 
     def distribute_kv_cache(
-        self, req: Any, target_device: torch.device | None = None, *, received: bool = False
+        self, req: Any, target_device: torch.device | None = None, *, received: bool | None = False
     ) -> dict[str, Any] | None:
         """Distribute KV LEADER→FOLLOWER. No-op for LOCAL/pure TP."""
         pt = self.topo_config
@@ -2005,18 +2052,19 @@ class OmniKVTransferManager:
             return None
 
         device = target_device if target_device is not None else torch.device("cpu")
+        failure: dict[str, object] | None = {_KV_RECEIVE_FAILED: True} if received is None else None
         # TP + CFG/SP
         if pt.tp_active and (pt.cfg_active or pt.sp_active):
             kv_payload: dict[str, object] | None = None
             if pt.is_leader:
                 if pt.cfg_active:
                     payloads = (
-                        self._build_cfg_rank_local_payloads(req, pt.cfg_size) if received else [None] * pt.cfg_size
+                        self._build_cfg_rank_local_payloads(req, pt.cfg_size) if received else [failure] * pt.cfg_size
                     )
                     kv_payload = payloads[0]
                     self._cfg_scatter(pt.cfg_group, payloads, pt.cfg_size, device, self._resolve_request_id(req))
                 elif pt.sp_active:
-                    kv_payload = self._collect_request_kv_payload(req) if received else None
+                    kv_payload = self._collect_request_kv_payload(req) if received else failure
                 if pt.sp_active and pt.sp_group is not None:
                     kv_payload = self._broadcast_kv_payload(pt.sp_group, kv_payload, device, src=0)
             elif pt.is_follower:
@@ -2030,7 +2078,7 @@ class OmniKVTransferManager:
             return kv_payload or None
 
         # TP inactive, world broadcast
-        kv_payload = None
+        kv_payload = failure
         if pt.is_leader and received:
             kv_payload = self._collect_request_kv_payload(req)
         kv_payload = self._broadcast_kv_payload(pt.world, kv_payload, device, src=0)

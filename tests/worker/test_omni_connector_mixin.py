@@ -1546,6 +1546,160 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
         host.shutdown_omni_connectors()
 
 
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("failed", [True, False])
+def test_late_get_cannot_cross_receive_registration(streaming, failed):
+    from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(stage_id=1, async_chunk=streaming))
+    host._stage_id = 1
+    connector = host._omni_connector = MagicMock()
+    replacement = _make_request("r", "new")
+    replacement.client_index = 2
+
+    def get(*args, **kwargs):
+        # Force the same interleaving as a runner reusing the logical ID
+        # while the previous destructive read is blocked in the transport.
+        host.cleanup_finished_request("r")
+        host.register_chunk_recv(replacement)
+        if failed:
+            raise PermanentTransferError("old stream failed")
+        return {"codes": {"audio": [1, 2]}}, 1
+
+    connector.get.side_effect = get
+    try:
+        host.register_chunk_recv(_make_request("r", "old"))
+        assert not host._poll_pending_requests_once(["r"])
+        connector.get.assert_called_once()
+        assert host._pending_load_reqs["r"] is replacement
+        assert "r" not in host._get_req_chunk
+        assert not host._local_stage_payload_cache
+        assert not host._full_payload_pending_broadcast_req_ids
+        output = host.get_omni_connector_output()
+        assert not output.permanent_recv_failures and not output.chunk_ready_req_ids
+        assert not output.request_metadata
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("payload", [None, {}])
+def test_empty_claim_fails_once(streaming, payload):
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(stage_id=1, async_chunk=streaming))
+    host._stage_id = 1
+    connector = host._omni_connector = MagicMock()
+
+    def get(*args, **kwargs):
+        host.register_chunk_recv(_make_request("r"))
+        return payload, 1
+
+    connector.get.side_effect = get
+    try:
+        host.register_chunk_recv(_make_request("r"))
+        assert not host._poll_pending_requests_once(["r"])
+        assert not host._poll_pending_requests_once(["r"])
+        connector.get.assert_called_once()
+        assert not host._pending_load_reqs
+        assert "Empty stage payload" in host.get_omni_connector_output().permanent_recv_failures["r"][1]
+        assert not host.get_omni_connector_output().permanent_recv_failures
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_reregister_while_claiming_same_stream_preserves_payload(streaming):
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=streaming))
+    host._stage_id = 1
+    connector = host._omni_connector = MagicMock()
+
+    def get(*args, **kwargs):
+        host.register_chunk_recv(_make_request("r", "stream"))
+        return {"codes": {"audio": [1, 2]}}, 1
+
+    connector.get.side_effect = get
+    try:
+        host.register_chunk_recv(_make_request("r", "stream"))
+        assert host._poll_single_request("r")
+        assert host._get_req_chunk["r"] == 1
+        assert host._local_stage_payload_cache["r"]["codes"]["audio"] == [1, 2]
+    finally:
+        host.shutdown_omni_connectors()
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_after_claim_apply_error_is_terminal(streaming, mocker):
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=streaming))
+    host._stage_id = 1
+    connector = host._omni_connector = MagicMock()
+
+    def get(*args, **kwargs):
+        host.register_chunk_recv(_make_request("r"))
+        return {"codes": {"audio": [1, 2]}}, 1
+
+    connector.get.side_effect = get
+    apply = "_accumulate_payload" if streaming else "_stage_full_payload_locked"
+    mocker.patch.object(host, apply, side_effect=ValueError("cannot merge"))
+    try:
+        host.register_chunk_recv(_make_request("r"))
+        for _ in range(2):
+            assert not host._poll_pending_requests_once(["r"])
+        connector.get.assert_called_once()
+        assert not host._pending_load_reqs
+        assert "cannot merge" in host.get_omni_connector_output().permanent_recv_failures["r"][1]
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_malformed_segment_boundary_fails_before_pausing_receiver():
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=True, worker_type="gen"))
+    host._stage_id = 1
+    host._native_resumable = True
+    host._paused_chunk_receivers = set()
+    connector = host._omni_connector = MagicMock()
+    connector.get.return_value = (
+        {"codes": {"audio": [1]}, "meta": {"is_segment_finished": True, "next_stage_prompt_ids": ["bad"]}},
+        1,
+    )
+    wakes: list[Any] = []
+    host.set_omni_connector_output_sink(wakes.append)
+    try:
+        host.register_chunk_recv(_make_request("r"))
+        for _ in range(2):
+            assert not host._poll_pending_requests_once(["r"])
+        connector.get.assert_called_once()
+        assert len(wakes) == 1 and "r" in wakes[0].permanent_recv_failures
+        assert not wakes[0].chunk_ready_req_ids and not wakes[0].request_metadata
+        assert not host._paused_chunk_receivers and not host._get_req_chunk
+        assert not host._local_stage_payload_cache and not host._pending_load_reqs
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_ar_metadata_failure_restores_accumulator(mocker):
+    host = MixinHost()
+    host.init_omni_connectors(_make_model_config(async_chunk=True))
+    host._stage_id = 1
+    original = {"ids": {"output": [42]}}
+    host._send_side_request_payload["external"] = original
+    connector = host._omni_connector = MagicMock()
+    connector.get.return_value = ({"ids": {"output": [43]}}, 1)
+    mocker.patch.object(host, "_extract_scheduling_metadata_update", side_effect=ValueError("bad metadata"))
+    try:
+        host.register_chunk_recv(_make_request("r", "external"))
+        assert not host._poll_pending_requests_once(["r"])
+        assert "r" in host.get_omni_connector_output().permanent_recv_failures
+        assert host._send_side_request_payload["external"] is original
+        assert original == {"ids": {"output": [42]}}
+        assert not host._local_stage_payload_cache and not host._get_req_chunk
+    finally:
+        host.shutdown_omni_connectors()
+
+
 def test_cancelled_chunk_receive_does_not_recreate_delivery_state(mocker):
     host = MixinHost()
     host.init_omni_connectors(_make_model_config(async_chunk=True, worker_type="gen"))
@@ -2218,11 +2372,11 @@ def test_poll_skips_get_when_receive_canceled_before_claim_key():
     request = _make_request("req-race")
     remember = type(host)._remember_recv_claim_key
 
-    def cancel_then_remember(req_id, connector_get_key):
+    def cancel_then_remember(req_id, connector_get_key, registration):
         # Runner cleanup wins the window after the poll derived the key and
         # before it registers that key under the lock.
         host.cleanup_finished_request(req_id)
-        return remember(host, req_id, connector_get_key)
+        return remember(host, req_id, connector_get_key, registration)
 
     host._remember_recv_claim_key = cancel_then_remember
     try:

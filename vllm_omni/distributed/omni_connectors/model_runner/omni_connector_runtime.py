@@ -432,12 +432,11 @@ class _OmniConnectorRuntimeMixin:
                 )
 
         self._drop_full_payload_token_end(req_id)
-        ext_id = self._request_ids_mapping.pop(req_id, None)
-        keys_to_clean: list[str] = [req_id]
-        if ext_id is not None and ext_id != req_id:
-            keys_to_clean.append(ext_id)
-
         with self._lock:
+            ext_id = self._request_ids_mapping.pop(req_id, None)
+            keys_to_clean: list[str] = [req_id]
+            if ext_id is not None and ext_id != req_id:
+                keys_to_clean.append(ext_id)
             keys_pending = [k for k in keys_to_clean if self._pending_save_counts.get(k, 0)]
             for k in keys_pending:
                 self._deferred_send_cleanup.add(k)
@@ -445,7 +444,7 @@ class _OmniConnectorRuntimeMixin:
                 if k in keys_pending:
                     continue
                 _OmniConnectorRuntimeMixin._clear_send_state_key(self, k)
-        self._cleanup_recv_delivery_state(req_id)
+            self._clear_recv_delivery_state(req_id)
 
     def _cleanup_recv_delivery_state(self, req_id: str) -> None:
         """Clear recv-side delivery-cycle state."""

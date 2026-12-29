@@ -14,8 +14,8 @@ request left a ``SharedMemoryConnector`` segment plus lockfile in ``/dev/shm``.
 Stage-0-final finishes now skip the ``put()`` and the orchestrator reclaims any
 undrained segment on request cleanup.
 
-Check for legacy segments and lockfiles by request ID, and for hashed
-atomic chunks in the private directory of this test's CUDA deployment.
+Check legacy segments and lockfiles by request ID and hashed payloads by
+deployment scope in both locked and atomic modes.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from tests.helpers.runtime import (
     OmniServerParams,
     dummy_messages_from_mix_data,
 )
-from tests.helpers.shm import atomic_chunk_entries
+from tests.helpers.shm import atomic_chunk_entries, locked_chunk_entries
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -104,7 +104,9 @@ def _is_entry_for_request(name: str, request_id: str) -> bool:
 def _entries_for_request_ids(request_ids: list[str]) -> list[str]:
     if not _SHM_DIR.is_dir():
         pytest.skip("/dev/shm is not available")
-    found = atomic_chunk_entries(_SHM_DIR, _SHM_SCOPE) if current_omni_platform.is_cuda() else []
+    found = locked_chunk_entries(_SHM_DIR, _SHM_SCOPE)
+    if current_omni_platform.is_cuda():
+        found.extend(atomic_chunk_entries(_SHM_DIR, _SHM_SCOPE))
     with os.scandir(_SHM_DIR) as entries:
         for entry in entries:
             if any(_is_entry_for_request(entry.name, request_id) for request_id in request_ids):

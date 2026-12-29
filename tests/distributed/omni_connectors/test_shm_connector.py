@@ -8,11 +8,14 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from threading import Barrier
 
 import pytest
 import torch
 
+from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import (
     SharedMemoryConnector,
 )
@@ -83,26 +86,24 @@ class TestKeyBasedReadWrite:
         result = connector.get("s0", "s1", "no_such_key_xyz", metadata=None)
         assert result is None
 
-    def test_get_does_not_open_shm_before_writer_sizes_it(self, connector, tmp_path, monkeypatch, mocker):
+    def test_get_does_not_open_shm_during_locked_write(self, connector, tmp_path, monkeypatch, mocker):
         import threading
 
-        from vllm_omni.distributed.omni_connectors.connectors import shm_connector as module
-
         # Isolate the publication lock from the host's coordination directory.
-        monkeypatch.setattr(module, "open", lambda path, mode: (tmp_path / "writer.lock").open(mode), raising=False)
+        monkeypatch.setattr(connector, "shm_directory", str(tmp_path))
         entered, release = threading.Event(), threading.Event()
-        original = os.ftruncate
-        opens = mocker.spy(module.shm_pkg, "SharedMemory")
+        original = os.write
+        opens = mocker.spy(connector, "_read_bytes")
 
-        def pause_size(fd, size):
+        def pause_write(fd, data):
             entered.set()
             assert release.wait(timeout=5)
-            return original(fd, size)
+            return original(fd, data)
 
         key = "sizing_" + uuid.uuid4().hex[:16]
         result = []
         with monkeypatch.context() as patch:
-            patch.setattr(os, "ftruncate", pause_size)
+            patch.setattr(os, "write", pause_write)
             writer = threading.Thread(target=lambda: result.append(connector.put("0", "1", key, {"ready": True})))
             writer.start()
             try:
@@ -314,7 +315,8 @@ def test_consumed_bad_payload_removes_lock_file(connector, monkeypatch):
         raise ValueError("invalid payload")
 
     monkeypatch.setattr(connector._serde, "deserialize", fail_deserialize)
-    assert connector.get("0", "1", key) is None
+    with pytest.raises(PermanentTransferError, match="invalid payload"):
+        connector.get("0", "1", key)
     assert not os.path.exists(f"/dev/shm/shm_{key}_lockfile.lock")
     connector.reap_consumed()
     assert key not in connector._pending_keys
@@ -458,8 +460,8 @@ def _sibling_receiver(stage_id, ready, result):
 
 
 def _sibling_sender(stage_id, key):
-    sender = _stage_connector(stage_id - 1)
-    sender.put(str(stage_id - 1), str(stage_id), key, {"value": 3})
+    with closing(_stage_connector(stage_id - 1)) as sender:
+        assert sender.put(str(stage_id - 1), str(stage_id), key, {"value": 3})[0]
 
 
 def test_sibling_stage_processes_share_wakeups():
@@ -479,8 +481,7 @@ def test_sibling_stage_processes_share_wakeups():
     woke, waited = result.get(timeout=5)
     receiver.join(5)
     assert woke and waited < 1.0
-    cleanup = SharedMemoryConnector({})
-    cleanup.cleanup(key)
+    assert sender.exitcode == receiver.exitcode == 0
 
 
 def test_same_stage_receivers_are_independent_across_close_and_restart():
@@ -1045,6 +1046,8 @@ def test_atomic_invalid_payload_does_not_count_as_a_get(atomic_connector):
     assert c.put("0", "1", "bad", [1])[0]
     with open(os.path.join(c.shm_directory, c._shm_name("bad")), "wb") as stream:
         stream.write(b"")
+    with pytest.raises(PermanentTransferError):
+        c.get("0", "1", "bad")
     assert c.get("0", "1", "bad") is None
     assert c.health()["gets"] == 0
     assert not c._pending_keys
@@ -1059,17 +1062,456 @@ def test_atomic_only_one_claim_after_open(atomic_connector, monkeypatch, cancel)
     ok, size, _ = c.put("0", "1", "r_0", [1])
     assert ok
     barrier = Barrier(2, timeout=5)
-    unlink = os.unlink
+    original = os.open
 
-    def race(path):
+    def race(path, *args):
+        fd = original(path, *args)
         barrier.wait()
-        unlink(path)
+        return fd
 
     with monkeypatch.context() as m, ThreadPoolExecutor(max_workers=2) as pool:
-        m.setattr(os, "unlink", race)
+        m.setattr(os, "open", race)
         first = pool.submit(c.get, "0", "1", "r_0")
         second = pool.submit(c.cleanup, "r_0") if cancel else pool.submit(c.get, "0", "1", "r_0")
         a, b = first.result(), second.result()
     assert (a, b) in [(([1], size), False if cancel else None), (None, True if cancel else ([1], size))]
     assert not c._pending_keys
     assert not os.listdir(c._atomic_dir)
+
+
+@pytest.fixture(params=[False, True], ids=["locked", "atomic"])
+def scoped(request, atomic_directory):
+    config = {"atomic_chunk_shm": request.param, "wakeup_scope": uuid.uuid4().hex}
+    with closing(SharedMemoryConnector(config)) as sender:
+        yield sender
+
+
+@pytest.mark.parametrize("handle", [False, True])
+def test_claimed_corruption_is_permanent_once(scoped, handle):
+    key = "bad_0_0"
+    ok, _, meta = scoped.put("0", "1", key, [1])
+    assert ok
+    path = Path(scoped.shm_directory, scoped._shm_name(key))
+    path.write_bytes(b"\xc1")
+    with pytest.raises(PermanentTransferError):
+        scoped.get("0", "1", key, meta if handle else None)
+    assert not path.exists()
+    assert not scoped._pending_keys
+    assert scoped.get("0", "1", key, meta) is None
+    assert scoped.health()["gets"] == 0
+
+
+def test_scoped_keys_handles_and_cleanup_are_isolated(scoped):
+    key = "request_0_0"
+    config = {**scoped.config, "wakeup_scope": uuid.uuid4().hex}
+    with closing(SharedMemoryConnector(config)) as other:
+        ok, _, first = scoped.put("0", "1", key, "first")
+        assert ok and other.get("0", "1", key) is None
+        ok, _, second = other.put("0", "1", key, "second")
+        assert ok and first["shm"]["name"] != second["shm"]["name"]
+        with pytest.raises(PermanentTransferError):
+            other.get("0", "1", key, {key: first})
+        assert scoped.cleanup_prefix("request_0_") == 1
+        assert scoped.get("0", "1", key) is None
+        assert other.get("0", "1", key, second)[0] == "second"
+        assert other.put("0", "1", key, "still live")[0]
+        assert not scoped.cleanup(key)
+        scoped.close()
+        assert other.get("0", "1", key)[0] == "still live"
+
+
+def test_mismatched_stage_modes_refuse_publication(scoped):
+    cfg = {**scoped.config, "stage_id": 0}
+    with (
+        closing(SharedMemoryConnector(cfg)) as sender,
+        closing(SharedMemoryConnector({**cfg, "stage_id": 1, "atomic_chunk_shm": not cfg["atomic_chunk_shm"]})) as peer,
+    ):
+        assert not sender.put("0", "1", "r", 1)[0]
+        assert peer.get("0", "1", "r") is None
+
+
+def test_wakeup_fault_after_peer_claim_never_retries(scoped, monkeypatch):
+    with closing(SharedMemoryConnector(scoped.config)) as peer:
+        received = []
+
+        def claim_then_fail(_stage):
+            received.append(peer.get("0", "1", "r")[0])
+            raise RuntimeError("post-publication wake fault")
+
+        monkeypatch.setattr(scoped, "_wake_receiver", claim_then_fail)
+        for _ in range(3):
+            if scoped.put("0", "1", "r", 9)[0]:
+                break
+        assert received == [9]
+        assert scoped.health()["puts"] == 1
+        assert peer.get("0", "1", "r") is None
+
+
+@pytest.mark.parametrize("handle", [False, True])
+def test_transient_open_before_claim_keeps_payload(scoped, monkeypatch, handle):
+    ok, _, meta = scoped.put("0", "1", "r", 42)
+    assert ok
+    path = os.path.join(scoped.shm_directory, scoped._shm_name("r"))
+    original = os.open
+
+    def transient(name, *args, **kwargs):
+        if name == path:
+            raise OSError(errno.EMFILE, "injected descriptor exhaustion")
+        return original(name, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", transient)
+        assert scoped.get("0", "1", "r", meta if handle else None) is None
+    assert os.path.exists(path)
+    assert scoped.get("0", "1", "r", None if handle else meta)[0] == 42
+
+
+def test_post_claim_io_error_is_not_a_miss(scoped, monkeypatch):
+    assert scoped.put("0", "1", "r", 42)[0]
+
+    def vanished(*args, **kwargs):
+        raise FileNotFoundError("post-claim fault")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fdopen", vanished)
+        with pytest.raises(PermanentTransferError, match="post-claim fault"):
+            scoped.get_with_deadline("0", "1", "r", deadline=time.monotonic() + 10)
+    assert scoped.get("0", "1", "r") is None
+    assert not scoped._pending_keys
+    assert scoped.health()["gets"] == 0
+
+
+def test_link_commit_survives_consume_and_close_fault(atomic_connector, monkeypatch):
+    events = []
+    close = os.close
+
+    def committed():
+        events.append("commit")
+        assert atomic_connector.get("0", "1", "r")[0] == 42
+        events.append("claimed")
+
+    def close_fault(fd):
+        close(fd)
+        if events == ["commit", "claimed"]:
+            events.append("close")
+            raise OSError(errno.EIO, "post-link close")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "close", close_fault)
+        result = atomic_connector.put_with_commit(
+            from_stage="0", to_stage="1", put_key="r", data=42, on_commit=committed
+        )
+    assert result[0] and events == ["commit", "claimed", "close"]
+    assert atomic_connector.get("0", "1", "r") is None
+
+
+def test_uncertain_link_after_peer_claim_is_terminal(atomic_connector, monkeypatch):
+    link = os.link
+    received = []
+
+    def unknown(*args, **kwargs):
+        link(*args, **kwargs)
+        received.append(atomic_connector.get("0", "1", "r")[0])
+        raise OSError(errno.EIO, "unknown publication outcome")
+
+    monkeypatch.setattr(os, "link", unknown)
+    with pytest.raises(PermanentTransferError, match="Uncertain SHM publication"):
+        atomic_connector.put("0", "1", "r", 42)
+    with pytest.raises(PermanentTransferError, match="cannot be reused"):
+        atomic_connector.put("0", "1", "r", 42)
+    assert received == [42]
+
+
+def test_pending_publication_cannot_replace_unread_key(scoped):
+    assert scoped.put("0", "1", "r", "original")[0]
+    assert not scoped.put("0", "1", "r", "replacement")[0]
+    assert scoped.get("0", "1", "r")[0] == "original"
+
+
+def test_previous_sender_cleanup_preserves_reused_key(scoped):
+    key = "request_0_0"
+    with closing(SharedMemoryConnector(scoped.config)) as peer:
+        assert scoped.put("0", "1", key, "old")[0]
+        assert peer.get("0", "1", key)[0] == "old"
+        assert peer.put("0", "1", key, "new")[0]
+        assert scoped.cleanup_prefix("request_0_") == 0
+        scoped.close()
+        assert peer.get("0", "1", key)[0] == "new"
+
+
+def test_locked_partial_write_is_withdrawn(connector, monkeypatch):
+    key = "partial_" + uuid.uuid4().hex
+    original = os.write
+
+    def partial_write(fd, payload):
+        original(fd, payload[:1])
+        raise OSError(errno.ENOSPC, "partial write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", partial_write)
+        assert connector.put("0", "1", key, "payload") == (False, 0, None)
+    assert not connector._shm_exists(key)
+    assert not os.path.exists(connector._lock_file(key))
+    assert connector.put("0", "1", key, "retry")[0]
+    assert connector.get("0", "1", key)[0] == "retry"
+
+
+@pytest.mark.parametrize("key", ["../other", "/absolute", "bad\x00key", "omni_shm_v1_test", "shm_other_lockfile.lock"])
+def test_unscoped_keys_cannot_address_paths_or_reserved_names(connector, key):
+    with pytest.raises(PermanentTransferError):
+        connector.put("0", "1", key, 1)
+    with pytest.raises(PermanentTransferError):
+        connector.get("0", "1", key)
+    with pytest.raises(PermanentTransferError):
+        connector.cleanup(key)
+
+
+def test_legacy_subclass_keeps_its_transport_hooks():
+    class LegacyConnector(SharedMemoryConnector):
+        def _shm_name(self, key):
+            return "legacy_" + key
+
+    config = {"wakeup_scope": uuid.uuid4().hex, "atomic_chunk_shm": True}
+    with closing(LegacyConnector(config)) as legacy:
+        key = uuid.uuid4().hex
+        ok, _, meta = legacy.put("0", "1", key, 42)
+        assert ok and meta["shm"]["name"] == "legacy_" + key
+        assert legacy.get("0", "1", key, meta)[0] == 42
+
+
+def test_locked_leak_check_includes_only_this_scope(atomic_directory):
+    from tests.helpers.shm import locked_chunk_entries
+
+    root = Path(SharedMemoryConnector.shm_directory)
+    with (
+        closing(SharedMemoryConnector({"wakeup_scope": "first"})) as sender,
+        closing(SharedMemoryConnector({"wakeup_scope": "second"})) as other,
+    ):
+        assert other.put("0", "1", "r", 42)[0]
+        assert locked_chunk_entries(root, "first") == []
+        assert sender.put("0", "1", "r", 42)[0]
+        name = sender._shm_name("r")
+        assert set(locked_chunk_entries(root, "first")) == {name, f"shm_{name}_lockfile.lock"}
+        assert sender.cleanup("r")
+        assert locked_chunk_entries(root, "first") == []
+
+
+def test_late_commit_bookkeeping_does_not_adopt_replacement(atomic_connector):
+    with closing(SharedMemoryConnector(atomic_connector.config)) as peer:
+        events = []
+
+        def on_commit():
+            events.append(peer.get("0", "1", "r")[0])
+            events.append(peer.put("0", "1", "r", "replacement")[0])
+            raise RuntimeError("after commit")
+
+        assert atomic_connector.put_with_commit(
+            from_stage="0", to_stage="1", put_key="r", data="first", on_commit=on_commit
+        )[0]
+        assert events == ["first", True]
+        atomic_connector.close()
+        assert peer.get("0", "1", "r")[0] == "replacement"
+
+
+def test_publication_callback_allows_concurrent_prefix_cleanup(scoped):
+    results = []
+    with ThreadPoolExecutor(max_workers=1) as worker:
+
+        def on_commit():
+            results.append(worker.submit(scoped.cleanup_prefix, "r_0_").result(timeout=3))
+
+        assert scoped.put_with_commit(from_stage="0", to_stage="1", put_key="r_0_0", data=42, on_commit=on_commit)[0]
+    assert results == [1]
+    assert not scoped._pending_keys
+    assert scoped.put("0", "1", "r_0_0", "replacement")[0]
+
+
+@pytest.mark.parametrize("reap", [False, True])
+def test_exact_cleanup_never_owns_replacement(scoped, reap):
+    with closing(SharedMemoryConnector(scoped.config)) as peer:
+        assert scoped.put("0", "1", "r", 42)[0]
+        assert peer.get("0", "1", "r")[0] == 42
+        if reap:
+            scoped.reap_consumed()
+        assert peer.put("0", "1", "r", "replacement")[0]
+        assert not scoped.cleanup("r")
+        assert not scoped.cleanup("r")
+        assert peer.get("0", "1", "r")[0] == "replacement"
+
+
+def test_publication_error_does_not_pin_encode_buffer(atomic_connector, monkeypatch):
+    def unknown(*args, **kwargs):
+        raise OSError(errno.EIO, "unknown publication")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", unknown)
+        with pytest.raises(PermanentTransferError) as captured:
+            atomic_connector.put("0", "1", "r", 42)
+    assert atomic_connector.put("0", "1", "other", b"x" * 10000)[0]
+    assert captured.value.__traceback__ is not None
+
+
+def test_locked_scope_reclaims_dead_sender_after_last_peer_leaves(atomic_directory):
+    import multiprocessing
+    import signal
+
+    from tests.helpers.shm import locked_chunk_entries
+
+    ctx = multiprocessing.get_context("fork")
+    published = ctx.Event()
+    root = Path(SharedMemoryConnector.shm_directory)
+
+    def write():
+        writer = SharedMemoryConnector({"wakeup_scope": "old"})
+        assert writer.put("0", "1", "r", 42)[0]
+        published.set()
+        signal.pause()
+
+    writer = ctx.Process(target=write)
+    writer.start()
+    try:
+        assert published.wait(5)
+        old = locked_chunk_entries(root, "old")
+        assert len(old) == 2
+        unrelated = root / (old[0] + "_suffix")
+        unrelated.touch()
+        with closing(SharedMemoryConnector({"wakeup_scope": "live"})):
+            assert all((root / name).exists() for name in old)
+    finally:
+        writer.kill()
+        writer.join(5)
+    assert writer.exitcode == -signal.SIGKILL
+    with closing(SharedMemoryConnector({"wakeup_scope": "fresh"})):
+        assert all(not (root / name).exists() for name in old)
+        assert unrelated.exists()
+    assert not list(root.glob("*_posix_v1"))
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_same_scope_restart_after_kill_reaps_endpoint_and_payload(atomic_directory, atomic):
+    import multiprocessing
+    import signal
+
+    context = multiprocessing.get_context("fork")
+    published = context.Event()
+    config = {"wakeup_scope": "restarted", "atomic_chunk_shm": atomic, "stage_id": 1}
+
+    def writer():
+        sender = SharedMemoryConnector(config)
+        assert sender.get_wakeup_generation() is not None
+        assert sender.put("1", "1", "r", "stale")[0]
+        published.set()
+        signal.pause()
+
+    child = context.Process(target=writer)
+    child.start()
+    try:
+        assert published.wait(5)
+    finally:
+        child.kill()
+        child.join(5)
+    assert child.exitcode == -signal.SIGKILL
+    with closing(SharedMemoryConnector({**config, "stage_id": 0})) as restarted:
+        assert restarted.get("1", "1", "r") is None
+        assert not restarted._peer_visible("1")
+        assert not list(Path(restarted._wake_directory).glob("1_*"))
+        assert not list(Path(restarted._visibility_directory()).glob("1_*"))
+        assert restarted.put("0", "0", "r", "new")[0]
+
+
+def test_locked_writer_death_before_link_leaves_no_partial_payload(atomic_directory, monkeypatch):
+    import multiprocessing
+    import signal
+
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+    config = {"wakeup_scope": "shared"}
+    original = os.write
+
+    def writer():
+        sender = SharedMemoryConnector(config)
+
+        def pause(fd, data):
+            original(fd, data[:1])
+            reached.set()
+            signal.pause()
+
+        monkeypatch.setattr(os, "write", pause)
+        sender.put("0", "1", "r", "never published")
+
+    with closing(SharedMemoryConnector(config)) as live:
+        child = context.Process(target=writer)
+        child.start()
+        try:
+            assert reached.wait(5)
+        finally:
+            child.kill()
+            child.join(5)
+        assert child.exitcode == -signal.SIGKILL
+        assert live.get("0", "1", "r") is None
+        assert live.put("0", "1", "r", 42)[0]
+        assert live.get("0", "1", "r")[0] == 42
+
+
+def test_close_cannot_drop_scope_during_publish(scoped, monkeypatch):
+    from threading import Event
+
+    writing, release, closing_started = Event(), Event(), Event()
+    link = os.link
+    path = Path(scoped.shm_directory, scoped._shm_name("r"))
+
+    def paused(*args, **kwargs):
+        writing.set()
+        assert release.wait(5)
+        return link(*args, **kwargs)
+
+    def close():
+        closing_started.set()
+        scoped.close()
+
+    monkeypatch.setattr(os, "link", paused)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        send = pool.submit(scoped.put, "0", "1", "r", 42)
+        try:
+            assert writing.wait(5)
+            stop = pool.submit(close)
+            assert closing_started.wait(5)
+            assert not stop.done()
+            assert Path(scoped._scope_dir).is_dir()
+        finally:
+            release.set()
+        assert send.result(timeout=5)[0]
+        stop.result(timeout=5)
+    assert not path.exists()
+    with pytest.raises(PermanentTransferError, match="closed"):
+        scoped.put("0", "1", "r", 42)
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+def test_scoped_marker_retries_last_close_between_mkdir_and_link(atomic_directory, atomic, monkeypatch):
+    cfg = {"stage_id": 0, "wakeup_scope": "joining", "atomic_chunk_shm": atomic}
+    old = SharedMemoryConnector(cfg)
+    marker_dir = Path(old._visibility_directory())
+    wake_dir = Path(old._wake_directory)
+    link = os.link
+    attempts = 0
+
+    def join(src, dst, **kwargs):
+        nonlocal attempts
+        if Path(dst).parent == marker_dir:
+            attempts += 1
+            if attempts == 1:
+                old.close()
+                assert not marker_dir.exists()
+        return link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", join)
+    with closing(SharedMemoryConnector(cfg)) as new:
+        assert attempts == 2
+        assert new._peer_visible("0")
+        assert new.get_wakeup_generation() is not None
+        with closing(SharedMemoryConnector(cfg)) as peer:
+            assert peer._peer_visible("0")
+        assert new._peer_visible("0")
+    assert not marker_dir.exists()
+    assert not wake_dir.exists()

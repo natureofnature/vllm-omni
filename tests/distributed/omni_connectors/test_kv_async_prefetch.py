@@ -9,13 +9,18 @@ miss/abort paths.  GPU H2D and D2D paths need CUDA (integration tests).
 """
 
 import threading
+import uuid
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
+    KVPrefetchConsumeError,
     OmniKVCacheConfig,
     OmniKVTransferManager,
     ReceiveRole,
@@ -159,6 +164,112 @@ def test_prefetch_round_trip_returns_data():
 def test_consume_prefetched_kv_miss_without_prefetch_returns_none():
     _, receiver, _ = _make_sender_receiver(async_prefetch=False)
     assert receiver.consume_prefetched_kv(_req("never-prefetched")) == (None, 0)
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("payload", [None, {}, {"data": 1}], ids=["nil", "empty", "corrupt"])
+def test_corrupt_claim_never_falls_back_to_second_get(monkeypatch, prefetch, atomic, payload):
+    _, receiver, _ = _make_sender_receiver(async_prefetch=prefetch)
+    connector = SharedMemoryConnector({"wakeup_scope": uuid.uuid4().hex, "atomic_chunk_shm": atomic})
+    receiver._connector = connector
+    receiver.config.recv_timeout = 0
+    key = "omni_sender_to_receiver_kv_cache_broken"
+    calls = []
+    get = connector.get
+
+    def tracked_get(**kwargs):
+        calls.append(kwargs["get_key"])
+        return get(**kwargs)
+
+    monkeypatch.setattr(connector, "get", tracked_get)
+    try:
+        assert connector.put("sender", "receiver", key, payload)[0]
+        path = Path(connector.shm_directory) / connector._shm_name(key)
+        if payload:
+            path.write_bytes(b"\xc1" * path.stat().st_size)
+        if prefetch:
+            receiver.start_prefetch({"request_id": "broken", "kv_sender_info": _SENDER_INFO})
+        receive = receiver.consume_and_distribute_kv_cache if prefetch else receiver.receive_multi_kv_cache_distributed
+        with pytest.raises(KVPrefetchConsumeError) as exc:
+            receive(_req("broken"))
+        if payload:
+            assert isinstance(exc.value.__cause__, PermanentTransferError)
+        else:
+            assert "Empty KV payload" in str(exc.value)
+        assert calls == [key]
+        assert not path.exists()
+    finally:
+        receiver.close()
+
+
+def test_partial_prefetch_timeout_is_fatal_after_first_shard():
+    _, receiver, connector = _make_sender_receiver()
+    receiver.config.recv_timeout = 0
+    receiver.kv_recv_key_builder = lambda *_: [("first", 0), ("missing", 1)]
+    connector.store["sender->receiver:first"] = {"layer_blocks": {}}
+    try:
+        receiver.start_prefetch({"request_id": "partial", "kv_sender_info": _SENDER_INFO})
+        with pytest.raises(KVPrefetchConsumeError, match="consuming part"):
+            receiver.consume_and_distribute_kv_cache(_req("partial"))
+        assert [call["get_key"] for call in connector.get_calls] == ["first", "missing"]
+    finally:
+        receiver.shutdown_prefetch()
+
+
+def test_prefetch_miss_allows_sync_receive_but_apply_failure_does_not(monkeypatch):
+    sender, receiver, connector = _make_sender_receiver()
+    receiver.config.recv_timeout = 0
+    try:
+        receiver.start_prefetch({"request_id": "miss", "kv_sender_info": _SENDER_INFO})
+        assert receiver.wait_prefetch(timeout=2)
+        _seed_payload(sender, "miss")
+        assert receiver.consume_and_distribute_kv_cache(_req("miss"))
+        assert len(connector.get_calls) == 2
+
+        def fail_apply(*args):
+            raise ValueError("invalid layer")
+
+        monkeypatch.setattr(receiver, "apply_kv_cache_to_request", fail_apply)
+        _seed_payload(sender, "bad")
+        receiver.start_prefetch({"request_id": "bad", "kv_sender_info": _SENDER_INFO})
+        with pytest.raises(KVPrefetchConsumeError, match="apply claimed KV"):
+            receiver.consume_and_distribute_kv_cache(_req("bad"))
+        assert len(connector.get_calls) == 3
+    finally:
+        receiver.shutdown_prefetch()
+
+
+@pytest.mark.parametrize("companion", [False, True])
+@pytest.mark.parametrize("malformed", [None, {}, {"layer_blocks": 1}])
+def test_failed_sample_or_companion_drains_siblings_without_partial_apply(companion, malformed):
+    from vllm_omni.model_executor.stage_input_processors.bagel import collect_cfg_kv_caches
+
+    _, receiver, connector = _make_sender_receiver(async_prefetch=False)
+    calls = []
+
+    def receive(**kwargs):
+        key = kwargs["get_key"]
+        calls.append(key)
+        if key.endswith("broken" if companion else "sample1"):
+            if malformed is not None:
+                return malformed, 1
+            raise PermanentTransferError("consumed")
+        return {"layer_blocks": {"key_cache": [], "value_cache": []}}, 1
+
+    connector.get = receive
+    req = _req("r")
+    if companion:
+        req.sampling_params = SimpleNamespace(cfg_kv_request_ids={"cfg_text": "broken", "cfg_img": "other"})
+    else:
+        req.sampling_params = SimpleNamespace(extra_args={"omni_per_sample_kv_count": 3})
+    with pytest.raises(KVPrefetchConsumeError) as exc:
+        receiver.receive_multi_kv_cache_distributed(req, collect_cfg_kv_caches)
+    if malformed is None:
+        assert isinstance(exc.value.__cause__, PermanentTransferError)
+    expected = ["r", "broken", "other"] if companion else ["r-sample0", "r-sample1", "r-sample2"]
+    assert calls == [f"omni_sender_to_receiver_kv_cache_{rid}" for rid in expected]
+    assert not receiver._collect_request_kv_payload(req)
 
 
 def test_start_prefetch_dedups_same_request():

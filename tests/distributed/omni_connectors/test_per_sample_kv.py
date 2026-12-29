@@ -51,11 +51,15 @@ def test_missing_sample_fails_the_receive(monkeypatch):
 
     received: list[str] = []
     receive = manager.receive_kv_cache_for_request
-    manager.receive_kv_cache_for_request = lambda request_id, *args, **kwargs: (
-        received.append(request_id) or receive(request_id, *args, **kwargs)
-    )
 
-    assert not manager.receive_multi_kv_cache(req)
+    def tracked_receive(request_id, *args, **kwargs):
+        received.append(request_id)
+        return receive(request_id, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "receive_kv_cache_for_request", tracked_receive)
+
+    with pytest.raises(kv_transfer_manager.KVPrefetchConsumeError, match="Missing samples"):
+        manager.receive_multi_kv_cache(req)
     assert req.sampling_params.past_key_values is None
     assert received == ["req-sample0", "req-sample1", "req-sample2"]  # sample 2 is still received
 

@@ -165,12 +165,12 @@ def test_put_get_shm(mocker: MockerFixture, shm_connector, monkeypatch: pytest.M
     # Mock SHM return values
     mock_handle = {"name": "req_2", "size": 200}
     mock_write = mocker.MagicMock(return_value=mock_handle)
-    monkeypatch.setattr("vllm_omni.distributed.omni_connectors.connectors.shm_connector.shm_write_bytes", mock_write)
+    monkeypatch.setattr(shm_connector, "_write_bytes", mock_write)
 
     # When reading, return the serialized bytes of the data
     serialized_data = shm_connector.serialize_obj(data)
     mock_read = mocker.MagicMock(return_value=serialized_data)
-    monkeypatch.setattr("vllm_omni.distributed.omni_connectors.connectors.shm_connector.shm_read_bytes", mock_read)
+    monkeypatch.setattr(shm_connector, "_read_bytes", mock_read)
 
     # Put
     success, size, metadata = shm_connector.put("stage_0", "stage_1", "req_2", data)

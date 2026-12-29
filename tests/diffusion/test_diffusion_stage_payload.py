@@ -8,6 +8,7 @@ import torch
 
 from vllm_omni.diffusion.sched.interface import CachedRequestData, DiffusionSchedulerOutput, NewRequestData
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -464,7 +465,8 @@ def test_tp_payload_is_fetched_once_by_leader_and_broadcast_to_followers():
     assert torch.equal(leader_output, follower_output)
 
 
-def test_tp_payload_miss_is_broadcast_without_follower_connector_access():
+@pytest.mark.parametrize("consumed", [False, True])
+def test_tp_payload_failure_is_broadcast_without_follower_connector_access(consumed, monkeypatch):
     connector = _FakeConnector(None)
     state = {}
 
@@ -488,12 +490,29 @@ def test_tp_payload_miss_is_broadcast_without_follower_connector_access():
     follower._local_rank = 1
     follower._get_local_tp_group = lambda: _FakeTPGroup(1)
 
-    with pytest.raises(RuntimeError, match="Stage payload unavailable"):
-        leader._maybe_recv_stage_payload(_make_request({"prompt": "a cat"}))
-    with pytest.raises(RuntimeError, match="Stage payload unavailable"):
-        follower._maybe_recv_stage_payload(_make_request({"prompt": "a cat"}))
+    if consumed:
 
-    assert 1 < len(connector.calls) <= 41
+        def failed_get(*args):
+            connector.calls.append(args)
+            raise PermanentTransferError("claimed payload is corrupt")
+
+        monkeypatch.setattr(connector, "get", failed_get)
+
+    for runner in (leader, follower):
+        prompt = {"prompt": "a cat"}
+        if consumed:
+            # A valid inline payload cannot mask a failed destructive claim.
+            prompt["additional_information"] = _conditioning()
+            with pytest.raises(PermanentTransferError, match="claimed payload is corrupt"):
+                runner._maybe_recv_stage_payload(_make_request(prompt))
+        else:
+            with pytest.raises(RuntimeError, match="Stage payload unavailable"):
+                runner._maybe_recv_stage_payload(_make_request(prompt))
+
+    if consumed:
+        assert len(connector.calls) == 1
+    else:
+        assert 1 < len(connector.calls) <= 41
 
 
 def test_sp_payload_is_fetched_once_by_leader_and_broadcast_to_followers():

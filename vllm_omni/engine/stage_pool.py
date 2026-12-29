@@ -957,14 +957,17 @@ class StagePool:
         if worker_id is not None:
             self.schedule_release_request_resources([worker_id])
 
-    def _worker_request(self, request: Any) -> Any:
+    def _worker_request(self, request: Any, shm_stream: str | None = None) -> Any:
         worker_id = self._worker_request_ids.get(request.request_id)
-        if worker_id is None:
+        if worker_id is None and shm_stream is None:
             return request
-        # OutputProcessor owns the logical request. Only the wire copy is
-        # renamed; chunk send and receive both use external_req_id.
+        # Duplex already binds a physical worker ID. Otherwise isolate only
+        # the connector key; outputs, parent abort and global KV IDs stay logical.
         wire = copy(request)
-        wire.request_id = wire.external_req_id = worker_id
+        if worker_id is not None:
+            wire.request_id = wire.external_req_id = worker_id
+        else:
+            wire.external_req_id = shm_stream
         return wire
 
     def release_binding(self, request_id: str) -> None:
@@ -1842,8 +1845,10 @@ class StagePool:
             raise
 
         try:
-            for engine_request in engine_requests:
-                await self._llm_client(replica_id).add_request_async(self._worker_request(engine_request))
+            streams = getattr(req_state, "shm_stream_ids", ())
+            for index, engine_request in enumerate(engine_requests):
+                wire = self._worker_request(engine_request, streams[index] if streams else None)
+                await self._llm_client(replica_id).add_request_async(wire)
         except BaseException:
             # Sending can fail or be cancelled after the engine accepted the
             # request. Abort while its replica binding is still available.
@@ -1927,7 +1932,9 @@ class StagePool:
                     request_index=0,
                     queue=None,
                 )
-                await self._llm_client(replica_id).add_request_async(self._worker_request(request))
+                streams = getattr(req_state, "shm_stream_ids", ())
+                wire = self._worker_request(request, streams[0] if streams else None)
+                await self._llm_client(replica_id).add_request_async(wire)
             except Exception:
                 rollback = getattr(self.output_processor, "remove_request", None)
                 if callable(rollback):

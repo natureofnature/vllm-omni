@@ -395,7 +395,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
     def drain_outputs(self) -> None:
         queue = self._native_output_queue
         pending_batches = max(1, queue.qsize() + 1)
-        timeout_s = self._delivery_manager.delivery_timeout_s * pending_batches
+        # A waiter may still be reporting a request-local expiry at its deadline.
+        timeout_s = (
+            self._delivery_manager.delivery_timeout_s * pending_batches + self._delivery_manager.shutdown_timeout_s
+        )
         deadline = time.monotonic() + timeout_s
         while queue.unfinished_tasks:
             self._raise_output_error()
@@ -1039,20 +1042,40 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             return self.send_chunks(entries, propagate_errors=True, wait_for_delivery=True)
 
     def _cleanup_finished_entries(self, finished_req_ids: list[str]) -> None:
-        for req_id in finished_req_ids:
-            with self._state_lock():
-                state = self._native_requests.pop(req_id, None)
-                self._failed_send_req_ids().discard(req_id)
-            self._uncommitted_payloads.pop(req_id, None)
-            getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
-            self._paused_chunk_receivers.discard(req_id)
-            self._chunk_receiver_handles.pop(req_id, None)
-            self.cleanup_finished_request(req_id)
-            if state is not None:
-                self._pending_streaming_prefills.pop(state.external_req_id, None)
-            if state is not None and state.external_req_id in self._deferred_shm_releases:
-                self._deferred_shm_releases.discard(state.external_req_id)
-                self._unlink_unconsumed(state.external_req_id)
+        if not finished_req_ids:
+            return
+        # All MRv2 publishers wait under send ordering. Even a suppressed
+        # terminal must wait for prior failure reporting before releasing IDs.
+        first_error = None
+        with self._native_send_lock:
+            for req_id in finished_req_ids:
+                with self._state_lock():
+                    if req_id in self._failed_send_req_ids():
+                        self._pending_full_payload_send.pop(req_id, None)
+                self._uncommitted_payloads.pop(req_id, None)
+                getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
+                self._paused_chunk_receivers.discard(req_id)
+                self._chunk_receiver_handles.pop(req_id, None)
+                # The generic mixin logs flush errors. MRv2 must surface an
+                # unresolved transfer, after retiring every finished request.
+                if req_id in self._pending_full_payload_send:
+                    try:
+                        self.flush_full_payload_outputs({req_id})
+                    except Exception as error:
+                        self._pending_full_payload_send.pop(req_id, None)
+                        first_error = first_error or error
+                self.cleanup_finished_request(req_id)
+                self._delivery_manager.release_request(req_id)
+                with self._state_lock():
+                    state = self._native_requests.pop(req_id, None)
+                    self._failed_send_req_ids().discard(req_id)
+                if state is not None:
+                    self._pending_streaming_prefills.pop(state.external_req_id, None)
+                    if state.external_req_id in self._deferred_shm_releases:
+                        self._deferred_shm_releases.discard(state.external_req_id)
+                        self._unlink_unconsumed(state.external_req_id)
+        if first_error is not None:
+            raise first_error
 
     def _unlink_unconsumed(self, external_req_id: str) -> int:
         connector = getattr(self, "_omni_connector", None)
