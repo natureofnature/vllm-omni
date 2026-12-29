@@ -127,17 +127,30 @@ def _release_runner_shm_resources(worker: Any, request_ids: list[str]) -> int:
 
 def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, input_queue: Any = None) -> bool:
     """Bind the TP1 in-process runner control plane directly to its scheduler."""
-    if not isinstance(model_executor, UniProcExecutor):
-        return False
-    parallel_config = model_executor.vllm_config.parallel_config
-    if parallel_config.tensor_parallel_size != 1 or parallel_config.pipeline_parallel_size != 1:
-        return False
+    strict = os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
     driver_worker = getattr(model_executor, "driver_worker", None)
     worker = getattr(driver_worker, "worker", None)
-    model_runner = getattr(worker, "model_runner", None)
-    data_plane = getattr(model_runner, "_omni_data_plane", None)
+    runner = getattr(worker, "model_runner", None)
+    data_plane = getattr(runner, "_omni_data_plane", None)
     sink = getattr(scheduler, "enqueue_omni_connector_output", None)
-    if data_plane is None or not callable(sink):
+    local = isinstance(model_executor, UniProcExecutor)
+    if local:
+        parallel = model_executor.vllm_config.parallel_config
+        local = parallel.tensor_parallel_size == 1 and parallel.pipeline_parallel_size == 1
+    if strict:
+        try:
+            if not local or not callable(sink) or getattr(data_plane, "backend", None) != "rust_full":
+                raise RuntimeError("rust_full requires a local native MRv2 runner and scheduler sink")
+            model = getattr(runner, "model", None)
+            if callable(getattr(model, "make_frame_finalizer", None)) and not callable(
+                getattr(model, "make_native_frame_finalizer", None)
+            ):
+                raise RuntimeError("rust_full requires a native model frame finalizer")
+        except BaseException:
+            if data_plane is not None and getattr(data_plane, "backend", None) == "rust_full":
+                data_plane.close()
+            raise
+    if not local or data_plane is None or not callable(sink):
         return False
 
     def sink_and_wake(output: Any) -> None:
@@ -148,9 +161,16 @@ def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, inpu
             try:
                 input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
             except Exception:
+                if strict:
+                    raise
                 logger.debug("Failed to wake engine core for connector output", exc_info=True)
 
-    data_plane.set_omni_connector_output_sink(sink_and_wake)
+    try:
+        data_plane.set_omni_connector_output_sink(sink_and_wake)
+    except BaseException:
+        if strict:
+            data_plane.close()
+        raise
     return True
 
 

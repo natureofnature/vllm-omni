@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import inspect
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -58,6 +59,8 @@ from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
+from vllm_omni.worker.rust_full import RustFullDataPlane
+from vllm_omni.worker.rust_full import enabled as rust_full_enabled
 from vllm_omni.worker.sampling_utils import sanitize_sampling_params_min_tokens_stop_ids
 from vllm_omni.worker.warmup import is_warmup_request
 
@@ -331,11 +334,28 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             super().__init__(*args, **kwargs)
         self._validate_parallel_support()
         self._hidden_state_req_ids = set()
-        self._omni_data_plane = (
-            OmniRunnerDataPlane(self.vllm_config, self.model_config)
-            if uses_native_mrv2_data_plane(self.model_config)
-            else None
-        )
+        self._omni_data_plane: OmniRunnerDataPlane | RustFullDataPlane | None
+        self._omni_connector_probe = None
+        if not rust_full_enabled() and os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1":
+            from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
+
+            self._omni_connector_probe = WorkerTripwires(strict=False)
+        try:
+            if rust_full_enabled():
+                self._omni_data_plane = RustFullDataPlane(self.vllm_config, self.model_config)
+            elif uses_native_mrv2_data_plane(self.model_config):
+                self._omni_data_plane = OmniRunnerDataPlane(self.vllm_config, self.model_config)
+            else:
+                self._omni_data_plane = None
+        except BaseException:
+            self._remove_connector_probe()
+            raise
+
+    def _remove_connector_probe(self) -> None:
+        probe = getattr(self, "_omni_connector_probe", None)
+        if probe is not None:
+            self._omni_connector_probe = None
+            probe.close()
 
     def _validate_parallel_support(self) -> None:
         parallel_config = self.vllm_config.parallel_config
@@ -398,6 +418,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     apply_update(self.model_state.intermediate_buffer.buffers[req_idx], payload, replace=True)
 
     def shutdown(self) -> None:
+        plane = self._omni_data_plane
+        if isinstance(plane, RustFullDataPlane):
+            if getattr(self, "_rust_full_shutdown_complete", False):
+                return
+            materializer = getattr(self, "_native_output_materializer", None)
+            if materializer is not None:
+                plane.close_materializer(materializer)
+                self._native_output_materializer = None
         if self._mm_rng_state is not None:
             self._mm_rng_state.clear()
         # Every owner must release its resources even if an earlier drain fails.
@@ -417,16 +445,26 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     if self._omni_data_plane is not None:
                         self._omni_data_plane.close()
                 finally:
-                    try:
-                        close_model = getattr(getattr(self, "model", None), "close", None)
-                        if callable(close_model):
-                            close_model()
-                    finally:
-                        super().shutdown()
+                    # A timed-out pump may still access model-owned tensors.
+                    # Retain those owners until a subsequent close joins it.
+                    plane = self._omni_data_plane
+                    if not isinstance(plane, RustFullDataPlane) or plane.stopped:
+                        try:
+                            self._remove_connector_probe()
+                            close_model = getattr(getattr(self, "model", None), "close", None)
+                            if callable(close_model):
+                                close_model()
+                        finally:
+                            super().shutdown()
+                        if isinstance(plane, RustFullDataPlane):
+                            self._rust_full_shutdown_complete = True
 
     def _prepare_native_data_plane(self, scheduler_output: SchedulerOutput) -> None:
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None:
+            return
+        if isinstance(plane, RustFullDataPlane) and plane.awaiting_start:
+            plane.check_warmup_step(scheduler_output)
             return
         commits = getattr(scheduler_output, "chunk_commits", ())
         if commits:
@@ -458,6 +496,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None:
             return
+        if isinstance(plane, RustFullDataPlane) and plane.awaiting_start:
+            return
         gpu_keys: set[tuple[str, str]] = getattr(self.model, "gpu_resident_buffer_keys", set())
         for req_id in scheduler_output.num_scheduled_tokens:
             req_idx = self.req_states.req_id_to_index.get(req_id)
@@ -475,27 +515,42 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         parallel = getattr(getattr(self, "vllm_config", None), "parallel_config", None)
         # Multi-rank executors already consume outputs asynchronously and choose
         # the replying rank themselves. Preserve that ownership contract.
-        return getattr(parallel, "tensor_parallel_size", 1) == 1 and getattr(self, "_omni_data_plane", None) is not None
+        plane = getattr(self, "_omni_data_plane", None)
+        if isinstance(plane, RustFullDataPlane) and plane.awaiting_start:
+            return False
+        return getattr(parallel, "tensor_parallel_size", 1) == 1 and plane is not None
 
     def _materialize_native_output(self, output: Any) -> Any:
         from vllm_omni.worker.native_output_worker import NativeOutputWorker
 
-        worker = getattr(self, "_native_output_materializer", None)
-        if worker is None:
-            worker = NativeOutputWorker(getattr(self.vllm_config, "max_concurrent_batches", 2), self.device)
-            self._native_output_materializer = worker
-        return worker.submit(output, self._omni_data_plane)
+        plane = self._omni_data_plane
+        cohort = plane.cohort(output.model_runner_output) if isinstance(plane, RustFullDataPlane) else None
+        try:
+            worker = getattr(self, "_native_output_materializer", None)
+            if worker is None:
+                worker = NativeOutputWorker(getattr(self.vllm_config, "max_concurrent_batches", 2), self.device)
+                self._native_output_materializer = worker
+            return cohort.submit(worker, output) if cohort is not None else worker.submit(output, plane)
+        except BaseException as error:
+            if cohort is not None:
+                cohort.fail(str(error))
+            raise
 
     def _finalize_native_data_plane_output(self, output: Any) -> Any:
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None or output is None:
+            return output
+        if isinstance(plane, RustFullDataPlane) and getattr(output, "_rust_full_warmup", False):
             return output
         # MRv2's data plane consumes the host-materialized token lists from
         # the runner output.  Do not let a future connector path fall back to
         # reading sampler tensors and synchronizing the device here.
         if hasattr(output, "sampled_token_ids_materialized") and getattr(output, "sampled_token_ids", None) is not None:
             if not output.sampled_token_ids_materialized:
-                raise RuntimeError("MRv2 native data plane received non-materialized sampled_token_ids")
+                reason = "MRv2 native data plane received non-materialized sampled_token_ids"
+                if isinstance(plane, RustFullDataPlane):
+                    plane.cohort(output).fail(reason)
+                raise RuntimeError(reason)
         plane.publish_output(output)
         output.omni_connector_output = plane.get_omni_connector_output()
         return output
@@ -506,6 +561,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
     def _reserve_native_data_plane_outputs(self, output: OmniModelRunnerOutput) -> None:
         plane = getattr(self, "_omni_data_plane", None)
+        if isinstance(plane, RustFullDataPlane) and plane.awaiting_start:
+            plane.check_warmup_ids(output.req_ids)
+            # A warmup output may be materialized after the scheduler binds.
+            output._rust_full_warmup = True
+            return
         if plane is not None:
             # The materializer and transport can run after the next scheduler
             # update. Bind each tag to this output while its model step is live.
@@ -516,11 +576,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 if (req_idx := self.req_states.req_id_to_index.get(req_id)) is not None
                 and (chunk := perf_chunk_from_buffer(buffers[req_idx])) is not None
             }
-            plane.reserve_outputs(output.req_ids)
+            if isinstance(plane, RustFullDataPlane):
+                plane.reserve_output(output)
+            else:
+                plane.reserve_outputs(output.req_ids)
 
     def _attach_native_data_plane_signals(self, output: Any) -> Any:
         plane = getattr(self, "_omni_data_plane", None)
-        if plane is None:
+        if plane is None or (isinstance(plane, RustFullDataPlane) and plane.awaiting_start):
             return output
         return plane.attach_omni_connector_output(output)
 

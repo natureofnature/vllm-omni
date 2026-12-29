@@ -961,7 +961,7 @@ class StagePool:
 
     def _worker_request(self, request: Any, shm_stream: str | None = None) -> Any:
         worker_id = self._worker_request_ids.get(request.request_id)
-        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") in ("rust", "rust_full"):
             # Only OrchestratorRequestState owns these UUIDs. A stream is
             # shared by updates and downstream stages of one sample only.
             if worker_id is not None or not shm_stream or not re.match(r"^[0-9a-f]{12}4[0-9a-f]{19}", shm_stream):

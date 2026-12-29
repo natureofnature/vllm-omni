@@ -567,7 +567,12 @@ class OmniEngineBase:
             )
             if self._weight_sharing_config is not None:
                 orchestrator.weight_sharing = self._runtime.sharing
-            if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
+            backend = os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND")
+            if backend == "rust_full":
+                from vllm_omni.worker.rust_full import verify_rust_full_stages
+
+                await verify_rust_full_stages(self.stage_pools)
+            elif backend == "rust":
                 from vllm_omni.worker.rust_connector import verify_rust_stages
 
                 await verify_rust_stages(self.stage_pools)

@@ -13,6 +13,31 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _legacy_outstanding(plane: Any) -> dict[str, int]:
+    """Observe the legacy owners between benchmark phases without draining them."""
+    plane._raise_output_error()
+    queue = plane._native_output_queue
+    with queue.mutex:
+        counts = {"batches": queue.unfinished_tasks}
+    # A send may be waiting on I/O with the output lock held. Let the
+    # off-clock polling loop retry without stalling the worker RPC thread.
+    if not plane._native_output_lock.acquire(blocking=False):
+        return {**counts, "busy": 1}
+    try:
+        counts["reserved"] = sum(plane._native_outputs_in_flight.values())
+        counts["terminal"] = len(plane._native_terminal_pending)
+        counts["deferred_releases"] = len(plane._deferred_shm_releases)
+    finally:
+        plane._native_output_lock.release()
+    with plane._native_state_lock:
+        counts["active"] = len(plane._native_requests)
+    with plane._lock:
+        counts["saves"] = sum(plane._pending_save_counts.values())
+        counts["loads"] = len(plane._pending_load_reqs)
+        counts["release_after_save"] = len(plane._release_after_save)
+    return counts
+
+
 class OmniWorkerMixin:
     """Shared Omni plugin and native KV connector setup for workers."""
 
@@ -24,6 +49,8 @@ class OmniWorkerMixin:
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
         plane = getattr(self.model_runner, "_omni_data_plane", None)
+        if plane is not None and getattr(plane, "backend", None) == "rust_full":
+            return plane.report()
         connector = getattr(plane, "_omni_connector", None)
         if plane is None or connector is None:
             return None
@@ -48,6 +75,35 @@ class OmniWorkerMixin:
             str(connector.config["wakeup_scope"]),
             connector._wire_mode == b"atomic-v1",
         )
+
+    def get_omni_connector_coverage(self) -> dict[str, Any] | None:
+        """Observe the active transport and outstanding work outside timed phases."""
+        plane = getattr(self.model_runner, "_omni_data_plane", None)
+        if plane is None:
+            return None
+        if getattr(plane, "backend", None) == "rust_full":
+            return plane.coverage()
+        runtime = self.get_omni_connector_runtime()
+        if runtime is None:
+            return None
+        probe = getattr(self.model_runner, "_omni_connector_probe", None)
+        outstanding = _legacy_outstanding(plane)
+        report: dict[str, Any] = {
+            "runtime": runtime,
+            "outstanding": outstanding,
+            "quiescent": not any(outstanding.values()),
+            "tripwires": probe.snapshot() if probe is not None else {"enabled": False, "counts": {}},
+        }
+        if runtime[1] == "rust":
+            import sys
+
+            from vllm_omni.worker.rust_full import _digest
+
+            native = sys.modules["_omni_shm"]
+            if not isinstance(plane._rust_connector._runtime, native.Runtime):
+                raise RuntimeError("Unrecognized Rust connector extension")
+            report["extension_sha256"] = _digest(native)
+        return report
 
     def reset_weights(self) -> None:
         invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)

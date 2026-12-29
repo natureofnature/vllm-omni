@@ -668,11 +668,9 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
     else:  # generative llm: ar / generation
         default_params = SamplingParams(**default_sp)
 
-    custom_process_input_func: Callable | None = None
-    _cpif_path = _get_attr_or_item(stage_config, "custom_process_input_func")
-    if _cpif_path:
-        mod_path, fn_name = _cpif_path.rsplit(".", 1)
-        custom_process_input_func = getattr(importlib.import_module(mod_path), fn_name)
+    custom_process_input_func = _resolve_omni_metadata_hook(
+        _get_attr_or_item(stage_config, "custom_process_input_func"), stage_input=True
+    )
 
     prompt_transform_func: Callable | None = None
     _ptf_path = _get_attr_or_item(stage_config, "prompt_transform_func")
@@ -749,9 +747,16 @@ def extract_stage_metadata(stage_config: Any) -> StageMetadata:
     return extract_legacy_stage_metadata(stage_config)
 
 
-def _resolve_omni_metadata_hook(path: str | None) -> Callable | None:
+def _resolve_omni_metadata_hook(path: str | None, *, stage_input: bool = False) -> Callable | None:
     if not path:
         return None
+    if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        from vllm_omni.worker.rust_full import TOKEN_ONLY, token_only
+
+        if path == TOKEN_ONLY:
+            return token_only
+        if stage_input:
+            raise ValueError(f"Unsupported rust_full stage input processor {path!r}")
     module_path, function_name = path.rsplit(".", 1)
     return getattr(importlib.import_module(module_path), function_name)
 
@@ -784,7 +789,7 @@ def extract_stage_metadata_from_omni_stage_config(
                 stage_config.stage_id,
             )
         sampling_params = sampling_params_cls(**default_params)
-    custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func)
+    custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func, stage_input=True)
 
     if stage_type == "diffusion":
         return StageMetadata(
