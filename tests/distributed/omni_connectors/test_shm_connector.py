@@ -1181,6 +1181,28 @@ def test_post_claim_io_error_is_not_a_miss(scoped, monkeypatch):
     assert scoped.health()["gets"] == 0
 
 
+def test_tracking_error_still_notifies_commit_once(scoped, monkeypatch):
+    events = []
+
+    def failed_tracking(*args):
+        events.append("tracking")
+        raise OSError("tracking failed after publication")
+
+    monkeypatch.setattr(scoped, "_track_publication", failed_tracking)
+    result = scoped.put_with_commit(
+        from_stage="0",
+        to_stage="1",
+        put_key="r",
+        data=42,
+        record_delivery=lambda: events.append("delivery"),
+        on_commit=lambda: events.append("callback"),
+    )
+    assert result[0]
+    assert events == ["delivery", "tracking", "callback"]
+    assert scoped.get("0", "1", "r")[0] == 42
+    assert scoped.get("0", "1", "r") is None
+
+
 def test_link_commit_survives_consume_and_close_fault(atomic_connector, monkeypatch):
     events = []
     close = os.close

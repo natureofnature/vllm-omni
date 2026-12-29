@@ -10,7 +10,8 @@ import math
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import fields as dataclasses_fields
 from dataclasses import replace
@@ -21,6 +22,7 @@ from vllm.distributed.parallel_state import get_tp_group
 
 from vllm_omni.data_entry_keys import OmniPayload, OmniPayloadStruct, returns_stage_payload, to_dict
 from vllm_omni.distributed.omni_connectors.connectors.base import OmniConnectorBase, PermanentTransferError
+from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import (
     _OmniConnectorRuntimeMixin,
     logger,
@@ -886,7 +888,25 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             )
             return list(outputs.keys())
         sent_ids: list[str] = []
-        completions = []
+        completions: list[tuple[Any, Any]] = []
+        with self._direct_cohort() as direct:
+            self._enqueue_full_payload_outputs(outputs, direct, sent_ids, completions)
+        if direct is None and sent_ids:
+            self._save_work_available.set()
+        for completion, request in completions:
+            if not self._wait_for_send(completion, request):
+                sent_ids.remove(completion.request_id)
+        return sent_ids
+
+    def _enqueue_full_payload_outputs(
+        self,
+        outputs: dict[str, Any],
+        direct: list[dict] | None,
+        sent_ids: list[str],
+        completions: list[tuple[Any, Any]],
+    ) -> None:
+        # MRv2 always awaits direct sends, including a cleanup flush.
+        native = direct is not None or getattr(self, "_delivery_manager", None) is not None
         next_stage_id = self._next_stage_id
         for req_id, value in outputs.items():
             if isinstance(value, tuple) and len(value) == 2:
@@ -931,7 +951,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             external_req_id = self._resolve_external_req_id(request, req_id)
             # A callback may settle the ticket before save bookkeeping finishes.
             # Keep MRv2 counters and deferred cleanup on the admission's stream.
-            native = getattr(self, "_delivery_manager", None) is not None
             stream = external_req_id if native else req_id
             if native and stream != req_id:
                 self._request_ids_mapping.setdefault(req_id, stream)
@@ -960,16 +979,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 completion = self._create_send_completion(request_id=req_id, put_key=connector_put_key)
                 task["completion"] = completion
                 completions.append((completion, request))
-            with self._lock:
-                self._pending_save_reqs.setdefault(stream, deque()).append(task)
-                self._pending_save_counts[stream] += 1
+            if direct is not None:
+                self._append_direct(direct, task)
+            else:
+                with self._lock:
+                    self._pending_save_reqs.setdefault(stream, deque()).append(task)
+                    self._pending_save_counts[stream] += 1
             sent_ids.append(req_id)
-        if sent_ids:
-            self._save_work_available.set()
-        for completion, request in completions:
-            if not self._wait_for_send(completion, request):
-                sent_ids.remove(completion.request_id)
-        return sent_ids
 
     # ------------------------------------------------------------------ #
     #  Streaming chunk mode  (recv_chunk / send_chunk)
@@ -1061,6 +1077,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ``connector.put()`` is done by the background save thread.
         Non-KV data is identical across TP ranks; only rank 0 sends.
         """
+        self._validate_delivery_mode(wait_for_delivery)
         if self._omni_connector is None:
             logger.warning("[Stage-%s] send_chunk: connector is None", self._stage_id)
             return False
@@ -1884,7 +1901,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         # A platform subclass overriding put() must explicitly opt in.
         commit_put = type(connector).__dict__.get("put_with_commit")
         if ticket is not None and commit_put is not None and "put" not in getattr(connector, "__dict__", {}):
-            success, _size, _metadata = commit_put(connector, **kwargs, on_commit=ticket.set_result)
+            if type(connector) is SharedMemoryConnector:
+                success, _size, _metadata = commit_put(
+                    connector, **kwargs, on_commit=None, record_delivery=ticket.set_result
+                )
+            else:
+                success, _size, _metadata = commit_put(connector, **kwargs, on_commit=ticket.set_result)
         else:
             success, _size, _metadata = connector.put(**kwargs)
             if success and completion is not None:
@@ -1897,17 +1919,23 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     def _decrement_pending_save_count(self, request_id: str) -> None:
         """Decrement pending save count and run deferred cleanup if zero."""
         cleanup_req_id = None
+        release = None
         with self._lock:
             remaining = self._pending_save_counts.get(request_id, 0)
             if remaining > 1:
                 self._pending_save_counts[request_id] = remaining - 1
             elif remaining == 1:
                 self._pending_save_counts.pop(request_id, None)
+                pending = getattr(self, "_release_after_save", None)
+                if pending:
+                    release = pending.pop(request_id, None)
                 if request_id in self._deferred_send_cleanup:
                     self._deferred_send_cleanup.remove(request_id)
                     cleanup_req_id = request_id
             if cleanup_req_id is not None:
                 _OmniConnectorRuntimeMixin._clear_send_state_key(self, cleanup_req_id)
+        if release is not None:
+            release()
 
     def _accumulate_payload(self, req_id: str, payload_data: OmniPayload) -> OmniPayload:
         """Accumulate chunk payloads (concat tensors, extend lists)."""
@@ -2027,14 +2055,56 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         self._stage_recv_req_ids.clear()
         return output
 
+    def _validate_delivery_mode(self, wait_for_delivery: bool) -> None:
+        if not wait_for_delivery and getattr(self, "_connector_backend", None) is not None:
+            raise ValueError("Direct MRv2 delivery requires wait_for_delivery=True")
+
+    @contextmanager
+    def _direct_cohort(self) -> Iterator[list[dict] | None]:
+        if getattr(self, "_connector_backend", None) is None:
+            yield None
+            return
+        tasks: list[dict] = []
+        try:
+            yield tasks
+        except BaseException as error:
+            # The builder failed before any I/O. Settle each admitted ticket
+            # and release deferred cleanup even for a partially built cohort.
+            for task in tasks:
+                task["completion"].fail_request(error)
+            raise
+        else:
+            if tasks:
+                self._deliver_direct(tasks)
+        finally:
+            for task in tasks:
+                self._decrement_pending_save_count(task["request_id"])
+
+    def _append_direct(self, tasks: list[dict], task: dict) -> None:
+        with self._lock:
+            tasks.append(task)
+            self._pending_save_counts[task["request_id"]] += 1
+
+    def _deliver_direct(self, tasks: list[dict]) -> None:
+        """Run under the caller's send ordering, retaining deferred cleanup holds."""
+        backend = getattr(self, "_connector_backend")
+        try:
+            backend.deliver(tasks, self._MAX_SEND_RETRIES)
+        except BaseException as error:
+            # An interrupted helper may have published a prefix. Never replay.
+            getattr(self, "_delivery_manager").quarantine(error)
+            raise
+
     def _enqueue_chunk_payload(
         self,
         request: Any,
         payload_data: Any,
         *,
         wait_for_delivery: bool = False,
+        direct: list[dict] | None = None,
     ) -> tuple[bool, Any | None]:
         """Enqueue an already-built payload under its per-request chunk key."""
+        self._validate_delivery_mode(wait_for_delivery)
         raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
         request_id = self._resolve_external_req_id(request, raw_req_id)
         if raw_req_id and raw_req_id != request_id:
@@ -2070,6 +2140,14 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             "client_index": self._task_client_index(request),
             "completion": completion,
         }
+        if direct is not None:
+            self._append_direct(direct, task)
+            return True, completion
+        if getattr(self, "_connector_backend", None) is not None:
+            with self._direct_cohort() as single:
+                assert single is not None
+                self._append_direct(single, task)
+            return True, completion
         with self._lock:
             self._pending_save_reqs.setdefault(request_id, deque()).append(task)
             self._pending_save_counts[request_id] += 1
@@ -2153,20 +2231,31 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             return 0
         emitted = 0
         completions: list[Any] = []
-        for request, payload in entries:
-            # Read only the tag frozen with this output, not a request buffer
-            # that may already describe the next chunk. Builders can reuse
-            # payloads, so keep request-specific metadata off shared objects.
-            perf_chunk = getattr(request, "_omni_duplex_perf_chunk", None)
-            if perf_chunk is not None:
-                if isinstance(payload, OmniPayloadStruct):
-                    payload = to_dict(payload)
-                payload = {**payload, "meta": {**(payload.get("meta") or {}), "duplex_perf_chunk": list(perf_chunk)}}
-            enqueued, completion = self._enqueue_chunk_payload(request, payload, wait_for_delivery=wait_for_delivery)
-            if enqueued:
-                emitted += 1
-                if completion is not None:
-                    completions.append((completion, request))
+        with self._direct_cohort() as direct:
+            for request, payload in entries:
+                # Read only the tag frozen with this output, not a request buffer
+                # that may already describe the next chunk. Builders can reuse
+                # payloads, so keep request-specific metadata off shared objects.
+                perf_chunk = getattr(request, "_omni_duplex_perf_chunk", None)
+                if perf_chunk is not None:
+                    if isinstance(payload, OmniPayloadStruct):
+                        payload = to_dict(payload)
+                    payload = {
+                        **payload,
+                        "meta": {**(payload.get("meta") or {}), "duplex_perf_chunk": list(perf_chunk)},
+                    }
+                if direct is not None:
+                    enqueued, completion = self._enqueue_chunk_payload(
+                        request, payload, wait_for_delivery=wait_for_delivery, direct=direct
+                    )
+                else:
+                    enqueued, completion = self._enqueue_chunk_payload(
+                        request, payload, wait_for_delivery=wait_for_delivery
+                    )
+                if enqueued:
+                    emitted += 1
+                    if completion is not None:
+                        completions.append((completion, request))
         for completion, request in completions:
             if not self._wait_for_send(completion, request):
                 emitted -= 1
@@ -2210,6 +2299,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         D2H copies across requests. Models without one retain the scalar
         builder contract.
         """
+        self._validate_delivery_mode(wait_for_delivery)
         if not entries or self._omni_connector is None:
             return 0
         if not self.is_data_transfer_rank():

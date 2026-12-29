@@ -13,7 +13,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from multiprocessing import shared_memory as shm_pkg
 from typing import Any
 
@@ -119,14 +119,8 @@ class SharedMemoryConnector(OmniConnectorBase):
         return f"{self.shm_directory}/shm_{name}_lockfile.lock"
 
     def _write_bytes(self, payload: bytes | bytearray | memoryview, name: str) -> dict[str, Any]:
-        """Publish payload bytes while the caller holds the segment lock."""
-        if type(self) is not SharedMemoryConnector:
-            return shm_write_bytes(payload, name=name)
-        # Link the complete tmpfs file into the POSIX SHM namespace only
-        # after filling it. Death while writing leaves no readable prefix.
-        with memoryview(payload) as view:
-            self._publish_atomic(name, view, lambda _inode: None)
-        return {"name": name, "size": len(payload)}
+        """Legacy platform hook called under the segment lock."""
+        return shm_write_bytes(payload, name=name)
 
     def _read_bytes(self, metadata: dict[str, Any]) -> bytes:
         """Read logical payload bytes and unlink under the segment lock."""
@@ -146,12 +140,15 @@ class SharedMemoryConnector(OmniConnectorBase):
     def get_with_deadline(self, from_stage, to_stage, get_key, metadata=None, *, deadline):
         if time.monotonic() >= deadline:
             return None
+        if self._batch_claim is not None:
+            return self.get(from_stage, to_stage, get_key, metadata, deadline=deadline)
         return self.get(from_stage, to_stage, get_key, metadata)
 
     def __init__(self, config: dict[str, Any]):
         self._publication_lock = threading.RLock()
         self._closed = False
         self.config = config
+        self._batch_claim: Callable[[str, float | None], bytes | None] | None = None
         self.stage_id = config.get("stage_id", -1)
         # load_omni_transfer_config puts the scope in the edge's extra, which
         # the factory passes as this config.
@@ -611,10 +608,11 @@ class SharedMemoryConnector(OmniConnectorBase):
         put_key: str,
         data: Any,
         on_commit: Callable[[], None] | None,
+        record_delivery: Callable[[], None] | None = None,
     ) -> tuple[bool, int, dict[str, Any] | None]:
-        """Retain the scope lease through publication and the commit callback."""
+        """Record the deadline decision at link. Notify cleanup-capable callers after unlock."""
         with self.publication_lease():
-            return self._put(to_stage, put_key, data, on_commit)
+            return self._put(to_stage, put_key, data, on_commit, record_delivery=record_delivery)
 
     @contextmanager
     def publication_lease(self) -> Iterator[None]:
@@ -624,17 +622,28 @@ class SharedMemoryConnector(OmniConnectorBase):
             yield
 
     def _put(
-        self, to_stage: str, put_key: str, data: Any, on_commit: Callable[[], None] | None
+        self,
+        to_stage: str,
+        put_key: str,
+        data: Any,
+        on_commit: Callable[[], None] | None,
+        *,
+        in_batch: bool = False,
+        record_delivery: Callable[[], None] | None = None,
     ) -> tuple[bool, int, dict[str, Any] | None]:
         committed = False
 
-        def atomic_commit(inode: int) -> None:
+        def published(inode: int | None) -> None:
             nonlocal committed
             committed = True
             try:
-                self._track_publication(put_key, name, inode)
+                try:
+                    if record_delivery is not None:
+                        record_delivery()
+                finally:
+                    self._track_publication(put_key, name, inode)
             finally:
-                if on_commit is not None:
+                if self._atomic_dir and on_commit is not None:
                     on_commit()
 
         name = self._shm_name(put_key)
@@ -642,33 +651,33 @@ class SharedMemoryConnector(OmniConnectorBase):
             if put_key in self._uncertain_keys:
                 raise PermanentTransferError(f"Uncertain SHM key {put_key!r} cannot be reused")
         try:
-            if not self._peer_visible(to_stage):
-                logger.error("Cannot see a compatible SHM receiver for stage %s, key %s", to_stage, put_key)
-                return False, 0, None
-            self.reap_consumed(max_keys=4)
+            if not in_batch:
+                if not self._peer_visible(to_stage):
+                    logger.error("Cannot see a compatible SHM receiver for stage %s, key %s", to_stage, put_key)
+                    return False, 0, None
+                self.reap_consumed(max_keys=4)
             buffer = self._thread_encode_buffer()
             size = self._serde.serialize_into(data, buffer)
             with memoryview(buffer)[:size] as payload:
-                if self._atomic_dir:
-                    meta = {"name": name, "size": size}
-                    self._publish_atomic(name, payload, atomic_commit)
-                else:
-                    lock_file = self._lock_file(name)
-                    try:
-                        with self._segment_lock(lock_file, writer=True):
-                            try:
+                lock_file = None if self._atomic_dir else self._lock_file(name)
+                try:
+                    with self._segment_lock(lock_file, writer=True) if lock_file else nullcontext():
+                        try:
+                            if type(self) is SharedMemoryConnector:
+                                # Both formats link a fully written temporary file.
+                                # Keep the POSIX key lock until tracking completes.
+                                meta = {"name": name, "size": size}
+                                self._publish_atomic(name, payload, published)
+                            else:
                                 meta = self._write_bytes(payload, name)
-                            except Exception:
-                                if not self._shm_exists(put_key):
-                                    self._remove_lock(lock_file)
-                                raise
-                            committed = True
-                            self._track_publication(put_key, name, None)
-                    finally:
-                        # A waiter may immediately call cleanup_prefix. It
-                        # needs both the tracking record and the released lock.
-                        if committed and on_commit is not None:
-                            on_commit()
+                                published(None)
+                        except Exception:
+                            if lock_file and not committed and not self._shm_exists(put_key):
+                                self._remove_lock(lock_file)
+                            raise
+                finally:
+                    if lock_file and committed and on_commit is not None:
+                        on_commit()
         except Exception as exc:
             if not committed:
                 if isinstance(exc, PermanentTransferError):
@@ -681,11 +690,15 @@ class SharedMemoryConnector(OmniConnectorBase):
 
         self._metrics["puts"] += 1
         self._metrics["bytes_transferred"] += size
+        if not in_batch:
+            self._notify_committed(to_stage)
+        return True, size, {"shm": meta, "size": size}
+
+    def _notify_committed(self, to_stage: str) -> None:
         try:
             self._wake_receiver(to_stage)
         except Exception as exc:
-            logger.warning("Failed to wake SHM reader for committed key %s: %s", put_key, exc)
-        return True, size, {"shm": meta, "size": size}
+            logger.warning("Failed to wake SHM reader at stage %s after commit: %s", to_stage, exc)
 
     @staticmethod
     def _remove_lock(lock_file: str) -> None:
@@ -712,6 +725,8 @@ class SharedMemoryConnector(OmniConnectorBase):
         to_stage: str,
         get_key: str,
         metadata=None,
+        *,
+        deadline: float | None = None,
     ) -> tuple[Any, int] | None:
         name = self._shm_name(get_key)
         if isinstance(metadata, dict) and get_key in metadata:
@@ -721,7 +736,12 @@ class SharedMemoryConnector(OmniConnectorBase):
             raise PermanentTransferError(f"SHM handle does not match key {get_key!r} in this deployment")
 
         try:
-            if self._atomic_dir:
+            if self._batch_claim is not None:
+                claimed = self._batch_claim(name, deadline)
+                if claimed is None:
+                    return None
+                raw = claimed
+            elif self._atomic_dir:
                 raw = _claim_bytes(f"{self.shm_directory}/{name}", atomic=True)
             else:
                 raw = self._get_data_with_lock(self._lock_file(name), handle)

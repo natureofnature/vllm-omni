@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Full, Queue
@@ -20,6 +20,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumab
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+from vllm_omni.worker.connector_backend import select_connector_backend
 from vllm_omni.worker.delivery import (
     DeliveryTimeoutError,
     OmniDeliveryManager,
@@ -171,6 +172,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._native_terminal_pending: set[str] = set()
         # External ids released by the orchestrator while still live here.
         self._deferred_shm_releases: set[str] = set()
+        self._release_after_save: dict[str, Callable[[], int]] = {}
         # Stage payload builders read the stage config through
         # ``_get_model_config()`` (e.g. Qwen3-Omni's Thinker reads
         # ``hf_config.talker_config.accept_hidden_layer``).
@@ -180,6 +182,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1) or 1
         )
         self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
+        self._connector_backend = select_connector_backend(vllm_config, model_config)
         self.init_omni_connectors(model_config=model_config)
         try:
             self._init_native_output()
@@ -212,6 +215,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._uncommitted_payloads: dict[str, deque[Any]] = {}
         self._uncommitted_perf_chunks: dict[str, deque[tuple[int, int] | None]] = {}
         self._start_output_worker(max_pending_batches=_NATIVE_OUTPUT_QUEUE_DEPTH)
+        if self._connector_backend is not None and self._connector_backend.python_deadlines and self._can_send:
+            self._delivery_manager.start_watchdog(self._record_output_error)
 
     def _request_omits_chunk_send_to_next_stage(self, payload: Any) -> bool:
         """True when this request has no downstream stage consumer.
@@ -1081,7 +1086,14 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         connector = getattr(self, "_omni_connector", None)
         if not isinstance(connector, SharedMemoryConnector):
             return 0
-        return connector.cleanup_prefix(f"{external_req_id}_{self._stage_id}_")
+        prefix = f"{external_req_id}_{self._stage_id}_"
+        # A ticket can release the output worker before the save thread
+        # records the inode. Defer only this stream until the last save exits.
+        with self._lock:
+            if self._pending_save_counts.get(external_req_id):
+                self._release_after_save[external_req_id] = lambda: connector.cleanup_prefix(prefix)
+                return 0
+        return connector.cleanup_prefix(prefix)
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
         """Unlink segments these requests left unconsumed; return the count.

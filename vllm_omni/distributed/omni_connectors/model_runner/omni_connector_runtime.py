@@ -197,11 +197,16 @@ class _OmniConnectorRuntimeMixin:
         self._synchronous_payload_transport = synchronous
         if synchronous and kv_transfer_manager is None:
             raise ValueError("Synchronous payload transport requires a KV transfer manager")
-        self._omni_connector: OmniConnectorBase | None = (
-            self._create_connector(model_config)
-            if not synchronous and _should_create_payload_connector(model_config)
-            else None
-        )
+        backend = getattr(self, "_connector_backend", None)
+        self._omni_connector: OmniConnectorBase | None = None
+        if not synchronous and _should_create_payload_connector(model_config):
+            self._omni_connector = (
+                self._create_connector(model_config)
+                if backend is None
+                else backend.create_connector(model_config, self._create_connector)
+            )
+        elif backend is not None:
+            raise ValueError(f"{backend.name} requires a dedicated MRv2 payload connector")
         self._kv_transfer_manager = kv_transfer_manager
 
         self._async_chunk: bool = getattr(model_config, "async_chunk", False)
@@ -335,13 +340,14 @@ class _OmniConnectorRuntimeMixin:
         # Start background threads only when there's a connector
         self._recv_thread: threading.Thread | None = None
         self._save_thread: threading.Thread | None = None
-        if self._omni_connector is not None:
+        if self._omni_connector is not None and (backend is None or backend.python_receive):
             self._recv_thread = threading.Thread(
                 target=self._recv_loop,
                 daemon=True,
                 name="omni-mixin-recv",
             )
             self._recv_thread.start()
+        if self._omni_connector is not None and backend is None:
             self._save_thread = threading.Thread(
                 target=self._save_loop,
                 daemon=True,

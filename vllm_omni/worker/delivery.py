@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from enum import Enum, auto
 
 
@@ -129,6 +130,30 @@ class OmniDeliveryManager:
         self._failed_requests: set[str] = set()
         self._quarantine_error: BaseException | None = None
         self._closed = False
+        self._deadline_changed = threading.Condition(self._lock)
+        self._watchdog: threading.Thread | None = None
+
+    def start_watchdog(self, report: Callable[[BaseException], None]) -> None:
+        """Arbitrate deadlines when the output worker itself can block in I/O."""
+
+        def monitor() -> None:
+            with self._deadline_changed:
+                while not self._closed and self._quarantine_error is None:
+                    if not self._tickets:
+                        self._deadline_changed.wait()
+                        continue
+                    ticket = min(self._tickets, key=lambda item: item.deadline)
+                    remaining = ticket.deadline - time.monotonic()
+                    if remaining > 0:
+                        self._deadline_changed.wait(timeout=remaining)
+                    else:
+                        self._expire_locked(ticket)
+                error = None if self._closed else self._quarantine_error
+            if error is not None:
+                report(error)
+
+        self._watchdog = threading.Thread(target=monitor, name="omni-shm-deadlines", daemon=True)
+        self._watchdog.start()
 
     @property
     def is_quarantined(self) -> bool:
@@ -151,6 +176,10 @@ class OmniDeliveryManager:
                 self._cancel_locked(ticket)
             else:
                 self._tickets.add(ticket)
+                # A fixed timeout and monotonic creation order mean a later
+                # admission cannot move an existing earliest deadline forward.
+                if self._watchdog is not None and len(self._tickets) == 1:
+                    self._deadline_changed.notify()
             return ticket
 
     def release_request(self, request_id: str) -> None:
@@ -191,6 +220,10 @@ class OmniDeliveryManager:
                     DeliveryState.CANCELLED,
                     DeliveryCancelledError(message),
                 )
+
+            self._deadline_changed.notify_all()
+        if self._watchdog is not None and self._watchdog.ident is not None:
+            self._watchdog.join(timeout=self.shutdown_timeout_s)
 
     def _mark_in_flight(self, ticket: DeliveryTicket) -> bool:
         with self._lock:
@@ -249,6 +282,7 @@ class OmniDeliveryManager:
     ) -> None:
         if self._quarantine_error is None:
             self._quarantine_error = error
+            self._deadline_changed.notify_all()
         stage_error = self._quarantine_error
         for ticket in tuple(self._tickets):
             if ticket._state in _TERMINAL_STATES:
