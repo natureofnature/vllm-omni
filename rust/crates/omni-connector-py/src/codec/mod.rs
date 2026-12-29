@@ -9,6 +9,8 @@ mod arrays;
 mod objects;
 mod wire;
 
+pub(crate) const MAX_FRAME_BYTES: usize = wire::MAX_BYTES;
+
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;

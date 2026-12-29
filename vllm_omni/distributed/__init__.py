@@ -1,16 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from .omni_connectors import (
     ConnectorSpec,
-    MoriTransferEngineConnector,
-    NixlConnector,
     OmniConnectorBase,
     OmniConnectorFactory,
     OmniTransferConfig,
-    SharedMemoryConnector,
-    YuanrongConnector,
-    YuanrongTransferEngineConnector,
     load_omni_transfer_config,
 )
 
@@ -40,7 +35,7 @@ __all__ = [
 # Re-exported lazily so that ``import vllm_omni.distributed`` does not pull in
 # the optional native ``mooncake`` extension. See
 # ``vllm_omni.distributed.omni_connectors.__getattr__`` for details.
-_LAZY_CONNECTOR_EXPORTS = frozenset({"MooncakeConnector", "MooncakeStoreConnector", "MooncakeTransferEngineConnector"})
+_LAZY_CONNECTOR_EXPORTS = frozenset(name for name in __all__ if name.endswith("Connector"))
 
 
 def __getattr__(name: str):

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from tests.helpers.stage_config import get_deploy_config_path
 
@@ -21,6 +22,317 @@ from vllm_omni.distributed.omni_connectors.utils.initialization import (
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize(
+    ("backend", "sender", "receiver"),
+    [
+        ("python", "rust", "python"),
+        ("python", "python", "rust"),
+        ("python", "rust", "typo"),
+        ("python", "python", None),
+        ("rust_full", "rust", "python"),
+        ("rust_full", "python", "python"),
+    ],
+)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_model_transfer_loader_never_drops_native_configuration(
+    tmp_path, monkeypatch, legacy, backend, sender, receiver
+):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", backend)
+
+    def decl(implementation):
+        return {"name": "SharedMemoryConnector", "extra": {"implementation": implementation}}
+
+    connectors = {"out": decl(sender)}
+    stages = [
+        {"stage_id": 0, "output_connectors": {"to_stage_1": "out"}},
+        {"stage_id": 1, "input_connectors": {"from_stage_0": decl(receiver)}},
+    ]
+    config = (
+        {"runtime": {"connectors": connectors}, "stage_args": stages}
+        if legacy
+        else {"connectors": connectors, "stages": stages}
+    )
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError, match="implementation"):
+        load_omni_transfer_config_for_model("demo", str(deploy), deployment_scope="launch")
+
+
+def test_model_transfer_loader_uses_effective_base_and_platform_on_both_hosts(tmp_path, monkeypatch):
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.delenv("VLLM_OMNI_CONNECTOR_BACKEND", raising=False)
+    base = {
+        "connectors": {
+            name: {"name": "SharedMemoryConnector", "extra": {"implementation": "rust"}} for name in ("tx", "rx")
+        },
+        "stages": [
+            {"stage_id": 0, "output_connectors": {"to_stage_1": "tx"}},
+            {"stage_id": 1, "input_connectors": {"from_stage_0": "rx"}},
+        ],
+    }
+    (tmp_path / "base.yaml").write_text(yaml.safe_dump(base))
+    deploy = tmp_path / "overlay.yaml"
+    overlay = {
+        "base_config": "base.yaml",
+        "platforms": {"cuda": {"connectors": {"rx": {"extra": {"implementation": "python"}}}}},
+    }
+    deploy.write_text(yaml.safe_dump(overlay))
+    monkeypatch.setattr(current_omni_platform, "device_name", "cpu")
+    for stage, role in enumerate(("sender", "receiver")):
+        config = load_omni_transfer_config_for_model("demo", str(deploy), deployment_scope="headless-id")
+        extra = get_stage_connector_spec(config, stage, async_chunk=True)["extra"]
+        assert (extra["role"], extra["wakeup_scope"], extra["implementation"]) == (role, "headless-id", "rust")
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    with pytest.raises(ValueError, match="Conflicting connector implementations"):
+        load_omni_transfer_config_for_model("demo", str(deploy), deployment_scope="headless-id")
+
+
+def test_model_transfer_loader_preserves_python_fallback_only(tmp_path, monkeypatch):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(yaml.safe_dump({"stages": [{"stage_id": 0, "output_connectors": {"to_stage_1": "absent"}}]}))
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    assert load_omni_transfer_config_for_model("demo", None) is None
+    assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "rust_full")
+    with pytest.raises(ValueError, match="requires a deployment"):
+        load_omni_transfer_config_for_model("demo", None)
+    with pytest.raises(ValueError, match="Undefined connector"):
+        load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "connectors: null\nstages: [{stage_id: 0, output_connectors: {to_stage_1: absent}}]",
+        "runtime: null\nstage_args: [{stage_id: 0}]",
+        "stages: null",
+        "stage_args: null",
+        "stages: [null, 7]",
+        "stages: [{stage_id: 0, output_connectors: [absent]}]",
+        "stages: [{stage_id: 0, input_connectors: null}]",
+        "connectors: []\nstages: [{stage_id: 0, output_connectors: {to_stage_1: absent}}]",
+    ],
+)
+def test_model_transfer_loader_malformed_python_yaml_keeps_original_fallback(tmp_path, monkeypatch, text):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(text)
+    assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+
+
+@pytest.mark.parametrize("choice", ["python", "rust", "typo", None])
+def test_model_transfer_loader_missing_base_respects_explicit_overlay(tmp_path, monkeypatch, choice):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "overlay.yaml"
+    deploy.write_text(
+        yaml.safe_dump({"base_config": "missing.yaml", "connectors": {"x": {"extra": {"implementation": choice}}}})
+    )
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises(FileNotFoundError):
+            load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize("malformed", [None, 8, []])
+def test_model_transfer_loader_bad_stage_cannot_hide_active_native_edge(tmp_path, monkeypatch, malformed):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    connector = {"name": "SharedMemoryConnector", "extra": {"implementation": "rust"}}
+    raw = {"stages": [malformed, {"stage_id": 1, "input_connectors": {"from_stage_0": connector}}]}
+    deploy.write_text(yaml.safe_dump(raw))
+    with pytest.raises(TypeError) as original:
+        load_omni_transfer_config(config_dict=raw)
+    with pytest.raises(TypeError) as outer:
+        load_omni_transfer_config_for_model("demo", str(deploy))
+    assert str(outer.value) == str(original.value)
+
+
+@pytest.mark.parametrize("choice", ["python", "rust"])
+@pytest.mark.parametrize("bad", ["2026-99-99", "!!int invalid", "!!bool perhaps", "[broken"])
+def test_model_transfer_loader_failed_yaml_preserves_original_error_or_python_fallback(
+    tmp_path, monkeypatch, choice, bad
+):
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "overlay.yaml"
+    deploy.write_text(
+        f"base_config: missing.yaml\nconnectors:\n  edge:\n    extra:\n      implementation: {choice}\nnote: {bad}\n"
+    )
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises((ValueError, KeyError, FileNotFoundError, yaml.YAMLError)) as original:
+            resolve_deploy_yaml(deploy)
+        with pytest.raises(type(original.value)) as outer:
+            load_omni_transfer_config_for_model("demo", str(deploy))
+        assert str(outer.value) == str(original.value)
+
+
+def test_model_transfer_loader_missing_nested_base_checks_readable_intermediate(tmp_path, monkeypatch):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text("base_config: intermediate.yaml\n")
+    (tmp_path / "intermediate.yaml").write_text(
+        "base_config: missing.yaml\nconnectors: {x: {extra: {implementation: rust}}}\n"
+    )
+    with pytest.raises(FileNotFoundError):
+        load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize("choice", ["python", "rust"])
+@pytest.mark.parametrize("declaration", ["extra: {<<: *options}", "<<: *connector"])
+def test_model_transfer_loader_unresolved_overlay_honors_yaml_merges(tmp_path, monkeypatch, choice, declaration):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        "base_config: missing.yaml\n"
+        f"x-options: &options {{implementation: {choice}}}\n"
+        "x-connector: &connector {name: SharedMemoryConnector, extra: *options}\n"
+        f"connectors:\n  edge:\n    {declaration}\n"
+    )
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises(FileNotFoundError):
+            load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize("choice", ["python", "rust"])
+@pytest.mark.parametrize("extra", ['"${opts}"', '{implementation: "${opts.implementation}"}'])
+def test_model_transfer_loader_unresolved_overlay_resolves_local_interpolations(tmp_path, monkeypatch, choice, extra):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        f"base_config: missing.yaml\nopts: {{implementation: {choice}}}\nconnectors:\n  edge:\n    extra: {extra}\n"
+    )
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises(FileNotFoundError):
+            load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize("reference", ["x", ["x"]])
+def test_model_transfer_loader_malformed_reference_cannot_hide_native_selection(tmp_path, monkeypatch, reference):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        yaml.safe_dump(
+            {
+                "connectors": {"x": {"name": "SharedMemoryConnector", "extra": {"implementation": "rust"}}},
+                "stages": [{"stage_id": 0, "output_connectors": reference}],
+            }
+        )
+    )
+    with pytest.raises(AttributeError):
+        load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize("choice", ["rust", "python"])
+@pytest.mark.parametrize("level", ["field", "extra", "spec", "connectors", "literal", "stage"])
+def test_model_transfer_loader_unrelated_interpolation_does_not_change_choice(tmp_path, monkeypatch, choice, level):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    extra = {
+        "field": {"implementation": "${opts.implementation}"},
+        "literal": {"implementation": choice},
+    }.get(level, "${opts}")
+    spec = {"name": "SharedMemoryConnector", "extra": extra}
+    links = {"edge": "${spec}" if level == "spec" else spec}
+    raw = {
+        "opts": {"implementation": choice},
+        "unrelated": "${missing_key}",
+        "spec": spec,
+        "links": links,
+        "connectors": "${links}" if level == "connectors" else {} if level == "stage" else links,
+        "stages": [{"stage_id": 0, "output_connectors": {"to_stage_1": "${spec}" if level == "stage" else "edge"}}],
+    }
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(yaml.safe_dump(raw))
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises(Exception, match="missing_key") as error:
+            load_omni_transfer_config_for_model("demo", str(deploy))
+        assert type(error.value).__name__ == "InterpolationKeyError"
+
+
+@pytest.mark.parametrize("choice", ["rust", "python"])
+def test_model_transfer_loader_bad_scalar_retains_merged_extra(tmp_path, monkeypatch, choice):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    deploy = tmp_path / "bad-scalar.yaml"
+    deploy.write_text(
+        f"note: !!int invalid\nopts: &opts {{implementation: {choice}}}\n"
+        "connectors: {edge: {extra: {<<: *opts}}}\n"
+    )
+    if choice == "python":
+        assert load_omni_transfer_config_for_model("demo", str(deploy)) is None
+    else:
+        with pytest.raises(ValueError):
+            load_omni_transfer_config_for_model("demo", str(deploy))
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"connectors": {}, "stages": [{"stage_id": 0, "output_connectors": {"to_stage_1": "${spec}"}}]},
+        {"stages": "${stages_ref}"},
+        {"stage_args": "${stages_ref}"},
+        {"stages": ["${stage}"]},
+        {"stages": [{"input_connectors": "${inputs}"}]},
+        {"stages": [{"output_connectors": "${outputs}"}]},
+        {"runtime": "${runtime_ref}"},
+        {"platforms": "${platforms_ref}"},
+        {"platforms": {"cuda": "${section}"}},
+        {"connectors": "${links}"},
+        {"connectors": {"edge": "${spec}"}},
+        {"connectors": {"edge": {"extra": "${opts}"}}},
+    ],
+)
+def test_model_transfer_loader_unknown_connector_choice_after_grammar_failure(tmp_path, monkeypatch, section):
+    from vllm_omni.engine.stage_init_utils import load_omni_transfer_config_for_model
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "python")
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    deploy = tmp_path / "bad-grammar.yaml"
+    raw = {
+        "unrelated": "${missing_key",
+        "spec": {"name": "SharedMemoryConnector", "extra": {"implementation": "rust"}},
+        **section,
+    }
+    deploy.write_text(yaml.safe_dump(raw))
+    with pytest.raises(Exception, match="missing|mismatched|EOF") as error:
+        load_omni_transfer_config_for_model("demo", str(deploy))
+    assert type(error.value).__name__ == "GrammarParseError"
 
 
 @pytest.mark.parametrize("platform", ["cuda", "npu", None])

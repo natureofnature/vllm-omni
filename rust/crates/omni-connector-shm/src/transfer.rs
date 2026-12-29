@@ -77,6 +77,18 @@ struct Segment<'a> {
 }
 
 impl<'a> Segment<'a> {
+    fn for_endpoint(name: &'a str, legacy: bool) -> io::Result<Self> {
+        if !legacy {
+            return Self::parse(name);
+        }
+        validate_legacy_key(name)?;
+        Ok(Self {
+            name,
+            path: PathBuf::from(ROOT).join(name),
+            lock: Some(PathBuf::from(format!("{ROOT}/shm_{name}_lockfile.lock"))),
+        })
+    }
+
     fn parse(name: &'a str) -> io::Result<Self> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid scoped SHM name");
         let (scope, key, lock) = if let Some((directory, key)) = name.split_once('/') {
@@ -143,7 +155,7 @@ impl<'a> Segment<'a> {
     }
 
     fn open_locked(&self) -> io::Result<File> {
-        let name = CString::new(format!("/{}", self.name)).expect("validated digest");
+        let name = CString::new(format!("/{}", self.name)).expect("validated SHM name");
         let flags = libc::O_RDONLY;
         // SAFETY: name is NUL-terminated. On success we take sole ownership of fd.
         let fd = unsafe {
@@ -160,18 +172,29 @@ impl<'a> Segment<'a> {
         Ok(unsafe { File::from_raw_fd(fd) })
     }
 
-    fn publish_locked(&self, bytes: &[u8], deadline: Deadline) -> Result<u64, Error> {
+    fn publish_locked(
+        &self,
+        bytes: &[u8],
+        deadline: Deadline,
+        uncertain: impl FnOnce(u64),
+    ) -> Result<u64, Error> {
         let _guard = self.acquire(true)?;
         // Keep the POSIX final name invisible until all bytes have
         // been written, even if the writer is killed inside write_all.
-        self.publish_atomic(bytes, deadline).inspect_err(|_| {
-            if matches!(self.path.try_exists(), Ok(false)) {
-                self.remove_lock();
-            }
-        })
+        self.publish_atomic(bytes, deadline, uncertain)
+            .inspect_err(|_| {
+                if matches!(self.path.try_exists(), Ok(false)) {
+                    self.remove_lock();
+                }
+            })
     }
 
-    fn publish_atomic(&self, bytes: &[u8], deadline: Deadline) -> Result<u64, Error> {
+    fn publish_atomic(
+        &self,
+        bytes: &[u8],
+        deadline: Deadline,
+        uncertain: impl FnOnce(u64),
+    ) -> Result<u64, Error> {
         let mut file = OpenOptions::new()
             .write(true)
             .mode(0o600)
@@ -180,9 +203,34 @@ impl<'a> Segment<'a> {
         file.write_all(bytes)?;
         let ino = file.metadata()?.ino();
         check_deadline(deadline)?;
-        link_anonymous(&file, &self.path)?;
+        let linked = link_anonymous(&file, &self.path);
+        #[cfg(test)]
+        let linked = linked.and_then(|()| {
+            if FAIL_AFTER_LINK.replace(false) {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = linked {
+            return match error.raw_os_error() {
+                Some(libc::EEXIST) => Err(error.into()),
+                Some(libc::ENOSPC | libc::EDQUOT) => Err(Error::Retryable(error)),
+                _ => {
+                    // The peer may have already consumed the link. Neither a
+                    // failed stat nor a missing path proves non-publication.
+                    uncertain(ino);
+                    Err(Error::Unknown(error))
+                }
+            };
+        }
         Ok(ino)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Atomically expose a fully initialized payload or endpoint marker.
@@ -206,24 +254,60 @@ pub(crate) fn link_anonymous(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Only the explicitly unscoped endpoint can use a legacy POSIX key. The
+// stateless batch helpers still require fully scoped physical names.
+pub(crate) fn validate_legacy_key(key: &str) -> io::Result<()> {
+    if matches!(key, "" | "." | "..")
+        || key.contains(['/', '\0'])
+        || key.starts_with("omni_shm_")
+        || (key.starts_with("shm_") && key.ends_with("_lockfile.lock"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unscoped SHM key",
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the published inode for exact cleanup. A successful return commits
 /// even if the peer has already claimed the file.
 pub fn publish(name: &str, bytes: &[u8], deadline: Deadline) -> Result<u64, Error> {
+    publish_named(name, bytes, deadline, false, |_| {})
+}
+
+pub(crate) fn publish_named(
+    name: &str,
+    bytes: &[u8],
+    deadline: Deadline,
+    legacy: bool,
+    uncertain: impl FnOnce(u64),
+) -> Result<u64, Error> {
     check_deadline(deadline)?;
     if bytes.is_empty() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
     }
-    let segment = Segment::parse(name)?;
+    let segment = Segment::for_endpoint(name, legacy)?;
     if segment.lock.is_some() {
-        segment.publish_locked(bytes, deadline)
+        segment.publish_locked(bytes, deadline, uncertain)
     } else {
-        segment.publish_atomic(bytes, deadline)
+        segment.publish_atomic(bytes, deadline, uncertain)
     }
 }
 
 pub fn claim(name: &str, size: Option<usize>, deadline: Deadline) -> Result<Vec<u8>, Error> {
+    claim_named(name, size, deadline, false, usize::MAX)
+}
+
+pub(crate) fn claim_named(
+    name: &str,
+    size: Option<usize>,
+    deadline: Deadline,
+    legacy: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
     check_deadline(deadline)?;
-    let segment = Segment::parse(name)?;
+    let segment = Segment::for_endpoint(name, legacy)?;
     let _guard = segment.acquire(false).map_err(before_claim)?;
     let mut file = if segment.lock.is_some() {
         segment.open_locked()
@@ -251,8 +335,9 @@ pub fn claim(name: &str, size: Option<usize>, deadline: Deadline) -> Result<Vec<
     fs::remove_file(&segment.path).map_err(before_claim)?;
     segment.remove_lock();
     // Destructive claim won. Never convert a later failure to a miss.
-    let len = info.len() as usize;
-    if len == 0 || size.is_some_and(|expected| expected != len) {
+    let len = usize::try_from(info.len())
+        .map_err(|_| Error::Consumed(io::Error::from(io::ErrorKind::InvalidData)))?;
+    if len == 0 || len > max_bytes || size.is_some_and(|expected| expected != len) {
         return Err(Error::Consumed(io::Error::new(
             io::ErrorKind::InvalidData,
             "SHM payload length mismatch",
@@ -266,8 +351,8 @@ pub fn claim(name: &str, size: Option<usize>, deadline: Deadline) -> Result<Vec<
     Ok(data)
 }
 
-pub(crate) fn cleanup(name: &str, ino: u64) -> io::Result<bool> {
-    let segment = Segment::parse(name)?;
+pub(crate) fn cleanup(name: &str, ino: u64, legacy: bool) -> io::Result<bool> {
+    let segment = Segment::for_endpoint(name, legacy)?;
     let _guard = match segment.acquire(false) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         other => other?,
@@ -309,6 +394,42 @@ pub(crate) fn cleanup(name: &str, ino: u64) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ShmBackend;
+
+    #[test]
+    fn ambiguous_link_fences_key_after_claim_cleanup_and_reap() {
+        for atomic in [false, true] {
+            for scope in [None, Some(format!("unknown-{}", std::process::id()))] {
+                let tx = ShmBackend::open(scope.as_deref(), None, atomic, false).unwrap();
+                let rx = ShmBackend::open(scope.as_deref(), None, atomic, false).unwrap();
+                let put = |key: &str| {
+                    tx.publish_to(None, key, b"message", None, None, || {
+                        panic!("unknown commit")
+                    })
+                };
+                for action in ["claim", "cleanup", "close"] {
+                    let key = format!("uncertain-{}-{action}", std::process::id());
+                    FAIL_AFTER_LINK.set(true);
+                    assert!(
+                        matches!(put(&key), Err(Error::Unknown(e)) if e.raw_os_error() == Some(libc::EIO))
+                    );
+                    match action {
+                        "claim" => {
+                            assert_eq!(rx.claim(&key, None, None).unwrap(), b"message");
+                            assert_eq!(tx.reap_consumed(8), 1);
+                        }
+                        "cleanup" => assert!(tx.cleanup(&key).unwrap()),
+                        _ => continue,
+                    }
+                    assert!(matches!(put(&key), Err(Error::Unknown(_))));
+                    assert!(matches!(rx.claim(&key, None, None), Err(Error::Miss)));
+                }
+                drop(tx);
+                let key = format!("uncertain-{}-close", std::process::id());
+                assert!(matches!(rx.claim(&key, None, None), Err(Error::Miss)));
+            }
+        }
+    }
 
     #[test]
     fn expiry_after_lock_creation_removes_only_an_unoccupied_lock() {
@@ -321,16 +442,16 @@ mod tests {
         let segment = Segment::parse(&name).unwrap();
         let lock = segment.lock.as_ref().unwrap();
         assert!(matches!(
-            segment.publish_locked(b"x", Some(Duration::ZERO)),
+            segment.publish_locked(b"x", Some(Duration::ZERO), |_| {}),
             Err(Error::Expired)
         ));
         assert!(!lock.exists());
-        let ino = segment.publish_locked(b"x", None).unwrap();
+        let ino = segment.publish_locked(b"x", None, |_| {}).unwrap();
         assert!(matches!(
-            segment.publish_locked(b"x", Some(Duration::ZERO)),
+            segment.publish_locked(b"x", Some(Duration::ZERO), |_| {}),
             Err(Error::Expired)
         ));
         assert!(lock.exists());
-        assert!(cleanup(&name, ino).unwrap());
+        assert!(cleanup(&name, ino, false).unwrap());
     }
 }

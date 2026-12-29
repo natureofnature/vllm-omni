@@ -161,11 +161,10 @@ impl Marker {
         directory: &Path,
         wake: PathBuf,
         stage: u32,
-        atomic: bool,
+        tag: &'static str,
         id: &str,
     ) -> io::Result<Self> {
         let path = directory.join(format!("{stage}_{}_{id}", std::process::id()));
-        let tag = if atomic { "atomic-v1" } else { "locked-v2" };
         let mut file = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_TMPFILE)
@@ -253,6 +252,13 @@ impl Marker {
             }
             let mut tag = String::new();
             (&file).take(16).read_to_string(&mut tag)?;
+            // Legacy Python peers advertise an empty, unlocked file. Only
+            // endpoints explicitly opened without a deployment scope may
+            // accept it. Scoped endpoints still require a live mode lease.
+            if target.is_some_and(|(_, wanted)| wanted.is_empty()) && tag.is_empty() {
+                compatible = true;
+                continue;
+            }
             match file.try_lock() {
                 Ok(()) => {
                     if !matches!(tag.as_str(), "locked-v2" | "atomic-v1") {

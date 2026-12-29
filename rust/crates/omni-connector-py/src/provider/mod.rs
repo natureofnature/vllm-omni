@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Ordinary connector endpoints. MRv2 keeps its dedicated ordered endpoint.
+//! A short owner lock leases the selected provider. No Python call, SDK call,
+//! blocking wait or provider destruction occurs under that lock.
+
+mod shm;
+mod spec;
+
+use crate::{codec, parse_deadline};
+use omni_connector_shm::ShmBackend;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use spec::{Kind, Spec};
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Arc, Mutex,
+};
+use std::time::Duration;
+
+pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
+pub(crate) type Get = Option<(Py<PyAny>, usize)>;
+
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("NATIVE_ENDPOINT_API_VERSION", 1)?;
+    module.add_class::<NativeEndpoint>()?;
+    module.add_function(wrap_pyfunction!(spec::resolve_native_spec, module)?)?;
+    Ok(())
+}
+
+fn permanent(py: Python<'_>, reason: impl std::fmt::Display) -> PyErr {
+    let error = py
+        .import("vllm_omni.distributed.omni_connectors.connectors.base")
+        .and_then(|module| module.getattr("PermanentTransferError"))
+        .and_then(|class| class.call1((reason.to_string(),)));
+    match error {
+        Ok(exc) => PyErr::from_value(exc),
+        Err(e) => e,
+    }
+}
+
+enum Provider {
+    Shm(ShmBackend),
+}
+
+/// In the common case the endpoint still holds an owner reference. When
+/// close races the last operation, retire filesystem resources off the GIL.
+struct Lease<'py> {
+    py: Python<'py>,
+    provider: Option<Arc<Provider>>,
+}
+
+impl std::ops::Deref for Lease<'_> {
+    type Target = Provider;
+
+    fn deref(&self) -> &Self::Target {
+        self.provider.as_deref().unwrap()
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(provider) = Arc::into_inner(self.provider.take().unwrap()) {
+            self.py.detach(|| drop(provider));
+        }
+    }
+}
+
+#[pyclass(frozen, module = "_omni_shm")]
+pub(crate) struct NativeEndpoint {
+    #[pyo3(get)]
+    name: String,
+    #[pyo3(get)]
+    stage_id: i64,
+    config: Py<PyDict>,
+    owner: Mutex<Option<Arc<Provider>>>,
+    closing: Mutex<()>,
+    puts: AtomicU64,
+    gets: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl NativeEndpoint {
+    pub(crate) fn open(py: Python<'_>, name: &str, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
+        let spec = Spec::parse(name, extra)?;
+        let config = extra.copy()?;
+        config.set_item("implementation", "rust")?;
+        let provider = match spec.kind {
+            Kind::Shm => Provider::Shm(py.detach(|| {
+                ShmBackend::open(spec.scope.as_deref(), spec.stage, spec.atomic, spec.wakeups)
+            })?),
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            stage_id: spec.stage.map_or(-1, i64::from),
+            config: config.unbind(),
+            owner: Mutex::new(Some(Arc::new(provider))),
+            closing: Mutex::new(()),
+            puts: AtomicU64::default(),
+            gets: AtomicU64::default(),
+            sent: AtomicU64::default(),
+        })
+    }
+
+    fn try_lease<'py>(&self, py: Python<'py>) -> Option<Lease<'py>> {
+        let provider = self.owner.lock().unwrap().clone()?;
+        Some(Lease {
+            py,
+            provider: Some(provider),
+        })
+    }
+
+    fn lease<'py>(&self, py: Python<'py>) -> PyResult<Lease<'py>> {
+        self.try_lease(py)
+            .ok_or_else(|| PyRuntimeError::new_err("native connector is closed"))
+    }
+
+    pub(crate) fn put_object(
+        &self,
+        py: Python<'_>,
+        _from: &str,
+        to: &str,
+        key: &str,
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<Put> {
+        let bytes = codec::encode(py, obj)?;
+        let result = match &*self.lease(py)? {
+            Provider::Shm(backend) => shm::publish(py, backend, to, key, &bytes)?,
+        };
+        if result.0 {
+            self.puts.fetch_add(1, Relaxed);
+            self.sent.fetch_add(result.1 as u64, Relaxed);
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn get_object(
+        &self,
+        py: Python<'_>,
+        _from: &str,
+        _to: &str,
+        key: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Option<f64>,
+    ) -> PyResult<Get> {
+        let end = parse_deadline(deadline)?;
+        let result = match &*self.lease(py)? {
+            Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end)?,
+        };
+        if result.is_some() {
+            self.gets.fetch_add(1, Relaxed);
+        }
+        Ok(result)
+    }
+}
+
+#[pymethods]
+impl NativeEndpoint {
+    #[new]
+    fn new(py: Python<'_>, name: &str, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
+        Self::open(py, name, extra)
+    }
+
+    #[getter]
+    fn backend(&self) -> &'static str {
+        "rust"
+    }
+
+    #[getter]
+    fn supports_raw_data(&self) -> bool {
+        false
+    }
+
+    #[getter]
+    fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.config.bind(py).copy()
+    }
+
+    fn put(
+        &self,
+        py: Python<'_>,
+        from_stage: &Bound<'_, PyAny>,
+        to_stage: &Bound<'_, PyAny>,
+        put_key: &str,
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<Put> {
+        self.put_object(
+            py,
+            from_stage.str()?.to_str()?,
+            to_stage.str()?.to_str()?,
+            put_key,
+            data,
+        )
+    }
+
+    #[pyo3(signature=(from_stage, to_stage, get_key, metadata=None, *, deadline=None))]
+    fn get(
+        &self,
+        py: Python<'_>,
+        from_stage: &Bound<'_, PyAny>,
+        to_stage: &Bound<'_, PyAny>,
+        get_key: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Option<f64>,
+    ) -> PyResult<Get> {
+        self.get_object(
+            py,
+            from_stage.str()?.to_str()?,
+            to_stage.str()?.to_str()?,
+            get_key,
+            metadata,
+            deadline,
+        )
+    }
+
+    #[pyo3(signature=(from_stage, to_stage, get_key, metadata=None, *, deadline))]
+    fn get_with_deadline(
+        &self,
+        py: Python<'_>,
+        from_stage: &Bound<'_, PyAny>,
+        to_stage: &Bound<'_, PyAny>,
+        get_key: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: f64,
+    ) -> PyResult<Get> {
+        self.get(py, from_stage, to_stage, get_key, metadata, Some(deadline))
+    }
+
+    fn abandon_get(&self, get_key: &str) {
+        // File-based discovery retains no state between receive attempts.
+        let _ = get_key;
+    }
+
+    fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
+        let Some(provider) = self.try_lease(py) else {
+            return Ok(false);
+        };
+        match &*provider {
+            Provider::Shm(backend) => Ok(py.detach(|| backend.cleanup(request_id))?),
+        }
+    }
+
+    fn cleanup_prefix(&self, py: Python<'_>, key_prefix: &str) -> PyResult<usize> {
+        let Some(provider) = self.try_lease(py) else {
+            return Ok(0);
+        };
+        match &*provider {
+            Provider::Shm(backend) => {
+                Ok(py.detach(|| backend.cleanup_available_prefix(key_prefix))?)
+            }
+        }
+    }
+
+    #[pyo3(signature=(*, max_keys=64))]
+    fn reap_consumed(&self, py: Python<'_>, max_keys: usize) -> PyResult<()> {
+        let Some(provider) = self.try_lease(py) else {
+            return Ok(());
+        };
+        match &*provider {
+            Provider::Shm(backend) => {
+                py.detach(|| backend.reap_consumed(max_keys));
+            }
+        }
+        Ok(())
+    }
+
+    fn get_wakeup_generation(&self, py: Python<'_>) -> Option<u64> {
+        match &*self.try_lease(py)? {
+            Provider::Shm(backend) => backend.get_wakeup_generation(),
+        }
+    }
+
+    #[pyo3(signature=(generation, *, timeout))]
+    fn wait_for_change(&self, py: Python<'_>, generation: u64, timeout: f64) -> PyResult<bool> {
+        let timeout = Duration::try_from_secs_f64(timeout)
+            .map_err(|_| PyValueError::new_err("invalid wakeup timeout"))?;
+        let Some(provider) = self.try_lease(py) else {
+            return Ok(false);
+        };
+        match &*provider {
+            Provider::Shm(backend) => {
+                Ok(py.detach(|| backend.wait_for_change(generation, timeout)))
+            }
+        }
+    }
+
+    fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let open = self.owner.lock().unwrap().is_some();
+        let metrics = PyDict::new(py);
+        metrics.set_item("status", if open { "healthy" } else { "closed" })?;
+        metrics.set_item("puts", self.puts.load(Relaxed))?;
+        metrics.set_item("gets", self.gets.load(Relaxed))?;
+        metrics.set_item("bytes_transferred", self.sent.load(Relaxed))?;
+        Ok(metrics)
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            // Concurrent closers must all observe the publication fence.
+            let _closing = self.closing.lock().unwrap();
+            let provider = self.owner.lock().unwrap().take();
+            if let Some(provider) = provider {
+                match &*provider {
+                    Provider::Shm(backend) => {
+                        backend.interrupt_wait();
+                        backend.stop_publications();
+                    }
+                }
+            }
+        });
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        slf.lease(slf.py())?;
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _ty: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _trace: &Bound<'_, PyAny>,
+    ) {
+        self.close(py);
+    }
+
+    #[staticmethod]
+    fn serialize_obj<'py>(
+        py: Python<'py>,
+        obj: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        codec::encode_payload(py, obj)
+    }
+
+    #[staticmethod]
+    fn deserialize_obj(py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        codec::decode_payload(py, data)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(key,from_stage,to_stage,separator="@"))]
+    fn _make_key(key: &str, from_stage: &str, to_stage: &str, separator: &str) -> String {
+        format!("{key}{separator}{from_stage}_{to_stage}")
+    }
+}

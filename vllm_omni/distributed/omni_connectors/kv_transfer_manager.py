@@ -22,7 +22,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .connectors.base import PermanentTransferError
 from .factory import OmniConnectorFactory
-from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
+from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, native_connector_requested
 from .utils.env import expand_env_int
 from .utils.initialization import KV_RANK_PORT_STRIDE
 from .utils.kv_utils import (
@@ -547,6 +547,9 @@ class OmniKVTransferManager:
 
         if self._connector is None:
             cfg = self.config.connector_config
+            native = bool(cfg) and native_connector_requested(cfg)
+            if cfg and native and not cfg.get("type"):
+                raise ValueError("Native KV connector configuration requires a type")
             if cfg and (c_type := cfg.get("type")):
                 try:
                     c_extra = {k: v for k, v in cfg.items() if k != "type"}
@@ -598,6 +601,8 @@ class OmniKVTransferManager:
                     )
                     self._connector = OmniConnectorFactory.create_connector(ConnectorSpec(name=c_type, extra=c_extra))
                 except Exception:
+                    if native:
+                        raise
                     logger.exception("Failed to initialize OmniConnector")
                     self._connector = False
 

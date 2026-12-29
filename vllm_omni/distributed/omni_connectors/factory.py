@@ -1,24 +1,43 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 from collections.abc import Callable
-from typing import Any
+from importlib import import_module
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
-from .utils.logging import get_connector_logger
-
-try:
+if TYPE_CHECKING or __package__:
     from .connectors.base import OmniConnectorBase
-    from .utils.config import ConnectorSpec
-except ImportError:
+    from .utils.config import ConnectorSpec, native_connector_requested
+    from .utils.logging import get_connector_logger
+else:
     # Fallback for direct execution
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
     from omni_connectors.connectors.base import OmniConnectorBase
-    from omni_connectors.utils.config import ConnectorSpec
+    from omni_connectors.utils.config import ConnectorSpec, native_connector_requested
+    from omni_connectors.utils.logging import get_connector_logger
 
 logger = get_connector_logger(__name__)
+
+
+def native_connector_module(name: str) -> ModuleType:
+    """A requested native provider must have a compatible extension and platform."""
+    if name == "SharedMemoryConnector":
+        from vllm_omni.platforms import current_omni_platform
+        from vllm_omni.platforms.interface import OmniPlatform
+
+        # Do not instantiate or import a platform-specific Python connector.
+        resolver = current_omni_platform.get_shared_memory_connector_cls
+        default = OmniPlatform.get_shared_memory_connector_cls
+        if getattr(resolver, "__func__", resolver) is not getattr(default, "__func__", default):
+            raise ValueError("No native SHM implementation for this platform override")
+    module = import_module("_omni_shm")
+    if getattr(module, "NATIVE_ENDPOINT_API_VERSION", None) != 1:
+        raise RuntimeError("Native connector requires _omni_shm endpoint API version 1")
+    return module
 
 
 class OmniConnectorFactory:
@@ -37,6 +56,11 @@ class OmniConnectorFactory:
     @classmethod
     def create_connector(cls, spec: ConnectorSpec) -> OmniConnectorBase:
         """Create a connector from specification."""
+        if native_connector_requested(spec.extra):
+            native = native_connector_module(spec.name)
+            OmniConnectorBase.register(native.NativeEndpoint)
+            return native.NativeEndpoint(spec.name, spec.extra)
+
         if spec.name not in cls._registry:
             raise ValueError(f"Unknown connector: {spec.name}. Available: {list(cls._registry.keys())}")
 
@@ -64,7 +88,7 @@ def _create_mooncake_store_connector(config: dict[str, Any]) -> OmniConnectorBas
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mooncake_store_connector import MooncakeStoreConnector
+        return import_module("omni_connectors.connectors.mooncake_store_connector").MooncakeStoreConnector(config)
     return MooncakeStoreConnector(config)
 
 
@@ -89,7 +113,7 @@ def _create_yuanrong_connector(config: dict[str, Any]) -> OmniConnectorBase:
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.yuanrong_connector import YuanrongConnector
+        return import_module("omni_connectors.connectors.yuanrong_connector").YuanrongConnector(config)
     return YuanrongConnector(config)
 
 
@@ -112,7 +136,9 @@ def _create_mooncake_transfer_engine_connector(config: dict[str, Any]) -> OmniCo
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mooncake_transfer_engine_connector import MooncakeTransferEngineConnector
+        return import_module(
+            "omni_connectors.connectors.mooncake_transfer_engine_connector"
+        ).MooncakeTransferEngineConnector(config)
     return MooncakeTransferEngineConnector(config)
 
 
@@ -123,7 +149,9 @@ def _create_mori_transfer_engine_connector(config: dict[str, Any]) -> OmniConnec
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mori_transfer_engine_connector import MoriTransferEngineConnector
+        return import_module("omni_connectors.connectors.mori_transfer_engine_connector").MoriTransferEngineConnector(
+            config
+        )
     return MoriTransferEngineConnector(config)
 
 
@@ -134,7 +162,7 @@ def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.nixl_connector import NixlConnector
+        return import_module("omni_connectors.connectors.nixl_connector").NixlConnector(config)
     return NixlConnector(config)
 
 

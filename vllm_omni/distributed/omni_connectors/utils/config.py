@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,9 +18,21 @@ TRANSFER_ENGINE_CONNECTOR_NAMES = frozenset(
     }
 )
 
-# Connector `extra` keys that are unique per launch (see `load_omni_transfer_config`),
-# but don't affect the model graph, and are therefore excluded from the compile cache key.
-PER_LAUNCH_EXTRA_KEYS = frozenset({"wakeup_scope"})
+# Transport-only options do not change the model graph.
+PER_LAUNCH_EXTRA_KEYS = frozenset({"wakeup_scope", "implementation"})
+
+
+def native_connector_requested(extra: dict[str, Any] | None) -> bool:
+    """Resolve the endpoint implementation before any Python provider lookup."""
+    full = os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
+    if not extra or "implementation" not in extra:
+        return full
+    choice = extra["implementation"]
+    if choice not in ("rust", "python"):
+        raise ValueError("connector extra.implementation must be 'rust' or 'python'")
+    if full and choice != "rust":
+        raise ValueError("rust_full requires implementation=rust on every connector edge")
+    return choice == "rust"
 
 
 def connector_hash_factors(connector_config: dict[str, Any]) -> dict[str, Any]:

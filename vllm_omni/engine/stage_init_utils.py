@@ -2080,15 +2080,21 @@ def load_omni_transfer_config_for_model(
     config parser.
     """
     from vllm_omni.distributed.omni_connectors import load_omni_transfer_config
+    from vllm_omni.distributed.omni_connectors.utils.initialization import requires_native_transfer_config
 
+    resolved_dict = None
     try:
         if config_path is None:
+            if requires_native_transfer_config(None):
+                raise ValueError("rust_full requires a deployment connector configuration")
             return None
         from vllm_omni.config.stage_config import resolve_deploy_yaml
 
         resolved_dict = resolve_deploy_yaml(config_path)
         return load_omni_transfer_config(config_dict=resolved_dict, deployment_scope=deployment_scope)
     except Exception as e:
+        if requires_native_transfer_config(resolved_dict, config_path):
+            raise
         logger.warning("[stage_init] Failed to load transfer config: %s", e)
         return None
 

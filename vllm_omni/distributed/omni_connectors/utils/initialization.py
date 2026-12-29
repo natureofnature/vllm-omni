@@ -7,11 +7,12 @@ import json
 import os
 import uuid
 import warnings
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from ..factory import OmniConnectorFactory
-from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransferConfig
+from ..factory import OmniConnectorFactory, native_connector_module
+from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransferConfig, native_connector_requested
 from .env import expand_env_int
 from .local_rank import get_connector_local_rank
 from .logging import get_connector_logger
@@ -91,6 +92,11 @@ def resolve_connector_spec(
     replica_id: int = 0,
 ) -> ConnectorSpec:
     """Copy and resolve a connector spec for one stage worker."""
+    if native_connector_requested(spec.extra):
+        native = native_connector_module(spec.name)
+        resolved = native.resolve_native_spec(spec.name, spec.extra, stage_id=stage_id, role=role)
+        return ConnectorSpec(name=spec.name, extra=resolved)
+
     extra = dict(spec.extra or {})
     extra["stage_id"] = stage_id
     if role is not None:
@@ -173,7 +179,20 @@ def create_connectors_from_config(
     for edge_key, connector_spec in connectors_config.items():
         from_stage, to_stage = edge_key
         try:
-            if connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES:
+            if native_connector_requested(connector_spec.extra):
+                native = native_connector_module(connector_spec.name)
+                stage = None if caller_stage_id is None or caller_stage_id == "orchestrator" else int(caller_stage_id)
+                role = None if is_sender is None else ("sender" if is_sender else "receiver")
+                extra = native.resolve_native_spec(
+                    connector_spec.name,
+                    connector_spec.extra,
+                    from_stage=int(from_stage),
+                    to_stage=int(to_stage),
+                    stage_id=stage,
+                    role=role,
+                )
+                connector = OmniConnectorFactory.create_connector(ConnectorSpec(name=connector_spec.name, extra=extra))
+            elif connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES:
                 extra = dict(connector_spec.extra) if connector_spec.extra else {}
                 try:
                     from_stage_id = int(from_stage)
@@ -215,6 +234,10 @@ def create_connectors_from_config(
                 type(connector).__name__,
             )
         except Exception as e:
+            # A partially built endpoint set is never published to the caller.
+            for opened in connectors.values():
+                if getattr(opened, "backend", None) == "rust":
+                    opened.close()
             raise RuntimeError(f"Failed to initialize connector for edge {edge_key}: {e}") from e
 
     return connectors
@@ -266,6 +289,21 @@ def get_connectors_config_for_stage(transfer_config: OmniTransferConfig | None, 
     return stage_connectors_config
 
 
+def _check_edge_implementation(edge: tuple[str, str], existing: ConnectorSpec, incoming: ConnectorSpec) -> None:
+    native = native_connector_requested(existing.extra)
+    if native != native_connector_requested(incoming.extra):
+        raise ValueError(f"Conflicting connector implementations for edge {edge}")
+    if native and existing.name == incoming.name == "SharedMemoryConnector":
+        if existing.extra.get("atomic_chunk_shm", False) != incoming.extra.get("atomic_chunk_shm", False):
+            raise ValueError(f"Conflicting atomic_chunk_shm formats for edge {edge}")
+        scope = incoming.extra.get("wakeup_scope")
+        if scope is not None:
+            if existing.extra.get("wakeup_scope") is None:
+                existing.extra["wakeup_scope"] = scope
+            elif existing.extra["wakeup_scope"] != scope:
+                raise ValueError(f"Conflicting wakeup_scope values for edge {edge}")
+
+
 def load_omni_transfer_config(
     config_path: str | Path | None = None,
     config_dict: dict[str, Any] | None = None,
@@ -298,6 +336,12 @@ def load_omni_transfer_config(
     if config_dict is None:
         return None
 
+    return _build_transfer_config(*_transfer_declarations(config_dict), deployment_scope)
+
+
+def _transfer_declarations(
+    config_dict: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
     # Normalize new-schema (top-level ``connectors`` + ``stages``) into the
     # legacy ``runtime.connectors`` + ``stage_args`` shape the parser reads.
     if "stages" in config_dict and "stage_args" not in config_dict:
@@ -311,8 +355,6 @@ def load_omni_transfer_config(
         normalized["stage_args"] = normalized["stages"]
         config_dict = normalized
 
-    # Parse connectors
-    connectors: dict[tuple[str, str], ConnectorSpec] = {}
     runtime_config = config_dict.get("runtime", {})
 
     # Parse global connectors (from runtime.connectors)
@@ -333,6 +375,159 @@ def load_omni_transfer_config(
     platform_stages = platform_section.get("stages")
     if platform_stages:
         stage_args = _merge_stage_lists(stage_args, platform_stages)
+    return runtime_config, global_connectors, stage_args
+
+
+def _non_python_declaration(spec: Any) -> bool:
+    if isinstance(spec, str):
+        return "${" in spec
+    extra = spec.get("extra") if isinstance(spec, Mapping) else None
+    if isinstance(extra, str):
+        return "${" in extra
+    return isinstance(extra, Mapping) and extra.get("implementation", "python") != "python"
+
+
+def _declaration_values(items: Any) -> Iterable[Any]:
+    if isinstance(items, Mapping):
+        return items.values()
+    if isinstance(items, str):
+        return (items,)
+    return items if isinstance(items, Sequence) else ()
+
+
+def _uses_non_python_declaration(named: Any, stages: Any) -> bool:
+    if not isinstance(named, Mapping) and any(_non_python_declaration(s) for s in _declaration_values(named)):
+        return True
+    if isinstance(stages, Mapping) and ("input_connectors" in stages or "output_connectors" in stages):
+        stages = [stages]
+    for stage in _declaration_values(stages):
+        if not isinstance(stage, Mapping):
+            if _non_python_declaration(stage):
+                return True
+            continue
+        for field in ("input_connectors", "output_connectors"):
+            declarations = stage.get(field)
+            if _non_python_declaration(declarations):
+                return True
+            for ref in _declaration_values(declarations):
+                if _non_python_declaration(ref):
+                    return True
+                if isinstance(ref, str) and isinstance(named, Mapping) and _non_python_declaration(named.get(ref)):
+                    return True
+    return False
+
+
+def _visible_non_python_declaration(config_dict: Mapping[str, Any]) -> bool:
+    from vllm_omni.platforms import current_omni_platform
+
+    platforms = config_dict.get("platforms")
+    if isinstance(platforms, str) and _non_python_declaration(platforms):
+        return True
+    device = (current_omni_platform.device_name or "").lower()
+    selected = platforms.get(device) if isinstance(platforms, Mapping) else None
+    for section in (config_dict, config_dict.get("runtime"), selected):
+        if not isinstance(section, Mapping):
+            if _non_python_declaration(section):
+                return True
+            continue
+        visible = section.get("connectors")
+        if any(_non_python_declaration(spec) for spec in _declaration_values(visible)):
+            return True
+        if any(_uses_non_python_declaration(visible, section.get(key)) for key in ("stages", "stage_args")):
+            return True
+    return False
+
+
+def _unresolved_non_python_declaration(config_path: str) -> bool:
+    """Inspect readable overlays only after the normal YAML resolver failed."""
+    import regex as re
+    import yaml
+
+    from vllm_omni.config.yaml_util import create_config, load_yaml_config
+
+    class DeclarationLoader(yaml.SafeLoader):
+        # SafeLoader expands YAML merge keys before constructing mapping
+        # entries. Preserve that behavior while skipping scalar converters.
+        def construct_object(self, node, deep=False):
+            if isinstance(node, yaml.ScalarNode):
+                return node.value
+            return super().construct_object(node, deep=deep)
+
+    path = Path(config_path)
+    seen: set[Path] = set()
+    while True:
+        try:
+            source = path.resolve()
+            if source in seen or not source.is_file():
+                return False
+            seen.add(source)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        try:
+            # Keep each node attached to its original parent. Reading only
+            # the connector fields resolves their interpolations without
+            # forcing unrelated options to resolve successfully.
+            raw = load_yaml_config(source)
+        except Exception:
+            # Scalar constructors or interpolation can fail independently
+            # of the connector section. Keep the original error intact.
+            try:
+                text = source.read_text(encoding="utf-8-sig")
+            except (OSError, ValueError):
+                return False
+            try:
+                raw = yaml.load(text, Loader=DeclarationLoader)
+            except (yaml.YAMLError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+                # Broken syntax may still contain an explicit choice.
+                choices = re.findall(
+                    r"""(?:^[ \t-]*|[,{][ \t]*)["']?implementation["']?[ \t]*:([^,}\]#\n]*)""", text, re.M
+                )
+                return any(choice.strip().strip("\"'") != "python" for choice in choices)
+            try:
+                raw = create_config(raw)
+            except Exception:
+                # Broken interpolations can also prevent construction.
+                # Keep inspecting the unconverted declarations in that case.
+                pass
+        if not isinstance(raw, Mapping):
+            return False
+        try:
+            if _visible_non_python_declaration(raw):
+                return True
+        except Exception:
+            # Resolution of a connector-bearing path itself failed. Never
+            # classify an unknown connector choice as a Python default.
+            return True
+        try:
+            base = raw.get("base_config")
+        except Exception:
+            return False
+        if not isinstance(base, str) or not base:
+            return False
+        path = path.parent / base
+
+
+def requires_native_transfer_config(config_dict: dict[str, Any] | None, config_path: str | None = None) -> bool:
+    """Classify a failed load without replacing its exception or hiding native edges."""
+    if native_connector_requested(None):
+        return True
+    if not isinstance(config_dict, dict):
+        return config_path is not None and _unresolved_non_python_declaration(config_path)
+    try:
+        _, named, stages = _transfer_declarations(config_dict)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        # Invalid section shapes can prevent platform merging.
+        return _visible_non_python_declaration(config_dict)
+    return _uses_non_python_declaration(named, stages)
+
+
+def _build_transfer_config(
+    runtime_config: dict[str, Any],
+    global_connectors: dict[str, Any],
+    stage_args: list[dict[str, Any]],
+    deployment_scope: str | None,
+) -> OmniTransferConfig:
+    connectors: dict[tuple[str, str], ConnectorSpec] = {}
     expected_edges: set[tuple[str, str]] = set()
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
@@ -362,6 +557,7 @@ def load_omni_transfer_config(
             # verify consistency if already registered.
             if edge_key in connectors:
                 existing = connectors[edge_key]
+                _check_edge_implementation(edge_key, existing, connector)
                 if existing.name != connector.name:
                     raise ValueError(
                         f"Connector type mismatch for edge {edge_key[0]}->{edge_key[1]}: "
@@ -392,6 +588,7 @@ def load_omni_transfer_config(
             edge_key = (stage_id, to_stage)
             if edge_key in connectors:
                 existing = connectors[edge_key]
+                _check_edge_implementation(edge_key, existing, connector)
                 if existing.name != connector.name:
                     raise ValueError(
                         f"Connector type mismatch for edge {edge_key[0]}->{edge_key[1]}: "
@@ -435,6 +632,10 @@ def load_omni_transfer_config(
                         connectors[edge_key] = ConnectorSpec(name="SharedMemoryConnector")
 
         except Exception as e:
+            if native_connector_requested(None) or any(
+                native_connector_requested(c.extra) for c in connectors.values()
+            ):
+                raise
             logger.warning(f"Failed to auto-configure SHM connectors: {e}")
 
     # Fail fast if any expected edge is still missing a connector
@@ -452,8 +653,15 @@ def load_omni_transfer_config(
     # extra still wins. A caller with no scope keeps one UUID for this load.
     wakeup_scope = deployment_scope or uuid.uuid4().hex
     for spec in connectors.values():
+        native = native_connector_requested(spec.extra)
+        if native:
+            spec.extra["implementation"] = "rust"
         if spec.name == "SharedMemoryConnector":
-            spec.extra.setdefault("wakeup_scope", wakeup_scope)
+            # An explicit null must not silently select legacy names on
+            # a deployed native edge. Direct legacy construction remains
+            # available, as does the original Python-only config behavior.
+            if "wakeup_scope" not in spec.extra or (native and spec.extra["wakeup_scope"] is None):
+                spec.extra["wakeup_scope"] = wakeup_scope
     config = OmniTransferConfig(connectors=connectors)
 
     logger.info(f"Loaded OmniTransferConfig with {len(connectors)} connector configurations")
@@ -492,6 +700,10 @@ def get_stage_connector_config(
     try:
         return get_connectors_config_for_stage(transfer_config, stage_id)
     except Exception as exc:  # pragma: no cover - defensive logging
+        if native_connector_requested(None) or any(
+            native_connector_requested(c.extra) for c in transfer_config.connectors.values()
+        ):
+            raise
         logger.warning(
             "Failed to build connector config for stage %s: %s. Using IPC fallback.",
             stage_id,

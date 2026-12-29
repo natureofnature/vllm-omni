@@ -1,26 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from importlib import import_module
 
 from .connectors.base import OmniConnectorBase
-from .connectors.shm_connector import SharedMemoryConnector
-from .connectors.yuanrong_connector import YuanrongConnector
-
-try:
-    from vllm_omni.platforms.npu.omni_connectors.yuanrong_transfer_engine_connector import (
-        YuanrongTransferEngineConnector,
-    )
-except ImportError:
-    YuanrongTransferEngineConnector = None
-
-try:
-    from .connectors.mori_transfer_engine_connector import MoriTransferEngineConnector
-except ImportError:
-    MoriTransferEngineConnector = None  # RDMA deps (msgspec/zmq/mori) not installed
-
-try:
-    from .connectors.nixl_connector import NixlConnector
-except ImportError:
-    NixlConnector = None  # NIXL deps not installed
 from .factory import OmniConnectorFactory
 from .utils.config import ConnectorSpec, OmniTransferConfig
 from .utils.initialization import (
@@ -41,21 +24,32 @@ from .utils.initialization import (
 # avoids loading a large native library in every process that happens to import
 # vllm_omni, including the short-lived subprocesses vLLM uses to inspect model
 # architectures.
-_LAZY_MOONCAKE_EXPORTS = frozenset({"MooncakeConnector", "MooncakeStoreConnector", "MooncakeTransferEngineConnector"})
+_LAZY_MOONCAKE_EXPORTS = frozenset({"MooncakeConnector", "MooncakeStoreConnector"})
+
+
+# A native endpoint must be usable without loading a reference connector.
+_LAZY_PROVIDERS = {
+    "SharedMemoryConnector": ".connectors.shm_connector",
+    "MooncakeTransferEngineConnector": ".connectors.mooncake_transfer_engine_connector",
+    "YuanrongConnector": ".connectors.yuanrong_connector",
+    "YuanrongTransferEngineConnector": "vllm_omni.platforms.npu.omni_connectors.yuanrong_transfer_engine_connector",
+    "MoriTransferEngineConnector": ".connectors.mori_transfer_engine_connector",
+    "NixlConnector": ".connectors.nixl_connector",
+}
 
 
 def __getattr__(name: str):
-    if name in _LAZY_MOONCAKE_EXPORTS:
-        if name == "MooncakeTransferEngineConnector":
-            try:
-                from .connectors.mooncake_transfer_engine_connector import (
-                    MooncakeTransferEngineConnector,
-                )
-            except ImportError:
-                MooncakeTransferEngineConnector = None  # RDMA deps not installed
-            globals()[name] = MooncakeTransferEngineConnector
-            return MooncakeTransferEngineConnector
+    if name in _LAZY_PROVIDERS:
+        try:
+            value = getattr(import_module(_LAZY_PROVIDERS[name], __name__), name)
+        except ImportError:
+            if name in ("SharedMemoryConnector", "YuanrongConnector"):
+                raise
+            value = None
+        globals()[name] = value
+        return value
 
+    if name in _LAZY_MOONCAKE_EXPORTS:
         from .connectors.mooncake_store_connector import MooncakeStoreConnector
 
         # Backward-compatible alias: MooncakeConnector was renamed to
@@ -70,7 +64,7 @@ def __getattr__(name: str):
 def __dir__() -> list[str]:
     # Lazy names are absent from the module dict until first access; include them
     # so that dir() and autocompletion match the documented API.
-    return sorted(set(globals()) | _LAZY_MOONCAKE_EXPORTS)
+    return sorted(set(globals()) | _LAZY_MOONCAKE_EXPORTS | _LAZY_PROVIDERS.keys())
 
 
 # The Mooncake names stay in ``__all__`` for API compatibility, but note that

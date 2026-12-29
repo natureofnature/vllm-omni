@@ -20,6 +20,7 @@ from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
 from vllm_omni.distributed.omni_connectors.utils.config import (
     ConnectorSpec,
     get_stage_connector_role,
+    native_connector_requested,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_connector_spec
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_local_tp_rank, get_omni_replica_id
@@ -521,6 +522,12 @@ class _OmniConnectorRuntimeMixin:
             extra = {}
         elif not isinstance(extra, dict):
             raise RuntimeError(f"Invalid extra config for connector {name}: expected dict, got {type(extra).__name__}")
+
+        # Python send workers require publication-point callbacks or the
+        # batch publication lease. Ordinary endpoints implement neither.
+        # The ordered Rust worker owns its connector and bypasses this path.
+        if native_connector_requested(extra):
+            raise ValueError("Native MRv2 payload delivery requires the ordered Rust worker")
 
         stage_id = int(getattr(model_config, "stage_id", extra.get("stage_id", 0)))
         role = extra.get("role")
