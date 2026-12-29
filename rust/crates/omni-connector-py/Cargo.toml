@@ -15,4 +15,6 @@ doctest = false
 omni-connector-shm = { path = "../omni-connector-shm" }
 pyo3 = { version = "0.27", features = ["extension-module"] }
 rmp = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 omni-connector-runtime = { path = "../omni-connector-runtime" }
