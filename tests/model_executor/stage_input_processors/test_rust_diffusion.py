@@ -312,7 +312,8 @@ def test_real_diffusion_profiles_resolve_typed_edges(native, profile, inputs):
 
 
 @pytest.mark.parametrize("atomic", [False, True])
-def test_real_h3_producer_to_diffusion_session(native, monkeypatch, atomic):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_real_h3_producer_to_diffusion_session(native, monkeypatch, atomic, ordered):
     import uuid
     from contextlib import ExitStack
 
@@ -343,7 +344,13 @@ def test_real_h3_producer_to_diffusion_session(native, monkeypatch, atomic):
         stack.callback(manager.close)
         receiver = manager.stage_transfer(receiver_config, {})
         sender = _plane(sender_config, stack)
-        sender.register_request(_request())
+        request = _request()
+        if ordered:
+            request.external_req_id = uuid.uuid4().hex
+            origin = receiver.authorize_worker(
+                (0, 1, 0), ("SharedMemoryConnector", scope), sender._endpoint.worker_source()
+            )
+        sender.register_request(request)
         # Token-aligned text arrives in two model steps. Only the
         # sample-eligible step carries the packed media and layout.
         for start, end in [(0, 2), (2, 4)]:
@@ -361,8 +368,16 @@ def test_real_h3_producer_to_diffusion_session(native, monkeypatch, atomic):
         assert sender.coverage()["producer"]["encoded"] == 1
         original = {"prompt": "snow", "additional_information": {"encoder_output": "old"}}
         prompt = resolve_input_processor(ENCODER)([_source_output(None)], original)
+        receipt = None
+        if ordered:
+            prompt, receipt = native.StageTransfer._worker_input(
+                prompt, "r", request.external_req_id, (0, 1, 0, 0), origin
+            )
         req = OmniDiffusionRequest._from_stage_message(
-            prompt=prompt, sampling_params=OmniDiffusionSamplingParams(), request_id="s"
+            prompt=prompt,
+            sampling_params=OmniDiffusionSamplingParams(),
+            request_id="r" if ordered else "s",
+            stage_payload_receipt=receipt,
         )
         receiver.receive(req, torch.device("cpu"), retry_seconds=0.2)
         torch.testing.assert_close(req.prompt["additional_information"], expected)

@@ -82,6 +82,12 @@ def native_kv_requested() -> bool:
 
 
 class NativeStageTransfer(Protocol):
+    def deployment(self) -> dict[str, Any]: ...
+
+    def authorize_worker(
+        self, edge: tuple[int, int, int], provider: tuple[str, str], report: dict[str, Any]
+    ) -> bytes: ...
+
     @property
     def leader(self) -> bool: ...
 

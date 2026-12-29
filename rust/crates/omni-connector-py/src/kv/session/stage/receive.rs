@@ -34,6 +34,8 @@ struct Inbound<'a, 'py> {
     prompt: Bound<'py, PyDict>,
     inline: Bound<'py, PyDict>,
     inline_only: bool,
+    worker_frame: Option<Bound<'py, PyBytes>>,
+    ordered: bool,
     receipt: Option<String>,
     id: String,
     wire: String,
@@ -111,9 +113,15 @@ impl StageTransfer {
             .get_item(HANDLE)?
             .map(|value| value.cast_into::<PyDict>())
             .transpose()?;
-        let trusted = self.verify(req, &id, &prompt, handle.as_ref())?;
+        let worker = worker::verify(self, req, &id, &prompt)?;
+        let ordered = worker.is_some();
+        let trusted = if worker.is_none() {
+            self.verify(req, &id, &prompt, handle.as_ref())?
+        } else {
+            None
+        };
         let rejected = trusted.as_ref().is_some_and(|r| r.delivery.is_none());
-        if handle.is_none() && !rejected {
+        if handle.is_none() && !rejected && worker.is_none() {
             if attr(req, "_stage_payload_tag")?.is_some() {
                 return Err(invalid("missing bound stage handle"));
             }
@@ -121,13 +129,24 @@ impl StageTransfer {
                 return Ok(None);
             }
         }
+        let (route, worker_frame, receipt) = if let Some(input) = worker {
+            (input.route, input.frame, Some(input.digest))
+        } else {
+            (
+                self.route(req, &id, handle.as_ref(), trusted.as_ref())?,
+                None,
+                attr(req, "stage_payload_receipt")?
+                    .map(|v| receipt::marker(&v))
+                    .transpose()?,
+            )
+        };
         let route::Route {
             key,
             from,
             to,
             metadata,
             explicit: manifest,
-        } = self.route(req, &id, handle.as_ref(), trusted.as_ref())?;
+        } = route;
         let fields = if self.inputs.is_empty() {
             manifest
                 .as_ref()
@@ -146,6 +165,14 @@ impl StageTransfer {
         let mut required = false;
         let mut complete = true;
         for name in &fields {
+            // A verified worker receipt authorizes exactly one complete
+            // frame. Never merge caller-provided conditioning into it.
+            if ordered {
+                if inline.contains(name)? {
+                    inline.del_item(name)?;
+                }
+                continue;
+            }
             if let Some(record) = trusted.as_ref() {
                 if rejected && record.fields.contains(name) {
                     inline.set_item(
@@ -178,10 +205,7 @@ impl StageTransfer {
                 complete = false;
             }
         }
-        let inline_only = rejected || (manifest.is_none() && required && complete);
-        let receipt = attr(req, "stage_payload_receipt")?
-            .map(|v| receipt::marker(&v))
-            .transpose()?;
+        let inline_only = !ordered && (rejected || (manifest.is_none() && required && complete));
         let ticket = self.reserve(vec![id.clone()], receipt.as_ref())?;
         Ok(Some(Inbound {
             stage: self,
@@ -189,6 +213,8 @@ impl StageTransfer {
             prompt,
             inline,
             inline_only,
+            worker_frame,
+            ordered,
             receipt,
             wire: wire_id(req, &id)?,
             id,
@@ -234,8 +260,16 @@ impl StageTransfer {
         else {
             return Ok(());
         };
+        if input.ordered {
+            self.vote(py, "stage worker claim", input.recheck(req), |digest| {
+                vec![digest.clone()]
+            })?;
+        }
         input.ticket.arm();
-        let received = if input.inline_only {
+        let received = if let Some(frame) = input.worker_frame.as_ref() {
+            codec::decode(py, frame.as_bytes())
+                .and_then(|value| Ok(Some(value.into_bound(py).cast_into::<PyDict>()?)))
+        } else if input.inline_only {
             Ok(None)
         } else {
             input.exchange(py)
@@ -257,6 +291,18 @@ impl StageTransfer {
 }
 
 impl<'py> Inbound<'_, 'py> {
+    fn recheck(&self, req: &Bound<'py, PyAny>) -> PyResult<String> {
+        let verified = worker::verify(self.stage, req, &self.id, &self.prompt)?
+            .ok_or_else(|| invalid("missing ordered worker input"))?;
+        if Some(&verified.digest) != self.receipt.as_ref()
+            || verified.route.key != self.key
+            || request_id(req)? != self.id
+        {
+            return Err(invalid("worker receipt changed while receiving"));
+        }
+        Ok(verified.digest)
+    }
+
     fn poll(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let endpoint = self.stage.owner.endpoint()?;
         let _probe = Probe {
@@ -276,14 +322,19 @@ impl<'py> Inbound<'_, 'py> {
             if !once && monotonic()? >= self.end {
                 return Ok(None);
             }
-            if let Some((data, n)) = endpoint.get_object(
-                py,
-                &self.from,
-                &self.to,
-                &self.key,
-                self.metadata.as_ref(),
-                deadline,
-            )? {
+            let result = if self.ordered {
+                endpoint.get_ordered_frame(py, &self.key, self.metadata.as_ref(), deadline)?
+            } else {
+                endpoint.get_object(
+                    py,
+                    &self.from,
+                    &self.to,
+                    &self.key,
+                    self.metadata.as_ref(),
+                    deadline,
+                )?
+            };
+            if let Some((data, n)) = result {
                 self.stage.tally.lock().unwrap().claimed += 1;
                 if self
                     .manifest
@@ -308,6 +359,9 @@ impl<'py> Inbound<'_, 'py> {
     fn validate(&self, payload: &Bound<'_, PyDict>) -> PyResult<()> {
         if payload.is_empty() {
             return Err(invalid("empty diffusion payload after claim"));
+        }
+        if self.ordered {
+            worker::validate_frame(payload)?;
         }
         if let Some(fields) = self.manifest.as_ref().and_then(|v| v.fields.as_ref()) {
             if fields.len() != payload.len() {
@@ -394,6 +448,8 @@ impl<'py> Inbound<'_, 'py> {
             {
                 return Err(invalid("diffusion handle changed while receiving"));
             }
+        } else if self.ordered {
+            self.recheck(req)?;
         } else if self.receipt.is_some() {
             self.stage.verify(req, &self.id, &self.prompt, None)?;
         }
@@ -430,6 +486,9 @@ impl<'py> Inbound<'_, 'py> {
             }
             values.set_item("stage_payload_receipt", py.None())?;
             values.set_item("_stage_payload_tag", py.None())?;
+            if self.worker_frame.is_some() {
+                values.set_item("payload_sender_info", py.None())?;
+            }
         }
         values.set_item("prompt", prompt)?;
         self.ticket.begin_vote()?;

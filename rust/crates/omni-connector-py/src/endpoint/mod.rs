@@ -321,6 +321,20 @@ impl Endpoint {
         }
     }
 
+    /// Startup-only evidence for an ordered worker → diffusion handoff.
+    /// Read the physical route and mode from the running sender.
+    fn worker_source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.check()?;
+        let edge = self
+            .providers(py)?
+            .get_item("outbound")?
+            .ok_or_else(|| PyRuntimeError::new_err("missing outbound provider"))?
+            .cast_into::<PyDict>()?;
+        edge.set_item("scope", &self.config.scope)?;
+        edge.set_item("async_chunk", self.config.streaming)?;
+        Ok(edge)
+    }
+
     #[cfg(feature = "control-zmq")]
     fn authorize_peer(&self, py: Python<'_>, receipt: &Bound<'_, PyDict>) -> PyResult<()> {
         self.check()?;

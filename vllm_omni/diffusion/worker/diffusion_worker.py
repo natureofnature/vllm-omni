@@ -490,6 +490,36 @@ class DiffusionWorker:
     _vae_tile_sleeping_pools: frozenset[str] = frozenset()
     _vae_tile_restore_pending: bool = False
 
+    def get_omni_connector_coverage(self) -> dict[str, Any]:
+        """Collect every physical rank before the executor selects its reply rank."""
+        from vllm_omni.worker.rust_diffusion import rank_coverage
+
+        return {"worker_reports": _run_and_gather_rank_values("connector coverage", lambda: rank_coverage(self))}
+
+    def authorize_ordered_stage_source(
+        self, edge: tuple[int, int, int], provider: tuple[str, str], report: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Bind the deployed upstream worker while admissions are closed."""
+        from vllm_omni.worker.rust_diffusion import rank_coverage
+
+        # No rank enters the native authorization votes if another rank
+        # cannot find its session or joined a different world.
+        transfer = getattr(self.model_runner, "_native_stage_transfer", None)
+
+        def admit() -> None:
+            rank_coverage(self)
+            if transfer is None:
+                raise RuntimeError("missing native diffusion stage transfer")
+
+        _run_and_gather_rank_values("ordered stage admission", admit)
+
+        def authorize() -> dict[str, Any]:
+            assert transfer is not None
+            origin = transfer.authorize_worker(edge, provider, report)
+            return {"rank": int(self.rank), "origin": origin, "deployment": transfer.deployment()}
+
+        return {"worker_reports": _run_and_gather_rank_values("ordered stage source", authorize)}
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 

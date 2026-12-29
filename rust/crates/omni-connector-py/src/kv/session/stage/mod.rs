@@ -17,6 +17,7 @@ mod receive;
 mod route;
 pub(super) use route::configured_sender;
 mod send;
+mod worker;
 
 pub(super) use ownership::Ownership;
 use ownership::Reservation;
@@ -120,6 +121,9 @@ pub(in crate::kv) struct StageTransfer {
     inputs: Vec<String>,
     optional: HashSet<String>,
     outputs: Vec<String>,
+    scope: Option<String>,
+    atomic: bool,
+    worker: std::sync::OnceLock<worker::Origin>,
     peer: Option<Address>,
     supported: bool,
     tally: Mutex<Tally>,
@@ -161,7 +165,28 @@ impl StageTransfer {
         }
         let stage = local.or(owner.cfg.stage).unwrap_or_default();
         let mut source = owner.cfg.source.filter(|id| *id != stage);
+        let mut scope = None;
+        let mut atomic = false;
         if let Some(raw) = attr(config, "omni_kv_config")? {
+            if let Some(spec) = raw
+                .cast::<PyDict>()?
+                .get_item("connector_config")?
+                .filter(|v| !v.is_none())
+            {
+                atomic = spec
+                    .cast::<PyDict>()?
+                    .get_item("atomic_chunk_shm")?
+                    .filter(|v| !v.is_none())
+                    .map(|value| value.extract::<bool>())
+                    .transpose()?
+                    .unwrap_or(false);
+                scope = spec
+                    .cast::<PyDict>()?
+                    .get_item("wakeup_scope")?
+                    .filter(|v| !v.is_none())
+                    .map(|value| value.extract::<String>())
+                    .transpose()?;
+            }
             if let Some(sources) = raw
                 .cast::<PyDict>()?
                 .get_item("engine_input_source")?
@@ -204,6 +229,9 @@ impl StageTransfer {
             inputs,
             optional,
             outputs,
+            scope,
+            atomic,
+            worker: std::sync::OnceLock::new(),
             peer,
             supported,
             tally: Mutex::default(),
@@ -226,9 +254,64 @@ impl StageTransfer {
         Ok(format!("{}:{}", request_id, digest(handle)?))
     }
 
+    /// Only the orchestrator knows the admission's opaque stream.
+    #[staticmethod]
+    #[pyo3(signature=(prompt, request_id, stream, edge, origin, frame=None))]
+    fn _worker_input<'py>(
+        prompt: &Bound<'py, PyDict>,
+        request_id: &str,
+        stream: &str,
+        edge: (u32, u32, u32, usize),
+        origin: &Bound<'py, PyBytes>,
+        frame: Option<&Bound<'py, PyBytes>>,
+    ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyBytes>)> {
+        worker::issue(prompt, request_id, stream, edge, origin, frame)
+    }
+
+    fn authorize_worker<'py>(
+        &self,
+        edge: &Bound<'py, PyAny>,
+        provider: &Bound<'py, PyAny>,
+        report: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let _turn = self.owner.collective(report.py());
+        worker::authorize(self, edge, provider, report)
+    }
+
     #[getter]
     fn leader(&self) -> bool {
         self.owner.groups.world.rank == 0
+    }
+
+    fn deployment<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        self.owner.check()?;
+        let report = PyDict::new(py);
+        let world = &self.owner.groups.world;
+        report.set_item("rank", world.rank)?;
+        report.set_item("world_size", world.size)?;
+        let ranks = if world.size == 1 {
+            vec![0usize]
+        } else {
+            world
+                .handle(py)?
+                .getattr("ranks")?
+                .extract::<Vec<usize>>()?
+        };
+        report.set_item("ranks", ranks)?;
+        report.set_item("endpoint", self.owner.endpoint.is_some())?;
+        report.set_item("stage", self.stage)?;
+        report.set_item("provider", self.owner.cfg.connector.as_deref())?;
+        report.set_item("scope", self.scope.as_deref())?;
+        report.set_item("source", self.source)?;
+        report.set_item("target", self.target)?;
+        report.set_item("inputs", &self.inputs)?;
+        report.set_item("outputs", &self.outputs)?;
+        let mut optional: Vec<_> = self.optional.iter().collect();
+        optional.sort();
+        report.set_item("optional", optional)?;
+        report.set_item("active", self.supported)?;
+        report.set_item("authorized", self.worker.get().is_some())?;
+        Ok(report)
     }
 
     #[pyo3(signature=(request,device=None,*,retry_seconds=2.0))]

@@ -27,6 +27,35 @@ use std::time::{Duration, Instant};
 
 const STARTUP: Duration = Duration::from_secs(30);
 
+impl super::NativeEndpoint {
+    /// Resolve a direct receiver's actual SHM or store settings with the
+    /// same canonical identity used by ordered senders. NIXL verifies the
+    /// sender's identity and incarnation through its control handshake.
+    pub(crate) fn verify_ordered_provider(
+        &self,
+        py: Python<'_>,
+        edge: (u32, u32),
+        provider: (&str, &str),
+        expected: &str,
+    ) -> PyResult<()> {
+        let (source, target) = edge;
+        let (name, scope) = provider;
+        let extra = self.config.bind(py);
+        let spec = Spec::parse(&self.name, extra)?;
+        if self.name != name
+            || spec.stage.is_some_and(|s| s != target)
+            || spec.scope.as_deref() != Some(scope)
+            || !matches!(spec.kind, Kind::Shm | Kind::Store(_))
+            || Identity::new(name, source, target, scope, &spec, extra)?.shared != expected
+        {
+            return Err(PyValueError::new_err(
+                "ordered diffusion provider identity mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

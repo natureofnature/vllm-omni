@@ -286,17 +286,39 @@ impl NativeEndpoint {
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Option<f64>,
     ) -> PyResult<Get> {
+        self.read_object(py, key, Some((from, to)), metadata, deadline)
+    }
+
+    /// Ordered producers include the complete edge namespace in the key.
+    /// Keep that exact key for both the read and any later abandon.
+    pub(crate) fn get_ordered_frame(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Option<f64>,
+    ) -> PyResult<Get> {
+        self.read_object(py, key, None, metadata, deadline)
+    }
+
+    fn read_object(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        stages: Option<(&str, &str)>,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Option<f64>,
+    ) -> PyResult<Get> {
         let end = parse_deadline(deadline)?;
         let result = match &*self.lease(py)? {
             #[cfg(feature = "control-zmq")]
             Provider::Nixl(endpoint) => endpoint.get(py, key, metadata, end)?,
             Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end)?,
-            Provider::Store(store) => store.get(
-                py,
-                key,
-                &Self::_make_key(key, from, to, self.separator),
-                end,
-            )?,
+            Provider::Store(store) => {
+                let physical =
+                    stages.map(|(from, to)| Self::_make_key(key, from, to, self.separator));
+                store.get(py, key, physical.as_deref().unwrap_or(key), end)?
+            }
         };
         if result.is_some() {
             self.gets.fetch_add(1, Relaxed);
