@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import inspect
 import os
 import sys
 import threading
@@ -171,6 +172,16 @@ class NativeInputProcessor:
         # for each call and holds no mutable Python borrow across callbacks.
         return _extension().InputPolicy(self.path)
 
+    @cached_property
+    def __signature__(self) -> inspect.Signature:
+        """Expose model configuration only on edges that explicitly consume it."""
+        signature = inspect.signature(self.__call__)
+        if self.engine_only and self._engine_policy.wants_target_model_config:
+            return signature
+        return signature.replace(
+            parameters=[p for p in signature.parameters.values() if p.name != "target_model_config"]
+        )
+
     def __reduce__(self):
         # Do not serialize process-local tokenizer objects into stage metadata.
         return type(self), (self.path, self.engine_only)
@@ -186,6 +197,8 @@ class NativeInputProcessor:
         prompt: Any = None,
         requires_multimodal_data: bool = False,
         streaming_context: Any = None,
+        *,
+        target_model_config: Any = None,
     ) -> list[Any] | dict[str, Any] | None:
         streaming = bool(getattr(streaming_context, "enabled", False))
         if self.engine_only:
@@ -195,6 +208,8 @@ class NativeInputProcessor:
                 streaming,
                 getattr(streaming_context, "new_prompt_len_snapshot", None),
                 requires_multimodal_data=requires_multimodal_data,
+                streaming_context=streaming_context,
+                target_model_config=target_model_config,
             )
         states = streaming_context.bridge_states if streaming else {}
         policy = states.get(self.path)

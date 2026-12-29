@@ -1,51 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+use super::super::models::length;
 use super::*;
-use pyo3::types::PyCFunction;
 
 fn option(info: &Bound<'_, PyDict>, key: &str, default: &str) -> PyResult<String> {
     match info.get_item(key)? {
         Some(value) => Ok(value.str()?.to_str()?.to_owned()),
         None => Ok(default.to_owned()),
     }
-}
-
-fn length<'py>(
-    info: &Bound<'py, PyDict>,
-    task: &str,
-    tools: &Tools,
-) -> PyResult<Bound<'py, PyAny>> {
-    let py = info.py();
-    let tokenizer = tools.tokenizer.clone_ref(py);
-    let tokenize =
-        PyCFunction::new_closure(py, None, None, move |args, _| -> PyResult<Py<PyAny>> {
-            let py = args.py();
-            let opts = PyDict::new(py);
-            opts.set_item("padding", false)?;
-            Ok(tokenizer
-                .bind(py)
-                .call((args.get_item(0)?,), Some(&opts))?
-                .get_item("input_ids")?
-                .unbind())
-        })?;
-    let kw = PyDict::new(py);
-    kw.set_item("task_type", task)?;
-    kw.set_item("additional_information", info)?;
-    kw.set_item("tokenize_prompt", tokenize)?;
-    for (key, table) in [
-        ("codec_language_id", &tools.languages),
-        ("spk_is_dialect", &tools.dialects),
-    ] {
-        kw.set_item(key, table.as_ref().map(|v| v.bind(py).copy()).transpose()?)?;
-    }
-    py.import("vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder")?
-        .getattr("Qwen3TTSPromptEmbedsBuilder")?
-        .call_method(
-            "estimate_prompt_len_from_additional_information",
-            (),
-            Some(&kw),
-        )
 }
 
 pub(super) fn build<'py>(

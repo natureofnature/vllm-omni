@@ -564,3 +564,17 @@ def test_utterance_rejects_undeclared_modalities_and_invalid_utf8(native, backen
     with pytest.raises(UnicodeEncodeError):
         processor([_source("\ud800")], prompt)
     assert processor([_source()], prompt)
+
+
+@pytest.mark.parametrize("key", FAMILIES.values())
+def test_no_fish_route_can_collapse_to_a_one_stage_handoff(native, key):
+    stages, transfer = _stages(key, True)
+    graph = _project(stages, transfer)[2].model_config.stage_connector_config[TOPOLOGY]
+    assert native.StageRoute.physical_edges(graph) == [(2, 3, True)]
+    # Removing the controller and compacting indices keeps the roles,
+    # hook names and codec peer intact but removes the required gap.
+    graph.pop(1)
+    graph[1].update(stage=1)
+    graph[2].update(stage=2, sources=[1])
+    with pytest.raises(ValueError):
+        native.StageRoute.physical_edges(graph)

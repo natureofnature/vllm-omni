@@ -9,53 +9,6 @@ use pyo3::exceptions::PyRuntimeError;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-pub(super) struct Tools {
-    pub tokenizer: Py<PyAny>,
-    pub languages: Option<Py<PyDict>>,
-    pub dialects: Option<Py<PyDict>>,
-}
-
-impl Tools {
-    fn new(tokenizer: Bound<'_, PyAny>) -> Self {
-        Self {
-            tokenizer: tokenizer.unbind(),
-            languages: None,
-            dialects: None,
-        }
-    }
-
-    fn configured(
-        tokenizer: Bound<'_, PyAny>,
-        cfg: &Bound<'_, PyAny>,
-        from_file: bool,
-    ) -> PyResult<Self> {
-        let py = tokenizer.py();
-        let mapping = py.import("collections.abc")?.getattr("Mapping")?;
-        let table = |key| -> PyResult<Option<Py<PyDict>>> {
-            let val = if from_file {
-                get(cfg, key)?
-            } else {
-                attr(cfg, key)?
-            };
-            if val.is_instance(&mapping)? {
-                Ok(Some(
-                    py.import("builtins")?
-                        .call_method1("dict", (val,))?
-                        .cast_into::<PyDict>()?
-                        .unbind(),
-                ))
-            } else {
-                Ok(None)
-            }
-        };
-        Ok(Self {
-            tokenizer: tokenizer.unbind(),
-            languages: table("codec_language_id")?,
-            dialects: table("spk_is_dialect")?,
-        })
-    }
-}
-
 impl Backend {
     fn name(self) -> &'static str {
         match self {

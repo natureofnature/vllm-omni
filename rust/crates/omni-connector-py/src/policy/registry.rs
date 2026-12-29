@@ -62,6 +62,7 @@ impl Mode {
 pub(super) enum Context {
     Stateless,
     Utterance,
+    Model,
 }
 
 pub(super) struct Builder {
@@ -165,6 +166,41 @@ const fn engine_prompt(source: &'static str, target: &'static str, input: &'stat
         can_end: true,
     }
 }
+
+const ASR: Role = ("asr", "ar");
+const AURA: Role = ("aura", "ar");
+
+const fn engine_bridge(
+    roles: (Role, Role),
+    modes: (Mode, Mode),
+    input: &'static Input,
+    context: Context,
+    multimodal: bool,
+    can_start: bool,
+) -> Edge {
+    Edge {
+        from: roles.0,
+        to: roles.1,
+        mode: modes.0,
+        carrier: Carrier::Engine {
+            input,
+            context,
+            target_mode: modes.1,
+            distance: 1,
+            multimodal,
+        },
+        can_start,
+        can_end: false,
+    }
+}
+static ASR_TO_AURA: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.aura_omni.asr2aura",
+    bridge::aura::asr,
+);
+static AURA_TO_TTS: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.aura_omni.aura2tts",
+    bridge::aura::speech,
+);
 
 const fn fish_prompt(mode: Mode, target: &'static str, input: &'static Input) -> Edge {
     Edge {
@@ -320,6 +356,11 @@ const fn diffusion_prompt(
 }
 
 static EDGES: &[Edge] = &[
+    engine_bridge((ASR, AURA), (Mode::Full, Mode::Full), &ASR_TO_AURA, Context::Model, true, true),
+    engine_bridge((ASR, AURA), (Mode::Stream, Mode::Stream), &ASR_TO_AURA, Context::Model, true, true),
+    engine_bridge((AURA, TTS), (Mode::Full, Mode::Full), &AURA_TO_TTS, Context::Utterance, false, false),
+    engine_bridge((AURA, TTS), (Mode::Stream, Mode::Stream), &AURA_TO_TTS, Context::Utterance, false, false),
+    engine_bridge((AURA, TTS), (Mode::Full, Mode::Stream), &AURA_TO_TTS, Context::Utterance, false, false),
     fish_prompt(Mode::Stream, "fish_speech_slow_ar", &FISH_S2),
     fish_prompt(Mode::Stream, "drama3_tts", &FISH_DRAMA),
     fish_prompt(Mode::Stream, "qwen3_tts", &FISH_QWEN),
@@ -805,7 +846,8 @@ pub(super) fn resolve(
                         && EDGES.iter().any(|prior| {
                             prior.target_mode() == edge.mode
                                 && prior.to == edge.from
-                                && (prior.context() != Some(Context::Utterance) || stage == 2)
+                                && (!matches!(prior.carrier, Carrier::Engine { distance: 2, .. })
+                                    || stage == 2)
                         })))
             {
                 return Ok(edge.worker());

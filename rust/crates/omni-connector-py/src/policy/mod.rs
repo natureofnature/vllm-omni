@@ -109,6 +109,13 @@ trait InputTransform: Send + Sync {
         None
     }
 
+    fn invoke<'py>(
+        &mut self,
+        input: bridge::context::Call<'_, 'py>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        self.transform(input.sources, input.prompt, input.streaming, input.snapshot)
+    }
+
     fn transform<'py>(
         &mut self,
         sources: &Bound<'py, PyAny>,
@@ -348,7 +355,13 @@ impl InputPolicy {
         })
     }
 
-    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false))]
+    #[getter]
+    fn wants_target_model_config(&self) -> bool {
+        self.context == Some(registry::Context::Model)
+    }
+
+    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false,streaming_context=None,target_model_config=None))]
+    #[allow(clippy::too_many_arguments)]
     fn transform<'py>(
         slf: &Bound<'py, Self>,
         source_outputs: &Bound<'py, PyAny>,
@@ -356,6 +369,8 @@ impl InputPolicy {
         streaming: bool,
         new_prompt_len_snapshot: Option<usize>,
         requires_multimodal_data: bool,
+        streaming_context: Option<&Bound<'py, PyAny>>,
+        target_model_config: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Drop the Python borrow before entering tokenizers or model code.
         // A synchronous callback may invoke the same processor recursively.
@@ -380,12 +395,19 @@ impl InputPolicy {
             Some(registry::Context::Utterance) if requires_multimodal_data => Err(
                 PyValueError::new_err("undeclared multimodal context for an utterance"),
             ),
-            Some(_) => invocation.unwrap_or_else(|| (hook.construct)()).transform(
-                source_outputs,
-                prompt,
-                streaming,
-                new_prompt_len_snapshot,
-            ),
+            Some(_) => {
+                invocation
+                    .unwrap_or_else(|| (hook.construct)())
+                    .invoke(bridge::context::Call {
+                        sources: source_outputs,
+                        prompt,
+                        streaming,
+                        snapshot: new_prompt_len_snapshot,
+                        multimodal: requires_multimodal_data,
+                        target: target_model_config,
+                        context: streaming_context,
+                    })
+            }
             None => slf.try_borrow_mut()?.policy.transform(
                 source_outputs,
                 prompt,

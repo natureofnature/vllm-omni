@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from threading import Lock
+from dataclasses import dataclass, field, replace
+from threading import Lock, get_ident
+from weakref import WeakValueDictionary
 
 import regex as re
 
@@ -190,13 +191,133 @@ def get_or_create_session_history(session_id: str) -> SessionHistory:
         return history
 
 
+class _Epoch:
+    """Pinned by in-flight prompt construction, including the first turn."""
+
+    def __init__(self) -> None:
+        self.thread = get_ident()
+
+
+_EPOCHS: WeakValueDictionary[str, _Epoch] = WeakValueDictionary()
+
+
+def acquire_epoch(session_id: str) -> _Epoch:
+    """Join a live cohort before taking any snapshot or invoking a model."""
+    if type(session_id) is not str:
+        raise TypeError("expected a plain AURA session ID")
+    with _LOCK:
+        return _EPOCHS.setdefault(session_id, _Epoch())
+
+
 def drop_session_history(session_id: str) -> None:
     with _LOCK:
-        _STORE.pop(session_id, None)
+        _EPOCHS.pop(session_id, None)
+        retired = _STORE.pop(session_id, None)
+    # Release any last clip references outside the registry lock.
+    del retired
+
+
+class StaleSessionHistoryError(RuntimeError):
+    """The session was closed or replaced while a model callback ran."""
+
+
+class HistoryConflictError(RuntimeError):
+    """The live session advanced while the prompt was being prepared."""
+
+
+def _check_epoch(session_id: str, epoch: _Epoch) -> None:
+    if epoch.thread != get_ident() or _EPOCHS.get(session_id) is not epoch:
+        raise StaleSessionHistoryError("AURA history was closed or left the session loop")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HistorySnapshot:
+    session_id: str
+    epoch: _Epoch
+    original: SessionHistory | None
+    baseline: tuple[object, ...]
+    working: SessionHistory
+    # Keep original clips alive so a replaced object cannot recycle an ID.
+    _clips: tuple[object, ...] = ()
+
+
+def _value(item: object) -> object:
+    if item is None or type(item) is str or type(item) is int:
+        return item
+    return (id(item),)
+
+
+def _baseline(history: SessionHistory) -> tuple[object, ...]:
+    # SessionHistory.prune may clear a video in place. A video can contain
+    # NumPy arrays, so compare its identity without comparing pixel values.
+    return (
+        _value(history.max_video_rounds),
+        _value(history.video_rounds_to_remove),
+        _value(history.max_conversation_rounds),
+        _value(history.pending_user),
+        id(history.pending_video),
+        tuple((_value(m.get("role")), _value(m.get("content")), id(m.get("video"))) for m in history.messages),
+    )
+
+
+def snapshot_history(session_id: str, epoch: _Epoch) -> HistorySnapshot:
+    """Stage a prompt update on the duplex loop without opening a session."""
+    with _LOCK:
+        _check_epoch(session_id, epoch)
+        original = _STORE.get(session_id)
+    if original is None:
+        return HistorySnapshot(session_id, epoch, None, (), SessionHistory(session_id))
+    working = replace(original, messages=[message.copy() for message in original.messages])
+    clips = (original.pending_video, *(row.get("video") for row in original.messages))
+    return HistorySnapshot(session_id, epoch, original, _baseline(original), working, clips)
+
+
+def commit_histories(snapshots: list[HistorySnapshot]) -> None:
+    """Commit a whole input batch after model callbacks have returned.
+
+    The session runner calls all history mutators synchronously on the
+    orchestrator loop. The lock protects the registry. A stale registration
+    must never be recreated. Changed contents allow an in-turn rebuild.
+    """
+    if len({s.session_id for s in snapshots}) != len(snapshots):
+        raise ValueError("one working history per session is required")
+    if any(type(s.working.session_id) is not str or s.working.session_id != s.session_id for s in snapshots):
+        raise StaleSessionHistoryError("AURA history changed sessions")
+    # Retain every displaced field until after commit. In particular a
+    # clip's last reference can run a finalizer that closes a session.
+    retired = [
+        (s.original.messages, s.original.pending_user, s.original.pending_video)
+        for s in snapshots
+        if s.original is not None
+    ]
+    changed = any(s.original is not None and _baseline(s.original) != s.baseline for s in snapshots)
+    with _LOCK:
+        for item in snapshots:
+            _check_epoch(item.session_id, item.epoch)
+            if item.original is not None and _STORE.get(item.session_id) is not item.original:
+                raise StaleSessionHistoryError("AURA session history was replaced")
+        if changed or any(s.original is None and s.session_id in _STORE for s in snapshots):
+            raise HistoryConflictError("AURA history changed during prompt construction")
+        for item in snapshots:
+            if item.original is None:
+                _STORE[item.session_id] = item.working
+            else:
+                item.original.max_video_rounds = item.working.max_video_rounds
+                item.original.video_rounds_to_remove = item.working.video_rounds_to_remove
+                item.original.pending_user = item.working.pending_user
+                item.original.pending_video = item.working.pending_video
+                item.original.messages = item.working.messages
+    del retired
 
 
 __all__ = [
+    "HistoryConflictError",
+    "HistorySnapshot",
     "SessionHistory",
+    "StaleSessionHistoryError",
+    "acquire_epoch",
+    "commit_histories",
     "drop_session_history",
     "get_or_create_session_history",
+    "snapshot_history",
 ]

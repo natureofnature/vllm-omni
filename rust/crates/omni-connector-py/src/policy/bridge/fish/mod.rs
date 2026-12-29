@@ -10,11 +10,12 @@ mod router;
 mod tools;
 mod voice;
 
+use super::models::{as_int, Tools};
 use crate::policy::{attr, ops::get, InputTransform};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use std::sync::Arc;
-use tools::{Cache, Tools};
+use tools::Cache;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Backend {
@@ -52,10 +53,6 @@ fn scalar(value: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
         }
     }
     Ok(value)
-}
-
-fn as_int<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    value.py().import("builtins")?.call_method1("int", (value,))
 }
 
 fn prompt<'py>(ids: &Bound<'py, PyAny>, info: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
