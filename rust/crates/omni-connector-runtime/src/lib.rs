@@ -5,19 +5,19 @@
 //! No codec, file I/O, Python call or thread join runs under that mutex.
 
 use omni_connector_core::{OperationId, Publication, SendOperation, SendState};
-use omni_connector_shm::{
-    transfer::{monotonic, Error},
-    ShmBackend,
-};
+use omni_connector_shm::ShmBackend;
 use std::collections::HashSet;
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub mod producer;
 mod progress;
+pub mod transport;
+
+use transport::{monotonic, Error, Links, Transport};
 
 pub type Id = (u64, u64);
 pub type Outcome = &'static str;
@@ -69,7 +69,7 @@ impl Request {
 // Both the standalone binding and the native encoder share the same
 // progress loop. Wrapping an encoder Vec in Arc<[u8]> would copy the frame.
 #[derive(Clone)]
-enum SendBytes {
+pub enum SendBytes {
     Shared(Arc<[u8]>),
     Owned(Arc<Vec<u8>>),
 }
@@ -260,7 +260,8 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    backend: Weak<ShmBackend>,
+    backend: Weak<Links>,
+    interrupt_target: RwLock<Option<Arc<dyn Transport>>>,
     send_slots: usize,
     recv_slots: usize,
 }
@@ -292,9 +293,37 @@ impl Shared {
 
     fn interrupt(&self) {
         self.signal();
-        if let Some(backend) = self.backend.upgrade() {
-            backend.interrupt_wait();
+        // An interrupt can run under the producer's registry lock. Never
+        // wait for another interrupt or risk dropping the last provider
+        // reference (and running SDK shutdown) in this caller.
+        // Only receiver registration and retirement take the write side.
+        // A second interrupt must advance the generation even if the
+        // previous interrupt has signalled but has not returned yet.
+        if let Ok(slot) = self.interrupt_target.try_read() {
+            if let Some(backend) = &*slot {
+                backend.interrupt();
+            }
         }
+    }
+
+    fn watch(&self, receiver: &Arc<dyn Transport>) -> Watch<'_> {
+        *self.interrupt_target.write().unwrap() = Some(Arc::clone(receiver));
+        Watch(self)
+    }
+}
+
+struct Watch<'a>(&'a Shared);
+
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        let mut slot = self
+            .0
+            .interrupt_target
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let provider = slot.take();
+        drop(slot);
+        drop(provider);
     }
 }
 
@@ -305,11 +334,15 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(backend: ShmBackend, send_slots: usize, recv_slots: usize) -> io::Result<Self> {
-        Self::start(backend, send_slots, recv_slots, &progress::WORKERS)
+        Self::with_links(backend.into(), send_slots, recv_slots)
+    }
+
+    pub fn with_links(links: Links, send_slots: usize, recv_slots: usize) -> io::Result<Self> {
+        Self::start(links, send_slots, recv_slots, &progress::WORKERS)
     }
 
     fn start(
-        backend: ShmBackend,
+        backend: impl Into<Links>,
         send_slots: usize,
         recv_slots: usize,
         workers: &[progress::Worker],
@@ -317,7 +350,7 @@ impl Runtime {
         if send_slots == 0 || recv_slots == 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let backend = Arc::new(backend);
+        let backend = Arc::new(backend.into());
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 fence_limit: send_slots.saturating_add(recv_slots),
@@ -325,6 +358,7 @@ impl Runtime {
             }),
             changed: Condvar::new(),
             backend: Arc::downgrade(&backend),
+            interrupt_target: RwLock::default(),
             send_slots,
             recv_slots,
         });
@@ -452,13 +486,14 @@ impl Runtime {
             return "full";
         }
         s.sequence = req.op.1;
+        let outcome = (now() >= req.deadline).then_some("expired");
         s.receives.push(ReceiveEntry {
             req,
             size,
             running: false,
             observed: false,
             acked: false,
-            outcome: None,
+            outcome,
             bytes: None,
             detail: None,
         });
@@ -586,6 +621,7 @@ impl Runtime {
             .backend
             .upgrade()
             .ok_or(io::ErrorKind::NotConnected)?
+            .send
             .cleanup_generation(stream, generation)
     }
 
@@ -671,7 +707,7 @@ mod tests {
         );
     }
 
-    fn stalled(owner: &Shared, _: &ShmBackend) {
+    fn stalled(owner: &Shared, _: &Links) {
         let mut state = owner.lock();
         while state.sends.is_empty() && !state.stopped {
             state = owner.wait(state, None);

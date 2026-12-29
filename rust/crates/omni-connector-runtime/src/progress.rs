@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 use super::*;
+use crate::transport::{Claim, PendingClaim};
+use std::collections::HashMap;
+use std::task::Poll;
 
-pub(super) type Worker = (&'static str, fn(&Shared, &ShmBackend));
+pub(super) type Worker = (&'static str, fn(&Shared, &Links));
 pub const WORKERS: [Worker; 3] = [
     ("omni-send", sender),
     ("omni-recv", receiver),
     ("omni-timer", timer),
 ];
 
-pub(super) fn timer(owner: &Shared, _: &ShmBackend) {
+pub(super) fn timer(owner: &Shared, _: &Links) {
     let mut s = owner.lock();
     loop {
         if s.settle(now()) {
@@ -74,7 +77,8 @@ impl State {
     }
 }
 
-fn sender(owner: &Shared, backend: &ShmBackend) {
+fn sender(owner: &Shared, links: &Links) {
+    let backend = &links.send;
     loop {
         let mut s = owner.lock();
         let (req, stage, payload, token) = loop {
@@ -114,15 +118,21 @@ fn sender(owner: &Shared, backend: &ShmBackend) {
             // Only receive credit releases need a bridge event.
             owner.signal();
         };
-        let result = backend.publish_recorded(
-            stage,
-            &req.key,
-            payload.as_ref(),
-            Some(req.deadline),
-            Some((&req.stream, req.op.0)),
-            || finish(Publication::Published, None),
-        );
-        if let Err(error) = result {
+        let mut committed = false;
+        let result = backend.publish(&req, stage, &payload, &mut || {
+            if !committed {
+                committed = true;
+                finish(Publication::Published, None);
+            }
+        });
+        if !committed {
+            // An adapter returning success without a publication point
+            // may have made data visible. Retrying could duplicate it.
+            let error = result.err().unwrap_or_else(|| {
+                Error::Unknown(io::Error::other(
+                    "provider returned without recording publication",
+                ))
+            });
             let evidence = match error {
                 Error::Retryable(_) | Error::Miss => Publication::RetryableUnpublished,
                 Error::Unknown(_) | Error::Consumed(_) => Publication::Unknown,
@@ -135,17 +145,27 @@ fn sender(owner: &Shared, backend: &ShmBackend) {
     }
 }
 
-fn receiver(owner: &Shared, backend: &ShmBackend) {
+struct Pending {
+    token: Box<dyn PendingClaim>,
+    abandoned: bool,
+}
+
+fn receiver(owner: &Shared, links: &Links) {
+    let backend = &links.recv;
+    let _watch = owner.watch(backend);
+    // Only this worker owns tokens. Neither polling nor abandoning a
+    // token may hold the ordering mutex or repeat a physical claim.
+    let mut pending: HashMap<Id, Pending> = HashMap::new();
     loop {
-        let generation = backend.get_wakeup_generation();
+        let generation = backend.wake_generation();
         let mut s = owner.lock();
-        if s.stopped {
+        if s.stopped && pending.is_empty() {
             return;
         }
         let work: Vec<_> = s
             .receives
             .iter()
-            .filter(|r| r.outcome.is_none())
+            .filter(|r| r.running || (!s.stopped && r.outcome.is_none()))
             .map(|r| r.req.op)
             .collect();
         if work.is_empty() {
@@ -155,28 +175,67 @@ fn receiver(owner: &Shared, backend: &ShmBackend) {
         drop(s);
         for op in work {
             s = owner.lock();
-            if s.stopped {
+            let stopped = s.stopped;
+            if stopped && pending.is_empty() {
                 return;
             }
             let Some(r) = s
                 .receives
                 .iter_mut()
-                .find(|r| r.req.op == op && r.outcome.is_none())
+                .find(|r| r.req.op == op && (r.running || (!stopped && r.outcome.is_none())))
             else {
                 drop(s);
                 continue;
             };
-            r.running = true;
-            let (req, size) = (r.req.clone(), r.size);
-            drop(s);
-            let result = backend.claim(&req.key, size, Some(req.deadline));
+            let result = if r.running {
+                let abandon = r.outcome.is_some() || now() >= r.req.deadline;
+                drop(s);
+                let job = pending.get_mut(&op).expect("missing in-flight claim");
+                if abandon && !job.abandoned {
+                    job.abandoned = true;
+                    job.token.abandon();
+                }
+                match job.token.poll() {
+                    Poll::Pending => continue,
+                    Poll::Ready(result) => {
+                        pending.remove(&op);
+                        result
+                    }
+                }
+            } else {
+                // The scan or a previous miss may have consumed the
+                // budget before the timer next acquires this mutex.
+                if now() >= r.req.deadline {
+                    r.outcome = Some("expired");
+                    owner.signal();
+                    drop(s);
+                    continue;
+                }
+                r.running = true;
+                let (req, size) = (r.req.clone(), r.size);
+                drop(s);
+                match backend.start_claim(&req, size) {
+                    Ok(Claim::Pending(token)) => {
+                        pending.insert(
+                            op,
+                            Pending {
+                                token,
+                                abandoned: false,
+                            },
+                        );
+                        continue;
+                    }
+                    Ok(Claim::Ready(bytes)) => Ok(bytes),
+                    Err(error) => Err(error),
+                }
+            };
             s = owner.lock();
             let index = s
                 .receives
                 .iter()
                 .position(|r| r.req.op == op)
                 .expect("retained physical credit");
-            let late = now() >= req.deadline;
+            let late = now() >= s.receives[index].req.deadline;
             if (s.receives[index].outcome.is_some() || late)
                 && matches!(&result, Ok(_) | Err(Error::Consumed(_)))
             {
@@ -232,7 +291,11 @@ fn receiver(owner: &Shared, backend: &ShmBackend) {
                 backend.wait_for_change(generation, poll);
             }
             None => {
-                thread::sleep(poll);
+                let s = owner.lock();
+                if s.stopped && pending.is_empty() {
+                    return;
+                }
+                drop(owner.wait(s, Some(now() + poll)));
             }
         }
     }
