@@ -5,6 +5,12 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[features]
+control-zmq = ["dep:zmq", "dep:rmp", "dep:getrandom"]
+
 [dependencies]
+getrandom = { version = "0.4", optional = true }
+rmp = { version = "0.8", optional = true }
+zmq = { version = "0.10", optional = true }
 omni-connector-core = { path = "../omni-connector-core" }
 omni-connector-shm = { path = "../omni-connector-shm" }
