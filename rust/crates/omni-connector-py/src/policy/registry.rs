@@ -211,7 +211,34 @@ static COSY_INPUT: Input = Input::new(
     audio::samples::cosy_input,
 );
 
+static GLM_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.glm_tts.ar_to_dit",
+    audio::samples::glm_input,
+);
+static MING_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ming_tts.llm2audio_vae",
+    audio::samples::ming_input,
+);
+
 const EDGES: &[Edge] = &[
+    engine_prompt("glm_tts", "glm_tts_dit", &GLM_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.glm_tts.ar_to_dit_async_chunk",
+        audio::samples::glm_stream,
+        "glm_tts",
+        "glm_tts_dit",
+        None,
+    ),
+    engine_prompt("llm", "audio_vae", &MING_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.ming_tts.llm2audio_vae_async_chunk",
+        audio::samples::ming_stream,
+        "llm",
+        "audio_vae",
+        None,
+    ),
     codec(
         Mode::Full,
         "vllm_omni.model_executor.stage_input_processors.cosyvoice3.text2flow_full_payload",
