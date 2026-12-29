@@ -23,6 +23,7 @@ pub(super) struct Chunk {
     pub(super) update: Option<Py<PyAny>>,
     pub(super) consumable: bool,
     pub(super) finished: bool,
+    pub(super) skip: bool,
     pub(super) segment: bool,
 }
 
@@ -180,6 +181,7 @@ impl Schema {
             update,
             consumable,
             finished: boundary.finished,
+            skip: boundary.skip,
             segment: boundary.segment,
         }))
     }
@@ -315,21 +317,30 @@ impl Schema {
 /// Copy mutable containers, never tensor storage. Rows already handed to the
 /// model belong to its intermediate buffer and must not be played a second time.
 pub(super) fn retain(data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
-    fn snapshot<'py>(data: &Bound<'py, PyDict>, parent: &str) -> PyResult<Bound<'py, PyDict>> {
+    fn snapshot<'py>(
+        data: &Bound<'py, PyDict>,
+        parent: &str,
+        depth: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let copy = PyDict::new(data.py());
         for (key, value) in data {
             let name = key.extract::<&str>().unwrap_or("");
-            if matches!(
-                (parent, name),
-                (
-                    "embed",
-                    "decode" | "decode_projection_keys" | "decode_token_start" | "decode_token_end"
-                ) | ("hidden_states" | "ids", "output")
-            ) {
+            if depth == 1
+                && matches!(
+                    (parent, name),
+                    (
+                        "embed",
+                        "decode"
+                            | "decode_projection_keys"
+                            | "decode_token_start"
+                            | "decode_token_end"
+                    ) | ("hidden_states" | "ids", "output")
+                )
+            {
                 continue;
             }
             if let Ok(nested) = value.cast::<PyDict>() {
-                let child = snapshot(nested, name)?;
+                let child = snapshot(nested, name, depth + 1)?;
                 copy.set_item(key, child)?;
             } else if let Ok(list) = value.cast::<PyList>() {
                 copy.set_item(key, list.get_slice(0, list.len()))?;
@@ -339,5 +350,5 @@ pub(super) fn retain(data: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
         }
         Ok(copy)
     }
-    Ok(snapshot(data, "")?.unbind())
+    Ok(snapshot(data, "", 0)?.unbind())
 }

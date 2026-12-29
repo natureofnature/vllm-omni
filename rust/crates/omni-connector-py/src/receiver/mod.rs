@@ -17,6 +17,9 @@ use std::mem;
 
 use payload::Schema;
 
+pub(crate) const CREDIT_LIMIT: &str =
+    "Rust receive credits exhausted; raise rust_recv_slots for all pending streams";
+
 type Requests = HashSet<String>;
 type Metadata = HashMap<String, Py<PyAny>>;
 type Failures = HashMap<String, (i64, String)>;
@@ -27,7 +30,7 @@ enum Phase {
     Listening,
     Paused,
     StagedFull,
-    Finished,
+    Finished { skip: bool },
     Failed,
     Withdrawn,
 }
@@ -101,7 +104,66 @@ impl Receiver {
         self.failures.remove(req);
     }
 
-    fn fail(&mut self, req: &str, reason: &str) {
+    /// A scheduler may retire a skip marker without ever granting a model
+    /// slot. Plain EOF without a prompt is meaningful only for chunk streams.
+    pub(crate) fn terminal(&self, req: &str) -> Option<(i64, bool)> {
+        let r = self.registrations.get(req)?;
+        match r.phase {
+            Phase::Finished { skip } if skip || self.streaming => Some((r.client, skip)),
+            _ => None,
+        }
+    }
+
+    /// Retain Python values that may be replaced during a guarded transition.
+    /// The endpoint drops these references only after unlocking the receiver.
+    pub(crate) fn protect(&self, py: Python<'_>, req: &str, held: &mut Vec<Py<PyAny>>) {
+        if let Some(p) = self.registrations.get(req).and_then(|r| r.payload.as_ref()) {
+            held.push(p.clone_ref(py).into_any());
+        }
+        if let Some(update) = self.metadata.get(req) {
+            held.push(update.clone_ref(py));
+        }
+    }
+
+    pub(crate) fn protect_all(&self, py: Python<'_>, held: &mut Vec<Py<PyAny>>) {
+        for req in self.registrations.keys() {
+            self.protect(py, req, held);
+        }
+    }
+
+    pub(crate) fn protect_staged(&self, py: Python<'_>, held: &mut Vec<Py<PyAny>>) {
+        for req in &self.staged {
+            self.protect(py, req, held);
+        }
+    }
+
+    pub(crate) fn protect_claim(&self, py: Python<'_>, op: Id, held: &mut Vec<Py<PyAny>>) {
+        if let Some(req) = self.operations.get(&op) {
+            self.protect(py, req, held);
+        }
+    }
+
+    pub(crate) fn discard_all(&mut self) {
+        self.registrations.clear();
+        self.operations.clear();
+        self.staged.clear();
+        self.waiting.clear();
+        self.drain();
+    }
+
+    pub(crate) fn credit_count(&self) -> usize {
+        self.operations.len()
+    }
+
+    pub(crate) fn failure_count(&self) -> usize {
+        self.failures.len()
+    }
+
+    pub(crate) fn failed(&self, req: &str) -> bool {
+        self.failures.contains_key(req)
+    }
+
+    pub(crate) fn fail(&mut self, req: &str, reason: &str) {
         let r = self.registrations.get_mut(req).unwrap();
         match r.phase {
             Phase::Listening | Phase::Paused => {}
@@ -159,7 +221,7 @@ impl Receiver {
                 self.ready.insert(req.to_owned());
             }
             if chunk.finished {
-                r.phase = Phase::Finished;
+                r.phase = Phase::Finished { skip: chunk.skip };
                 self.finished.insert(req.to_owned());
             } else if chunk.segment {
                 r.phase = Phase::Paused;
@@ -287,10 +349,8 @@ impl Receiver {
             // An indefinite stream may never produce a space notification.
             // Waiting here would strand a newly registered request forever.
             "full" => {
-                let reason =
-                    "Rust receive credits exhausted; raise rust_recv_slots for all pending streams";
-                self.fail(req, reason);
-                return Err(PyRuntimeError::new_err(reason));
+                self.fail(req, CREDIT_LIMIT);
+                return Err(PyRuntimeError::new_err(CREDIT_LIMIT));
             }
             other => {
                 self.fail(req, &format!("Rust receive rejected: {other}"));
@@ -427,13 +487,18 @@ impl Receiver {
         let results = PyDict::new(py);
         let mut updates = Metadata::new();
         let mut invalid = Vec::new();
+        let mut skipped = Requests::new();
         for req in &self.staged {
             let data = self.registrations[req].payload.as_ref().unwrap().bind(py);
             match self.schema.full_metadata(data) {
-                Ok(Some(update)) => {
-                    updates.insert(req.clone(), update);
+                Ok((update, skip)) => {
+                    if let Some(update) = update {
+                        updates.insert(req.clone(), update);
+                    }
+                    if skip {
+                        skipped.insert(req.clone());
+                    }
                 }
-                Ok(None) => {}
                 Err(error) => {
                     // A malformed claimed input cannot be fetched again. Fail
                     // just its owner and commit the rest of this model step.
@@ -450,7 +515,9 @@ impl Receiver {
         self.metadata.extend(updates);
         for req in self.staged.drain() {
             let r = self.registrations.get_mut(&req).unwrap();
-            r.phase = Phase::Finished;
+            r.phase = Phase::Finished {
+                skip: skipped.contains(&req),
+            };
             r.handoff = Handoff::Consumable;
             self.stage_recv.insert(req);
         }

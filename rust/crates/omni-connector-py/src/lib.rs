@@ -105,6 +105,7 @@ fn claim_batch(
 }
 
 mod codec;
+mod endpoint;
 mod qwen3;
 mod receiver;
 mod runtime;
@@ -117,6 +118,7 @@ fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<runtime::Runtime>()?;
     qwen3::register(module)?;
     module.add_class::<receiver::Receiver>()?;
+    module.add_class::<endpoint::Endpoint>()?;
     module.add_function(wrap_pyfunction!(publish_batch, module)?)?;
     module.add_function(wrap_pyfunction!(claim_batch, module)?)?;
     Ok(())

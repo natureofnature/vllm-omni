@@ -13,7 +13,7 @@ pub(super) struct Boundary {
     pub(super) finished: bool,
     pub(super) segment: bool,
     replace: bool,
-    skip: bool,
+    pub(super) skip: bool,
 }
 
 impl Boundary {
@@ -138,8 +138,15 @@ fn perf_chunk(meta: &Bound<'_, PyDict>) -> PyResult<Option<(i64, i64)>> {
 }
 
 impl Schema {
-    pub(super) fn full_metadata(&self, data: &Bound<'_, PyDict>) -> PyResult<Option<Py<PyAny>>> {
-        self.metadata(data, None, &Boundary::read(self, data, false)?, true, true)
+    pub(super) fn full_metadata(
+        &self,
+        data: &Bound<'_, PyDict>,
+    ) -> PyResult<(Option<Py<PyAny>>, bool)> {
+        let boundary = Boundary::read(self, data, false)?;
+        Ok((
+            self.metadata(data, None, &boundary, true, true)?,
+            boundary.skip,
+        ))
     }
 
     pub(super) fn metadata(

@@ -89,7 +89,7 @@ fn sender(owner: &Shared, backend: &ShmBackend) {
             if let Some(index) = selected {
                 let t = &mut s.sends[index];
                 let attempt = t.decision.start(time).expect("ready FIFO head");
-                break (t.req.clone(), t.stage, Arc::clone(&t.bytes), attempt);
+                break (t.req.clone(), t.stage, t.bytes.clone(), attempt);
             }
             s = owner.wait(s, next);
         };
@@ -117,7 +117,7 @@ fn sender(owner: &Shared, backend: &ShmBackend) {
         let result = backend.publish_recorded(
             stage,
             &req.key,
-            &payload,
+            payload.as_ref(),
             Some(req.deadline),
             Some((&req.stream, req.op.0)),
             || finish(Publication::Published, None),

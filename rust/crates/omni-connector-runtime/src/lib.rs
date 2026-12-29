@@ -65,10 +65,27 @@ impl Request {
     }
 }
 
+// Both the standalone binding and the native encoder share the same
+// progress loop. Wrapping an encoder Vec in Arc<[u8]> would copy the frame.
+#[derive(Clone)]
+enum SendBytes {
+    Shared(Arc<[u8]>),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl AsRef<[u8]> for SendBytes {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
 struct SendEntry {
     req: Request,
     stage: u32,
-    bytes: Arc<[u8]>,
+    bytes: SendBytes,
     decision: SendOperation,
     cleanup_after_publish: bool,
     retry_at: Duration,
@@ -357,6 +374,26 @@ impl Runtime {
         bytes: Arc<[u8]>,
         attempts: NonZeroU32,
     ) -> Outcome {
+        self.admit_send(req, stage, SendBytes::Shared(bytes), attempts)
+    }
+
+    pub fn try_send_owned(
+        &self,
+        req: Request,
+        stage: u32,
+        bytes: Arc<Vec<u8>>,
+        attempts: NonZeroU32,
+    ) -> Outcome {
+        self.admit_send(req, stage, SendBytes::Owned(bytes), attempts)
+    }
+
+    fn admit_send(
+        &self,
+        req: Request,
+        stage: u32,
+        bytes: SendBytes,
+        attempts: NonZeroU32,
+    ) -> Outcome {
         let mut s = self.shared.lock();
         let result = s.check(&req);
         if result != "accepted" {
@@ -608,6 +645,16 @@ mod tests {
         let scope = format!("runtime-test-{label}-{}", std::process::id());
         let backend = ShmBackend::new(&scope, 0, true, false).unwrap();
         Runtime::start(backend, 1, 1, &[worker, ("timer", progress::timer)]).unwrap()
+    }
+
+    #[test]
+    fn encoded_frames_share_the_original_storage_through_dispatch() {
+        let bytes = vec![1, 2, 3];
+        let ptr = bytes.as_ptr();
+        let owned = SendBytes::Owned(Arc::new(bytes));
+        let shared = SendBytes::Shared(Arc::from([1, 2, 3]));
+        assert_eq!(owned.clone().as_ref().as_ptr(), ptr);
+        assert_eq!(owned.as_ref(), shared.as_ref());
     }
 
     fn submit(rt: &Runtime) {
