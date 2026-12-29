@@ -637,6 +637,7 @@ def test_external_diffusion_kv_service_keeps_payload_owner(native, monkeypatch):
 @pytest.mark.parametrize("use_native", [True, False])
 def test_h3_omitted_conditioning_never_attests_old_prompt_as_receipt(stage, monkeypatch, use_native):
     from vllm_omni.model_executor.stage_input_processors.minimax_h3 import encoder2diffusion
+    from vllm_omni.worker.rust_full import resolve_input_processor
 
     tx = stage(0)
     rx = stage(1, inputs=("encoder_output",))
@@ -648,7 +649,13 @@ def test_h3_omitted_conditioning_never_attests_old_prompt_as_receipt(stage, monk
     source = SimpleNamespace(request_id="external", finished=True, outputs=[completion])
     if not use_native:
         monkeypatch.delenv(ENV)
-    transformed = encoder2diffusion([source], original)
+    processor = (
+        resolve_input_processor(encoder2diffusion.__module__ + ".encoder2diffusion")
+        if use_native
+        else encoder2diffusion
+    )
+    transformed = processor([source], original)
+    assert isinstance(transformed, dict)
     assert original["additional_information"]["encoder_output"] == "old"
     if not use_native:
         assert transformed["additional_information"]["encoder_output"] == "old"
@@ -1153,8 +1160,11 @@ def test_wan_receipt_crosses_engine_and_stage_ipc(stage, native, monkeypatch, in
     from vllm_omni.engine.stage_pool import StagePool
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.wan2_2.pipeline import WAN2_2_EG_PIPELINE, WAN2_2_EGD_PIPELINE
-    from vllm_omni.model_executor.stage_input_processors.diffusion_disagg import diffusion_stage_handoff
+    from vllm_omni.worker.rust_full import resolve_input_processor
 
+    diffusion_stage_handoff = resolve_input_processor(
+        "vllm_omni.model_executor.stage_input_processors.diffusion_disagg.diffusion_stage_handoff"
+    )
     spec = WAN2_2_EG_PIPELINE if mode == "eg" else WAN2_2_EGD_PIPELINE
     transfer = _wan_transfer(native, monkeypatch, mode) if delivery == "nixl" else None
     owners = []

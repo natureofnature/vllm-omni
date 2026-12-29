@@ -247,6 +247,47 @@ static MUSIC3_INPUT: Input = Input::new(
     audio::music3_input,
 );
 
+static H3_ENCODER: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minimax_h3.encoder2diffusion",
+    diffusion::encoder,
+);
+static H3_DECODER: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minimax_h3.diffusion2decoder",
+    diffusion::decoder,
+);
+static DIFFUSION_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.diffusion_disagg.diffusion_stage_handoff",
+    diffusion::wan,
+);
+const DIT: Role = ("dit", "diffusion");
+const TEXT_ENCODER: Role = ("text_encode", "diffusion");
+const DENOISE: Role = ("denoise", "diffusion");
+
+// These prompts travel through the engine. Any explicit worker
+// publication is owned by the diffusion stage's synchronous session.
+const fn diffusion_prompt(
+    from: Role,
+    to: Role,
+    input: &'static Input,
+    can_start: bool,
+    can_end: bool,
+) -> Edge {
+    Edge {
+        from,
+        to,
+        mode: Mode::Full,
+        can_start,
+        can_end,
+        carrier: Carrier::Engine {
+            input,
+            context: Context::Stateless,
+            target_mode: Mode::Full,
+            distance: 1,
+            multimodal: false,
+        },
+    }
+}
+
 static EDGES: &[Edge] = &[
     engine_prompt("minimax_music3_ar", "minimax_music3_acoustic", &MUSIC3_INPUT),
     codec(
@@ -601,6 +642,22 @@ static EDGES: &[Edge] = &[
         }),
     },
     engine_prompt("higgs_audio_v2", "code2wav", &HIGGS_V2_INPUT),
+    Edge {
+        from: ("encoder","ar"),
+        to: DIT,
+        mode: Mode::Full,
+        can_start: true,
+        can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.minimax_h3.encoder2diffusion_full_payload",
+            construct: diffusion::builder,
+            input: Some(&H3_ENCODER),
+        }),
+    },
+    diffusion_prompt(DIT, ("vae_decode", "diffusion"), &H3_DECODER, false, true),
+    diffusion_prompt(TEXT_ENCODER, DIT, &DIFFUSION_INPUT, true, true),
+    diffusion_prompt(TEXT_ENCODER, DENOISE, &DIFFUSION_INPUT, true, false),
+    diffusion_prompt(DENOISE, ("decode", "diffusion"), &DIFFUSION_INPUT, false, true),
 ];
 
 #[pyfunction]
@@ -858,7 +915,9 @@ impl StageRoute {
         let engine_source = processor.is_none()
             && stage != u32::MAX
             && has_downstream_stages == Some(true)
-            && requires_full_payload_input == Some(false)
+            // The H3 decoder follows a DiT with a worker-received encoder
+            // payload. A Wan terminal DiT cannot become an H3 source.
+            && requires_full_payload_input == Some(role == DIT)
             && EDGES
                 .iter()
                 .filter(engine_link)

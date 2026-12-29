@@ -174,7 +174,7 @@ class NativeInputProcessor:
         prompt: Any = None,
         requires_multimodal_data: bool = False,
         streaming_context: Any = None,
-    ) -> list[Any]:
+    ) -> list[Any] | dict[str, Any] | None:
         streaming = bool(getattr(streaming_context, "enabled", False))
         if self.engine_only:
             # A full engine input is entirely local to this invocation. Never

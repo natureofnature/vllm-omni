@@ -5,6 +5,7 @@
 //! materialization. No connector calls or request-lifecycle policy live here.
 
 use super::*;
+pub(super) use crate::policy::ops::{group, unflatten};
 use pyo3::types::PySlice;
 use std::collections::HashSet;
 
@@ -35,38 +36,6 @@ fn flatten<'py>(output: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
         flat.set_item(key, value)?;
     }
     Ok(flat)
-}
-
-pub(super) fn group<'py>(parent: &Bound<'py, PyDict>, name: &str) -> PyResult<Bound<'py, PyDict>> {
-    if let Some(value) = parent.get_item(name)? {
-        return Ok(value.cast_into::<PyDict>()?);
-    }
-    let sub = PyDict::new(parent.py());
-    parent.set_item(name, &sub)?;
-    Ok(sub)
-}
-
-pub(super) fn unflatten<'py>(flat: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
-    let result = PyDict::new(flat.py());
-    for (key, value) in flat.iter() {
-        let name = key.extract::<String>()?;
-        let Some((kind, field)) = name.split_once('.') else {
-            result.set_item(key, value)?;
-            continue;
-        };
-        let sub = group(&result, kind)?;
-        if kind == "hidden_states" {
-            if let Some(layer) = field.strip_prefix("layer_") {
-                let layer = layer
-                    .parse::<i64>()
-                    .map_err(|_| PyValueError::new_err("bad hidden layer index"))?;
-                group(&sub, "layers")?.set_item(layer, value)?;
-                continue;
-            }
-        }
-        sub.set_item(field, value)?;
-    }
-    Ok(result)
 }
 
 enum Data {

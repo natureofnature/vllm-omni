@@ -5,6 +5,7 @@
 //! Policies receive snapshots, never transport handles or scheduler locks.
 
 mod audio;
+mod diffusion;
 mod omni;
 pub(crate) mod ops;
 mod registry;
@@ -96,6 +97,11 @@ trait StagePolicy: Send + Sync {
 }
 
 trait InputTransform: Send + Sync {
+    // Single-prompt adapters use None until their only source finishes.
+    fn single_result(&self) -> bool {
+        false
+    }
+
     fn transform<'py>(
         &mut self,
         sources: &Bound<'py, PyAny>,
@@ -343,7 +349,7 @@ impl InputPolicy {
         streaming: bool,
         new_prompt_len_snapshot: Option<usize>,
         requires_multimodal_data: bool,
-    ) -> PyResult<Bound<'py, PyList>> {
+    ) -> PyResult<Bound<'py, PyAny>> {
         self.hook.count();
         let result = match self.context {
             Some(registry::Context::Stateless)
@@ -357,6 +363,18 @@ impl InputPolicy {
                 .policy
                 .transform(source_outputs, prompt, streaming, new_prompt_len_snapshot),
         };
+        let result = result.and_then(|rows| {
+            if !self.policy.single_result() {
+                return Ok(rows.into_any());
+            }
+            match rows.len() {
+                0 => Ok(rows.py().None().into_bound(rows.py())),
+                1 => rows.get_item(0),
+                _ => Err(PyValueError::new_err(
+                    "single-input adapter returned multiple prompts",
+                )),
+            }
+        });
         if self.context.is_some() {
             self.hook.record(result.is_ok());
         }

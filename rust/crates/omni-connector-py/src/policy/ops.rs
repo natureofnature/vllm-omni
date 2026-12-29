@@ -109,6 +109,61 @@ pub(crate) fn parse_ramp(value: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
     (ramp.len() >= 2 && !ramp.contains(&0)).then_some(ramp)
 }
 
+pub(crate) fn group<'py>(parent: &Bound<'py, PyDict>, name: &str) -> PyResult<Bound<'py, PyDict>> {
+    if let Some(value) = parent.get_item(name)? {
+        return Ok(value.cast_into::<PyDict>()?);
+    }
+    let sub = PyDict::new(parent.py());
+    parent.set_item(name, &sub)?;
+    Ok(sub)
+}
+
+/// Fold dotted fields in insertion order, as in data_entry_keys.unflatten_payload.
+/// Later parent assignments replace earlier descendants. Own each mutable
+/// dictionary before a subsequent dotted assignment can modify it.
+pub(crate) fn unflatten<'py>(flat: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new(flat.py());
+    for (key, value) in flat.iter() {
+        let name = key.extract::<String>()?;
+        let Some((kind, field)) = name.split_once('.') else {
+            if let Ok(section) = value.cast::<PyDict>() {
+                let owned = section.copy()?;
+                if name == "hidden_states" {
+                    if let Some(layers) = owned.get_item("layers")? {
+                        if let Ok(mapping) = layers.cast::<PyDict>() {
+                            owned.set_item("layers", mapping.copy()?)?;
+                        }
+                    }
+                }
+                result.set_item(key, owned)?;
+            } else {
+                result.set_item(key, value)?;
+            }
+            continue;
+        };
+        let sub = group(&result, kind)?;
+        if kind == "hidden_states" {
+            if field == "layers" {
+                // A subsequent layer_N assignment writes into this mapping.
+                // The dotted representation can carry a borrowed dict too.
+                if let Ok(mapping) = value.cast::<PyDict>() {
+                    sub.set_item(field, mapping.copy()?)?;
+                    continue;
+                }
+            }
+            if let Some(layer) = field.strip_prefix("layer_") {
+                let layer = layer
+                    .parse::<i64>()
+                    .map_err(|_| PyValueError::new_err("bad hidden layer index"))?;
+                group(&sub, "layers")?.set_item(layer, value)?;
+                continue;
+            }
+        }
+        sub.set_item(field, value)?;
+    }
+    Ok(result)
+}
+
 pub(crate) fn field<'py>(
     data: &Bound<'py, PyAny>,
     section: &str,

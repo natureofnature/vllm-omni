@@ -10,7 +10,6 @@ from typing import Any
 
 from vllm_omni.data_entry_keys import OmniPayloadStruct, to_dict, unflatten_payload
 from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS
-from vllm_omni.distributed.omni_connectors.native_kv import native_kv_requested
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -265,11 +264,6 @@ def encoder2diffusion(
         additional_information["meta"] = meta
     else:
         additional_information.pop("meta", None)
-    if native_kv_requested():
-        # A missing completion payload means the encoder published on
-        # the implicit wire. Old prompt fields are not inline receipts.
-        diffusion_prompt.pop("encoder_output", None)
-        additional_information.pop("encoder_output", None)
     if conditioning is not None:
         additional_information["encoder_output"] = conditioning.to_omni_payload()
     diffusion_prompt["additional_information"] = additional_information
