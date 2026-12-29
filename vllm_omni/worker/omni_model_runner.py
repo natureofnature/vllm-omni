@@ -339,7 +339,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if not rust_full_enabled() and os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1":
             from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
 
-            self._omni_connector_probe = WorkerTripwires(strict=False)
+            self._omni_connector_probe = WorkerTripwires(
+                strict=False, processor=getattr(self.model_config, "custom_process_next_stage_input_func", None)
+            )
         try:
             if rust_full_enabled():
                 self._omni_data_plane = RustFullDataPlane(self.vllm_config, self.model_config)

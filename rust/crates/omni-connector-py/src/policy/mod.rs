@@ -4,6 +4,7 @@
 //! Model-specific transformations. A single producer owns each stage policy.
 //! Policies receive snapshots, never transport handles or scheduler locks.
 
+mod audio;
 mod omni;
 pub(crate) mod ops;
 mod registry;

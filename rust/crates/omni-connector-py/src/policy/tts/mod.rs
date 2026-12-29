@@ -38,33 +38,6 @@ pub(super) fn input() -> Box<dyn InputTransform> {
     Box::new(full::Placeholder)
 }
 
-fn field<'py>(data: &Bound<'py, PyAny>, section: &str, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    let flat = get(data, &format!("{section}.{key}"))?;
-    if !flat.is_none() {
-        return Ok(flat);
-    }
-    get(&get(data, section)?, key)
-}
-
-fn packet<'py>(
-    audio: Bound<'py, PyAny>,
-    meta: &Bound<'py, PyDict>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let codes = PyDict::new(audio.py());
-    let payload = PyDict::new(audio.py());
-    codes.set_item("audio", audio)?;
-    payload.set_item("codes", codes)?;
-    payload.set_item("meta", meta)?;
-    Ok(payload)
-}
-
-fn long_tensor<'py>(torch: Torch<'_, 'py>, op: &str, length: usize) -> PyResult<Bound<'py, PyAny>> {
-    let options = PyDict::new(torch.0.py());
-    options.set_item("device", "cpu")?;
-    options.set_item("dtype", torch.0.getattr("long")?)?;
-    torch.0.call_method(op, (length,), Some(&options))
-}
-
 /// Reference codes can be flattened or a time-major [frames, quantizers]
 /// tensor. A malformed flat reference must not change the decoder trim.
 fn reference<'py>(

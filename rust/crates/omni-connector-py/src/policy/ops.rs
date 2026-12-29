@@ -108,3 +108,38 @@ pub(crate) fn parse_ramp(value: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
     };
     (ramp.len() >= 2 && !ramp.contains(&0)).then_some(ramp)
 }
+
+pub(crate) fn field<'py>(
+    data: &Bound<'py, PyAny>,
+    section: &str,
+    key: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    let flat = get(data, &format!("{section}.{key}"))?;
+    if !flat.is_none() {
+        return Ok(flat);
+    }
+    get(&get(data, section)?, key)
+}
+
+pub(crate) fn packet<'py>(
+    audio: Bound<'py, PyAny>,
+    meta: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let codes = PyDict::new(audio.py());
+    let payload = PyDict::new(audio.py());
+    codes.set_item("audio", audio)?;
+    payload.set_item("codes", codes)?;
+    payload.set_item("meta", meta)?;
+    Ok(payload)
+}
+
+pub(crate) fn long_tensor<'py>(
+    torch: Torch<'_, 'py>,
+    op: &str,
+    length: usize,
+) -> PyResult<Bound<'py, PyAny>> {
+    let options = PyDict::new(torch.0.py());
+    options.set_item("device", "cpu")?;
+    options.set_item("dtype", torch.0.getattr("long")?)?;
+    torch.0.call_method(op, (length,), Some(&options))
+}

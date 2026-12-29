@@ -59,7 +59,48 @@ static TTS_INPUT: Input = Input {
     calls: AtomicU64::new(0),
 };
 
+// A codec link joins one AR source and its generation decoder. Its
+// synchronous form can also own the corresponding token-only input hook.
+const fn codec(
+    path: &'static str,
+    construct: Factory,
+    source: &'static str,
+    target: &'static str,
+    input: Option<&'static Input>,
+) -> Edge {
+    Edge {
+        path,
+        construct,
+        streaming: input.is_none(),
+        from: (source, "ar"),
+        to: (target, "generation"),
+        input,
+        can_start: true,
+        can_end: true,
+    }
+}
+
+static LIQUID_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_token_only",
+    construct: audio::liquid_input,
+    calls: AtomicU64::new(0),
+};
+
+static COVO_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_token_only",
+    construct: audio::covo_input,
+    calls: AtomicU64::new(0),
+};
+
 const EDGES: &[Edge] = &[
+    codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_async_chunk", audio::liquid, "lfm3_temporal", "lfm3_code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_full_payload", audio::liquid_full, "lfm3_temporal", "lfm3_code2wav", Some(&LIQUID_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_full_payload", audio::covo_full, "fused_thinker_talker", "code2wav", Some(&COVO_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.breeze_tts_2.talker2code2wav_async_chunk", audio::breeze, "breeze_tts_2", "breeze_tts_2_codec", None),
+    codec("vllm_omni.model_executor.stage_input_processors.audio8_tts.slow_ar_to_codec_decoder_async_chunk", audio::audio8, "audio8_tts_slow_ar", "audio8_tts_codec_decoder", None),
+    codec("vllm_omni.model_executor.stage_input_processors.fish_omni.fish_omni_to_dac_decoder_async_chunk", audio::fish_omni, "fish_omni", "dac_decoder", None),
+    codec("vllm_omni.model_executor.stage_input_processors.fish_speech.slow_ar_to_dac_decoder_async_chunk", audio::fish_speech, "fish_speech_slow_ar", "dac_decoder", None),
+    codec("vllm_omni.model_executor.stage_input_processors.voxtral_tts.generator2tokenizer_async_chunk", audio::voxtral, "audio_generation", "audio_tokenizer", None),
     Edge {
         path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_async_chunk",
         construct: tts::stream,

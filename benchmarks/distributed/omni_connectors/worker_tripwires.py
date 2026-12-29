@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Opt-in, untimed checks for a dedicated native connector worker process."""
 
+import importlib
 import inspect
 import sys
 from functools import wraps
@@ -11,7 +12,7 @@ from typing import Any
 class WorkerTripwires:
     """Install before the runner creates a plane, undo after both pumps stop."""
 
-    def __init__(self, strict: bool):
+    def __init__(self, strict: bool, *, processor: str | None = None):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
         from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerde
         from vllm_omni.model_executor.stage_input_processors import qwen3_omni, qwen3_tts
@@ -42,6 +43,15 @@ class WorkerTripwires:
                     "talker2code2wav_token_only",
                 ),
             )
+            if processor and processor.startswith("vllm_omni.model_executor.stage_input_processors."):
+                # Probe only the active model. Importing the entire registry
+                # here would pull optional model dependencies into all workers.
+                module, _, name = processor.rpartition(".")
+                if module not in (qwen3_omni.__name__, qwen3_tts.__name__):
+                    source = importlib.import_module(module)
+                    batch = name + "_batch"
+                    names = (name, batch) if hasattr(source, batch) else (name,)
+                    self._install(source, "python_builder", names)
             self._install(OmniSerde, "python_codec", ("serialize", "serialize_into", "deserialize"))
             self._install(SharedMemoryConnector, "python_publish", ("_put",))
             self._install(SharedMemoryConnector, "python_receive", ("get",))

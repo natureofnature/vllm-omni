@@ -310,7 +310,7 @@ class RustFullDataPlane:
             if os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1":
                 from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
 
-                self._probe = WorkerTripwires(strict=True)
+                self._probe = WorkerTripwires(strict=True, processor=self._route.processor)
             self._endpoint = native.Endpoint(
                 stage,
                 mode,
@@ -359,10 +359,7 @@ class RustFullDataPlane:
         producer = self._producer.stats()
         endpoint = self._endpoint.counters()
         outstanding = {
-            **{
-                key: producer[key]
-                for key in ("active", "queued", "reserved", "processing", "pending_commits", "withheld_full_payloads")
-            },
+            **{key: producer[key] for key in ("active", "queued", "reserved", "processing", "pending_commits")},
             "streams": endpoint["active"],
             "retiring": endpoint["retiring"],
             "deferred_releases": endpoint["deferred_releases"],
