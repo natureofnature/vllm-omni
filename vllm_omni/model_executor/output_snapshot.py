@@ -25,7 +25,16 @@ class RequestOutputSnapshot:
     client: list[dict[str, Any] | None] | None = None
 
 
-class PackedOutputSnapshot(dict):
+class _SnapshotMapping(dict):
+    producer_event: torch.cuda.Event | None = None
+
+    def record_producer_event(self, stream: torch.cuda.Stream) -> None:
+        """Publish readiness when a model produces on a separate CUDA stream."""
+        self.producer_event = torch.cuda.Event()
+        self.producer_event.record(stream)
+
+
+class PackedOutputSnapshot(_SnapshotMapping):
     """A normal payload mapping with an internal batched-copy plan.
 
     The runner's snapshot-slot event protects the device slabs until D2H is
@@ -40,11 +49,6 @@ class PackedOutputSnapshot(dict):
         self._groups = groups
         self.producer_event: torch.cuda.Event | None = None
 
-    def record_producer_event(self, stream: torch.cuda.Stream) -> None:
-        """Publish readiness when a model produces on a separate CUDA stream."""
-        self.producer_event = torch.cuda.Event()
-        self.producer_event.record(stream)
-
     def copy_to_cpu(self, copy_tensor: Callable[[torch.Tensor], torch.Tensor]) -> dict[str, Any]:
         leaves = list(self._leaves)
         for indices, slab in self._groups:
@@ -56,6 +60,18 @@ class PackedOutputSnapshot(dict):
                 leaves[index] = cpu.narrow(0, offset, size).view(value.shape)
                 offset += size
         return tree_unflatten(leaves, self._spec)
+
+
+class NativePackedOutputSnapshot(_SnapshotMapping):
+    """Mapping facade over a Rust-owned layout and its live device slabs."""
+
+    def __init__(self, plan: Any, slot: dict[tuple[Any, ...], torch.Tensor], *, max_buckets: int) -> None:
+        super().__init__(plan.pack(slot, max_buckets))
+        self._plan = plan
+        self.producer_event = None
+
+    def copy_to_cpu(self, copy_tensor: Callable[[torch.Tensor], torch.Tensor]) -> dict[str, Any]:
+        return self._plan.copy_to_cpu(copy_tensor)
 
 
 def pack_output_snapshot(

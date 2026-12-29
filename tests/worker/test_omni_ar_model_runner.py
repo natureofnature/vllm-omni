@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 
 import vllm_omni.worker.omni_ar_model_runner as omni_ar_model_runner
+from tests.helpers.mark import hardware_test
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot
 from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
@@ -702,6 +703,183 @@ def two_request_ar_runner(monkeypatch):
         omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=SimpleNamespace(copy_event=None))
     )
     return runner
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("mode", ["thinker", "talker", "full", "deferred"])
+def test_rust_full_qwen_snapshot_dispatch(two_request_ar_runner, monkeypatch, mode):
+    _exercise_native_qwen_snapshot(two_request_ar_runner, monkeypatch, mode, gpu=False)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA required")
+@pytest.mark.parametrize("mode", ["thinker", "talker", "full", "deferred"])
+def test_rust_full_qwen_snapshot_cuda(two_request_ar_runner, monkeypatch, mode):
+    _exercise_native_qwen_snapshot(two_request_ar_runner, monkeypatch, mode, gpu=True)
+
+
+def _exercise_native_qwen_snapshot(two_request_ar_runner, monkeypatch, mode, *, gpu):
+    """Exercise the real sample_tokens -> OmniAsyncOutput -> request rows boundary."""
+    from functools import partial
+
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration as Qwen
+
+    native = pytest.importorskip("_omni_shm")
+    runner = two_request_ar_runner
+    state = runner.execute_model_state
+    batch = state.input_batch
+    batch.query_start_loc_np = np.array([0, 4, 8], dtype=np.int32)
+    batch.num_scheduled_tokens = np.array([4, 4], dtype=np.int32)
+    batch.num_computed_tokens_np = np.array([10, 20])
+    batch.num_tokens_after_padding = 8
+    runner.model_config.async_chunk = mode in ("thinker", "talker")
+    runner.vllm_config.model_config.engine_output_type = "latent"
+    runner._omni_data_plane = SimpleNamespace(backend="rust_full", _can_send=True)
+    runner._materialize_native_output = lambda output: output
+    runner._uses_scheduler_speculative_payload = lambda: False
+    runner._async_mm_snapshot_slots = [{}]
+    runner._async_mm_snapshot_events = [None]
+    runner._async_mm_snapshot_pending = [False]
+    runner._async_mm_snapshot_cursor = 0
+    runner.sampler = object()
+    device = torch.device("cuda" if gpu else "cpu")
+    state.hidden_states = state.hidden_states.to(device)
+    sampler = SamplerOutput(
+        torch.tensor([[1], [2]], device=device),
+        None,
+        None,
+        torch.ones(2, dtype=torch.long, device=device),
+        torch.zeros(2, device=device),
+    )
+    runner.sample.return_value = (sampler, sampler.num_sampled, sampler.num_rejected)
+    if gpu:
+        runner.main_stream = torch.cuda.current_stream()
+        runner.output_copy_stream = torch.cuda.Stream()
+        monkeypatch.setattr(omni_ar_model_runner, "PIN_MEMORY", True)
+        monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", OmniAsyncOutput)
+    else:
+        monkeypatch.setattr(torch.accelerator, "set_stream", lambda stream: None)
+        monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", partial(OmniAsyncOutput, copy_event=_FakeEvent()))
+
+    def blocked(*args, **kwargs):
+        pytest.fail("rust_full reached an old payload helper")
+
+    for name in (
+        "pack_output_snapshot",
+        "_copy_mm_to_snapshot_slot",
+        "_async_copy_mm",
+        "_async_copy_mm_value",
+        "snapshot_mm_payload",
+        "_slice_pooler_value",
+        "_iter_pooler_payloads",
+        "_ensure_tensor_values",
+        "partition_flat_payload",
+        "flatten_payload",
+        "resolve_sparse_mm_routing",
+    ):
+        monkeypatch.setattr(omni_ar_model_runner, name, blocked)
+    model = object.__new__(Qwen)
+    torch.nn.Module.__init__(model)
+    model.model_stage = "talker" if mode == "talker" else "thinker"
+    source = torch.arange(16, dtype=torch.bfloat16, device=device).reshape(8, 2)
+    if mode == "talker":
+        model.make_frame_finalizer = blocked
+        model.make_native_frame_finalizer = model._native_frame_finalizer
+        model.eager_frames_active = True
+        payload = {
+            "codes": {"audio": source},
+            "meta": {
+                "codec_frame_valid": torch.arange(8, device=device) == 3,
+                "first_audio": torch.arange(8, device=device) == 3,
+            },
+        }
+    else:
+        model.tts_tokens = torch.arange(3)
+        model.thinker = SimpleNamespace(embed_input_ids=lambda _: torch.arange(6).reshape(1, 3, 2))
+        payload = model.make_omni_output(
+            (state.hidden_states, {"hidden_states": {"layers": {0: source, 24: source + 1}}})
+        ).multimodal_outputs
+        model.omni_payload_at_request_end = mode == "deferred"
+    runner.model = model
+    runner.model_state.postprocess_model_output.return_value = (state.hidden_states, payload)
+    if gpu:
+        with torch.cuda.stream(runner.output_copy_stream):
+            torch.cuda._sleep(50_000_000)
+    staged = runner.sample_tokens(None)
+    assert staged._native_snapshots is native
+    source.fill_(-1)
+    if gpu and mode in ("thinker", "talker"):
+        host = staged._mm_snapshot
+        copied = host["codes"]["audio"] if mode == "talker" else host["hidden_states"]["layers"][0]
+        assert copied.device.type == "cpu" and copied.is_pinned()
+        # Enqueue a second packing into the exact slot before materializing
+        # the first. Only the ring's copy event orders the two operations.
+        key = ("packed-output", source.dtype, source.device)
+        slab = runner._async_mm_snapshot_slots[0][key]
+        with torch.inference_mode():
+            runner._retain_multimodal_outputs(payload)
+        assert runner._async_mm_snapshot_slots[0][key] is slab
+        runner._release_multimodal_snapshot(0, runner.main_stream.record_event())
+    elif gpu and mode == "full":
+        assert staged._mm_cpu["hidden_states"]["layers"][0].is_pinned()
+    elif gpu:
+        assert staged._mm_cpu["hidden_states"]["layers"][0].device.type == "cuda"
+    result = staged.get_output()
+    rows = result.inter_stage_outputs
+    if mode == "talker":
+        assert rows[0]["meta.first_audio"] and rows[0]["meta.owned_frame"] and rows[1] is None
+        assert rows[0]["codes.audio"].tolist() == [[6, 7]]
+    else:
+        assert rows[0]["hidden_states.layer_0"][0].tolist() == [0, 1]
+        assert rows[1]["hidden_states.layer_24"][-1].tolist() == [15, 16]
+        assert rows[0]["embed.tts_bos"].shape == (1, 1, 2)
+        if mode != "thinker":
+            assert result.pooler_output is rows
+            assert result.full_payload_token_ranges == {"a": (10, 14), "b": (20, 24)}
+            assert (result.multimodal_outputs is None) == (mode == "deferred")
+
+
+@pytest.mark.cpu
+def test_native_snapshot_allows_empty_model_finalizer(monkeypatch):
+    native = pytest.importorskip("_omni_shm")
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda stream: None)
+    batch = SimpleNamespace(query_start_loc_np=np.array([0, 1]), num_scheduled_tokens=[1], num_reqs=1)
+    for backend in (None, native):
+        result = _async_output(
+            multimodal_outputs={"codes": {"audio": torch.ones(1, 1)}},
+            input_batch=batch,
+            async_chunk=True,
+            finalize_multimodal=lambda *_: None,
+            native_snapshots=backend,
+        ).get_output()
+        assert result.inter_stage_outputs is None and result.multimodal_outputs is None
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA required")
+def test_rust_full_delayed_producer_snapshot_cuda():
+    from torch.utils._pytree import tree_flatten
+
+    native = pytest.importorskip("_omni_shm")
+    producer, copier = torch.cuda.Stream(), torch.cuda.Stream()
+    with torch.cuda.stream(producer):
+        leaves, spec = tree_flatten({"a": torch.zeros(4, device="cuda"), "b": torch.zeros(2, device="cuda")})
+        packed = PackedOutputSnapshot(leaves, spec, [([0], leaves[0]), ([1], leaves[1])])
+        packed["a"] = torch.zeros_like(leaves[0])
+        torch.cuda._sleep(100_000_000)
+        leaves[0].fill_(3)
+        leaves[1].fill_(5)
+        packed.record_producer_event(producer)
+    assert packed.producer_event is not None and not packed.producer_event.query()
+    with torch.cuda.stream(copier):
+        host = omni_ar_model_runner._native_copy_mm(native, packed, copy_stream=copier, pin_memory=True)
+        done = copier.record_event()
+    del packed, leaves
+    done.synchronize()
+    assert host["a"].is_pinned() and host["b"].is_pinned()
+    assert host["a"].tolist() == [3.0] * 4 and host["b"].tolist() == [5.0] * 2
 
 
 @pytest.mark.cpu

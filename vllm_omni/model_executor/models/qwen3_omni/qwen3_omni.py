@@ -452,6 +452,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 self.eager_decode_settled = self._text_exhausted
                 self.eager_settled_text_step = self._pad_step
                 self.make_frame_finalizer = self._frame_finalizer
+                self.make_native_frame_finalizer = self._native_frame_finalizer
                 logger.info("Compact Talker frame snapshots enabled")
             if (
                 extra.get("talker_text_projection_cache") is True
@@ -1266,6 +1267,10 @@ class Qwen3OmniMoeForConditionalGeneration(
 
     def _pad_step(self) -> torch.Tensor:
         return self.tts_pad_embed.reshape(1, -1)
+
+    @staticmethod
+    def _native_frame_finalizer(batch: InputBatch, snapshots: Any) -> Callable | None:
+        return snapshots.qwen3_frame_finalizer(batch)
 
     @staticmethod
     def _frame_finalizer(batch: InputBatch) -> Callable | None:

@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
+from importlib import import_module
+from types import ModuleType
 from typing import Any, cast
 
 import numpy as np
@@ -53,7 +55,12 @@ from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.omni_sampler import sample_with_output
-from vllm_omni.worker.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot, pack_output_snapshot
+from vllm_omni.worker.output_snapshot import (
+    NativePackedOutputSnapshot,
+    PackedOutputSnapshot,
+    RequestOutputSnapshot,
+    pack_output_snapshot,
+)
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
 from vllm_omni.worker.streaming_audio import StreamingAudioSnapshot
 from vllm_omni.worker.warmup import is_warmup_request
@@ -68,6 +75,12 @@ _PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 # ``"hidden_states"`` it is not one of the reserved ``OmniPayload`` nests in
 # ``data_entry_keys`` (thinker -> talker ``hidden_states.*`` pooler entries).
 TEACHER_HIDDEN_STATES_KEY = "teacher_hidden_states"
+
+
+def _snapshot_backend(runner: object) -> ModuleType | None:
+    if getattr(getattr(runner, "_omni_data_plane", None), "backend", None) == "rust_full":
+        return import_module("_omni_shm")
+    return None
 
 
 def _copy_mm_to_snapshot_slot(value: Any, slot: dict[tuple[Any, ...], torch.Tensor], path: tuple[Any, ...] = ()) -> Any:
@@ -612,6 +625,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self, "_omni_data_plane", None) is not None
             and bool(getattr(self._omni_data_plane, "_can_send", False))
         )
+        snapshots = _snapshot_backend(self)
         frame_hook = getattr(self.model, "make_frame_finalizer", None)
         if (
             callable(frame_hook)
@@ -627,7 +641,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and mooncake_rewrite is None
             and getattr(self.model, "eager_frames_active", False)
         ):
-            finalize_multimodal = frame_hook(input_batch)
+            if snapshots is not None:
+                finalize_multimodal = self.model.make_native_frame_finalizer(input_batch, snapshots)
+            else:
+                finalize_multimodal = frame_hook(input_batch)
         taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
         take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
         async_output = OmniAsyncOutput(
@@ -658,6 +675,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
+            native_snapshots=snapshots,
         )
         self._release_multimodal_snapshot(snapshot_slot, async_output.copy_event)
         _guard_graph_replay_for_pooler_copy(
@@ -894,7 +912,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # A producer-side PackedOutputSnapshot already owns its device slabs
         # for this forward and carries the event that makes them visible to
         # the output copy stream. Repacking it would add a second GPU copy.
-        if isinstance(outputs, PackedOutputSnapshot):
+        if isinstance(outputs, (PackedOutputSnapshot, NativePackedOutputSnapshot)):
             return outputs
         slot_index = self._async_mm_snapshot_cursor
         if self._async_mm_snapshot_pending[slot_index]:
@@ -902,11 +920,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
         event = self._async_mm_snapshot_events[slot_index]
         if event is not None:
             self.main_stream.wait_event(event)
-        if _has_cuda_tensor(outputs):
-            with torch.cuda.stream(self.main_stream):
-                snapshot = _copy_mm_to_snapshot_slot(outputs, self._async_mm_snapshot_slots[slot_index])
-        else:
-            snapshot = _copy_mm_to_snapshot_slot(outputs, self._async_mm_snapshot_slots[slot_index])
+        native = _snapshot_backend(self)
+        slot = self._async_mm_snapshot_slots[slot_index]
+        plan = native.SnapshotPlan(outputs) if native is not None else None
+        uses_cuda = plan.has_cuda if plan is not None else _has_cuda_tensor(outputs)
+        with torch.cuda.stream(self.main_stream) if uses_cuda else nullcontext():
+            if plan is not None:
+                snapshot = NativePackedOutputSnapshot(plan, slot, max_buckets=_ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT)
+            else:
+                snapshot = _copy_mm_to_snapshot_slot(outputs, slot)
         self._async_mm_snapshot_pending[slot_index] = True
         self._last_multimodal_snapshot_slot = slot_index
         self._async_mm_snapshot_cursor = (slot_index + 1) % len(self._async_mm_snapshot_slots)
@@ -1184,6 +1206,25 @@ def _async_copy_mm(
         )
         for key, value in mm_outputs.items()
     }
+
+
+def _native_copy_mm(
+    native: ModuleType,
+    payload: dict | None,
+    *,
+    copy_stream: torch.Stream,
+    pin_memory: bool,
+) -> dict[str, Any]:
+    if not payload:
+        return {}
+    copy_tensor = partial(_async_copy_tensor, copy_stream=copy_stream, pin_memory=pin_memory)
+    if isinstance(payload, (PackedOutputSnapshot, NativePackedOutputSnapshot)):
+        if payload.producer_event is not None:
+            payload.producer_event.wait(copy_stream)
+        if isinstance(payload, NativePackedOutputSnapshot):
+            return payload.copy_to_cpu(copy_tensor)
+        return native.copy_prepacked_output(payload._leaves, payload._spec, payload._groups, copy_tensor)
+    return native.copy_output_tree(payload, copy_tensor)
 
 
 def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -1539,7 +1580,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
         take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
+        native_snapshots: ModuleType | None = None,
     ):
+        self._native_snapshots = native_snapshots
         self.take_kv_transfer_results = take_kv_transfer_results
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
@@ -1668,6 +1711,9 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             self._hidden_cpu: torch.Tensor | None = None
             self._mm_cpu: dict[str, Any] = {}
             self._mm_snapshot: dict[str, Any] = {}
+            copy_mm: Callable[..., dict[str, Any]] = _async_copy_mm
+            if native_snapshots is not None:
+                copy_mm = partial(_native_copy_mm, native_snapshots)
             self._streaming_audio = (
                 streaming_audio.to_cpu(
                     copy_stream, partial(_async_copy_tensor, copy_stream=copy_stream, pin_memory=pin_memory)
@@ -1689,7 +1735,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 ):
                     # PCM owns its request partition. Generic codes/meta are
                     # discarded unless a finalizer or extra payload needs them.
-                    self._mm_snapshot = _async_copy_mm(
+                    self._mm_snapshot = copy_mm(
                         multimodal_outputs,
                         copy_stream=copy_stream,
                         pin_memory=pin_memory,
@@ -1699,9 +1745,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     # once its completion event has been observed.
                     extra_outputs, extra_ready = extra_multimodal_outputs
                     copy_stream.wait_event(extra_ready)
-                    self._mm_snapshot = _merge_payload_trees(
+                    merge = _merge_payload_trees if native_snapshots is None else native_snapshots.merge_output_trees
+                    self._mm_snapshot = merge(
                         self._mm_snapshot,
-                        _async_copy_mm(
+                        copy_mm(
                             extra_outputs,
                             copy_stream=copy_stream,
                             pin_memory=pin_memory,
@@ -1711,7 +1758,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 with _stream(main_stream, copy_stream):
                     if text_hidden is not None:
                         self._hidden_cpu = text_hidden.detach().clone()
-                    self._mm_cpu = snapshot_mm_payload(multimodal_outputs) if multimodal_outputs else {}
+                    snapshot = snapshot_mm_payload if native_snapshots is None else native_snapshots.copy_output_tree
+                    self._mm_cpu = snapshot(multimodal_outputs) if multimodal_outputs else {}
                 copy_stream.wait_stream(main_stream)
             elif self._need_pooler:
                 if text_hidden is not None:
@@ -1720,7 +1768,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                         copy_stream=copy_stream,
                         pin_memory=pin_memory,
                     )
-                self._mm_cpu = _async_copy_mm(
+                self._mm_cpu = copy_mm(
                     multimodal_outputs,
                     copy_stream=copy_stream,
                     pin_memory=pin_memory,
@@ -1790,6 +1838,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         #   * pooler_output -> sync/full-payload path (inline pooling_output bridge)
         #   * multimodal_outputs -> wire multimodal_output, which the async_chunk
         #     stage-input processor (e.g. talker2code2wav_async_chunk) reads for codes.
+        native = getattr(self, "_native_snapshots", None)
         num_output_rows = self._num_scheduled_tokens
         if num_output_rows is not None and self._num_rejected_np is not None:
             num_output_rows = num_output_rows.copy()
@@ -1807,6 +1856,20 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     pooler_client is not None and len(pooler_client) != self._num_reqs
                 ):
                     raise ValueError("Model-owned output snapshot does not match the request batch")
+            elif self._streaming_audio is None and native is not None:
+                pooler_inter, pooler_client = native.partition_output(
+                    self._mm_snapshot or {},
+                    self._query_start_loc_np,
+                    num_output_rows,
+                    self._num_reqs,
+                    self._total_tokens,
+                    self._padded_total_tokens,
+                    self._req_ids,
+                    self._engine_output_type,
+                    async_chunk=True,
+                    finalize=self._finalize_pooler_payload,
+                    client_keys=self._client_output_keys,
+                )
             elif self._streaming_audio is None:
                 # In-stage PCM already owns its request partition. Building
                 # generic code payloads here would immediately discard them.
@@ -1839,30 +1902,52 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # output processor accumulate every latent row twice.
             self.model_runner_output.pooler_output = None if self._partition_async_payload else pooler_inter
             self.model_runner_output.inter_stage_outputs = pooler_inter
-            self.model_runner_output.multimodal_outputs = (
-                [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None
-            )
+            if native is not None and pooler_client:
+                copy_tensor = _async_copy_tensor if self._streaming_audio is None else None
+                self.model_runner_output.multimodal_outputs = native.client_output(pooler_client, copy_tensor)
+            else:
+                self.model_runner_output.multimodal_outputs = (
+                    [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None
+                )
         elif self._need_pooler:
-            pooler_output = OmniARModelRunner._build_pooler_output_from_cpu(
-                self._hidden_cpu,
-                self._mm_cpu,
-                self._query_start_loc_np,
-                self._num_scheduled_tokens,
-                self._num_reqs,
-                self._padded_total_tokens,
-                num_output_rows,
-                self._req_ids,
-                self._engine_output_type,
-                owned_snapshot=self._defer_full_payload_d2h,
-            )
+            if native is not None:
+                pooler_output, _ = native.partition_output(
+                    self._mm_cpu,
+                    self._query_start_loc_np,
+                    num_output_rows,
+                    self._num_reqs,
+                    self._total_tokens,
+                    self._padded_total_tokens,
+                    self._req_ids,
+                    self._engine_output_type,
+                    async_chunk=False,
+                    hidden=self._hidden_cpu,
+                    owned=self._defer_full_payload_d2h,
+                )
+            else:
+                pooler_output = OmniARModelRunner._build_pooler_output_from_cpu(
+                    self._hidden_cpu,
+                    self._mm_cpu,
+                    self._query_start_loc_np,
+                    self._num_scheduled_tokens,
+                    self._num_reqs,
+                    self._padded_total_tokens,
+                    num_output_rows,
+                    self._req_ids,
+                    self._engine_output_type,
+                    owned_snapshot=self._defer_full_payload_d2h,
+                )
             pooler_payload = cast(list[dict[str, Any] | None], pooler_output) if pooler_output else None
             self.model_runner_output.pooler_output = pooler_payload
             self.model_runner_output.inter_stage_outputs = pooler_payload
-            self.model_runner_output.multimodal_outputs = (
-                None
-                if self._defer_full_payload_d2h
-                else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
-            )
+            if not pooler_payload or self._defer_full_payload_d2h:
+                self.model_runner_output.multimodal_outputs = None
+            elif native is not None:
+                self.model_runner_output.multimodal_outputs = native.client_output(pooler_payload)
+            else:
+                self.model_runner_output.multimodal_outputs = [
+                    _ensure_tensor_values(p) if p else {} for p in pooler_payload
+                ]
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
                 self.model_runner_output.full_payload_token_ranges = token_ranges
