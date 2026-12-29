@@ -8,7 +8,8 @@
 //! Tensor storage remains owned by PyTorch. Rust chooses the rows, operations,
 //! and packet boundaries, and keeps only the references needed by later steps.
 
-use pyo3::exceptions::{PyAttributeError, PyRuntimeError, PyValueError};
+use crate::policy::{attr, ops::*};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PySlice, PyTuple};
 use std::collections::HashMap;
@@ -182,26 +183,6 @@ impl Qwen3Policy {
     }
 }
 
-fn attr<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-    match obj.getattr(name) {
-        Err(e) if e.is_instance_of::<PyAttributeError>(obj.py()) => {
-            Ok(obj.py().None().into_bound(obj.py()))
-        }
-        value => value,
-    }
-}
-
-fn get<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        if let Some(v) = dict.get_item(name)? {
-            return Ok(v);
-        }
-    } else if !obj.is_none() && obj.hasattr("get")? {
-        return obj.call_method1("get", (name,));
-    }
-    Ok(obj.py().None().into_bound(obj.py()))
-}
-
 fn is_true(value: &Bound<'_, PyAny>) -> bool {
     value.cast::<PyBool>().is_ok_and(|v| v.is_true())
 }
@@ -219,47 +200,5 @@ fn token_ids(value: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
         value.extract()
     } else {
         inner.extract()
-    }
-}
-
-fn rows(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
-    tensor.call_method1("size", (0,))?.extract()
-}
-
-fn numel(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
-    tensor.call_method0("numel")?.extract()
-}
-
-fn cpu<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-    tensor.call_method0("detach")?.call_method0("cpu")
-}
-
-fn slice<'py>(
-    tensor: &Bound<'py, PyAny>,
-    start: isize,
-    stop: isize,
-) -> PyResult<Bound<'py, PyAny>> {
-    tensor.get_item(PySlice::new(tensor.py(), start, stop, 1))
-}
-
-#[derive(Clone, Copy)]
-struct Torch<'a, 'py>(&'a Bound<'py, PyModule>);
-
-impl<'py> Torch<'_, 'py> {
-    fn is_tensor(&self, value: &Bound<'py, PyAny>) -> PyResult<bool> {
-        Ok(!value.is_none() && value.is_instance(&self.0.getattr("Tensor")?)?)
-    }
-
-    fn flag(&self, value: bool) -> PyResult<Bound<'py, PyAny>> {
-        self.0.call_method1("tensor", (value,))
-    }
-
-    fn cat(&self, a: &Bound<'py, PyAny>, b: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        self.0.call_method1("cat", ((a, b),))
-    }
-
-    fn mask(&self, flags: Vec<bool>, like: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
-        let kw = fields!(like.py(), "dtype" => self.0.getattr("bool")?, "device" => like.getattr("device")?);
-        self.0.call_method("tensor", (flags,), Some(&kw))
     }
 }

@@ -18,45 +18,6 @@ struct Schedule {
     compact: bool,
 }
 
-fn integer(value: &Bound<'_, PyAny>) -> PyResult<usize> {
-    if let Ok(v) = value.extract::<usize>() {
-        return Ok(v);
-    }
-    value
-        .py()
-        .import("builtins")?
-        .getattr("int")?
-        .call1((value,))?
-        .extract()
-}
-
-fn setting(extra: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
-    let Some(v) = extra.get_item(key)? else {
-        return Ok(default);
-    };
-    if default == 0 && !v.is_truthy()? {
-        return Ok(0);
-    }
-    integer(&v).map_err(|_| PyValueError::new_err(format!("invalid nonnegative {key}")))
-}
-
-fn parse_ramp(value: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
-    // Match parse_chunk_ramp: malformed optional schedules use the fixed
-    // schedule. Its last width need not equal the steady width.
-    let ramp = if let Ok(text) = value.extract::<String>() {
-        text.split(',')
-            .map(|s| s.trim().parse().ok())
-            .collect::<Option<Vec<_>>>()?
-    } else {
-        value
-            .try_iter()
-            .ok()?
-            .map(|item| integer(&item.ok()?).ok())
-            .collect::<Option<Vec<_>>>()?
-    };
-    (ramp.len() >= 2 && !ramp.contains(&0)).then_some(ramp)
-}
-
 impl Schedule {
     fn read(extra: &Bound<'_, PyDict>) -> PyResult<Self> {
         let steady = setting(extra, "codec_chunk_frames", 25)?;

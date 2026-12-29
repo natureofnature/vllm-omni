@@ -52,7 +52,34 @@ static OMNI_INPUT: Input = Input {
     calls: AtomicU64::new(0),
 };
 
+const TTS: Role = ("qwen3_tts", "ar");
+static TTS_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_token_only",
+    construct: tts::input,
+    calls: AtomicU64::new(0),
+};
+
 const EDGES: &[Edge] = &[
+    Edge {
+        path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_async_chunk",
+        construct: tts::stream,
+        streaming: true,
+        from: TTS,
+        to: CODE2WAV,
+        input: None,
+        can_start: true,
+        can_end: true,
+    },
+    Edge {
+        path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_full_payload",
+        construct: tts::full,
+        streaming: false,
+        from: TTS,
+        to: CODE2WAV,
+        input: Some(&TTS_INPUT),
+        can_start: true,
+        can_end: true,
+    },
     Edge {
         path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk",
         construct: omni::construct,

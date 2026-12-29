@@ -33,6 +33,8 @@ fn tag<'py>(tags: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> 
 pub(super) struct Request {
     pub prompt: Vec<i64>,
     pub info: Option<Py<PyAny>>,
+    pub buffer: Option<Py<PyAny>>,
+    pub finish_on_next_stop: bool,
     pub params: Option<Py<PyAny>>,
     pub stop: StopRules,
     pub computed: usize,
@@ -46,6 +48,7 @@ pub(super) struct Request {
 impl Request {
     pub(super) fn read(input: &Bound<'_, PyAny>, stage: u32) -> PyResult<Self> {
         let info = attr(input, "additional_information")?;
+        let buffer = attr(input, "model_intermediate_buffer")?;
         let last = tag(&info, "omni_final_stage_id")?;
         let return_data = tag(&info, "omni_return_stage_payload")?.is_truthy()?;
         let omit = !return_data
@@ -68,6 +71,8 @@ impl Request {
         Ok(Self {
             prompt: ids(&attr(input, "prompt_token_ids")?)?,
             info: (!info.is_none()).then(|| info.unbind()),
+            buffer: (!buffer.is_none()).then(|| buffer.unbind()),
+            finish_on_next_stop: attr(input, "_joyai_finish_on_next_stop")?.is_truthy()?,
             params: (!params.is_none()).then(|| params.unbind()),
             stop,
             computed: attr(input, "num_computed_tokens")?

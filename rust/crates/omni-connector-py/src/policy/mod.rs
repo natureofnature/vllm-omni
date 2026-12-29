@@ -5,7 +5,9 @@
 //! Policies receive snapshots, never transport handles or scheduler locks.
 
 mod omni;
+pub(crate) mod ops;
 mod registry;
+mod tts;
 
 use pyo3::exceptions::{PyAttributeError, PyValueError};
 use pyo3::prelude::*;
@@ -37,9 +39,18 @@ struct Step<'a, 'py> {
     finished: bool,
     chunk_index: usize,
     new_token_ids: Option<&'a Bound<'py, PyAny>>,
+    observed_at: Option<f64>,
+    counts: &'a mut Counts,
 }
 
+type Cohort<'a, 'py> = dyn Iterator<Item = (&'a str, &'a Bound<'py, PyAny>)> + 'a;
+
 trait StagePolicy: Send + Sync {
+    // Most policies consume independent rows. A load-aware policy can
+    // inspect the whole batch before committing any request's first width.
+    fn begin_cohort(&mut self, _inputs: &mut Cohort<'_, '_>) {}
+    fn end_cohort(&mut self) {}
+
     fn build<'py>(&mut self, step: Step<'_, 'py>) -> PyResult<Payload<'py>>;
 
     fn defer(&mut self, _stream: &str, _output: &Bound<'_, PyDict>) -> PyResult<bool> {
@@ -63,7 +74,7 @@ trait InputTransform: Send + Sync {
     ) -> PyResult<Bound<'py, PyList>>;
 }
 
-fn attr<'py>(object: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn attr<'py>(object: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     match object.getattr(key) {
         Err(error) if error.is_instance_of::<PyAttributeError>(object.py()) => {
             Ok(object.py().None().into_bound(object.py()))
@@ -79,10 +90,12 @@ pub(crate) struct Counts {
     calls: usize,
     deferred: usize,
     defer_errors: usize,
+    placeholder_frames: usize,
+    skipped_references: usize,
 }
 
 impl Counts {
-    pub(crate) fn pairs(self) -> [(&'static str, usize); 6] {
+    pub(crate) fn pairs(self) -> [(&'static str, usize); 8] {
         [
             ("built", self.calls),
             ("emitted", self.emitted),
@@ -90,6 +103,8 @@ impl Counts {
             ("build_errors", self.calls - self.emitted - self.buffered),
             ("defer_errors", self.defer_errors),
             ("deferred_frames", self.deferred),
+            ("placeholder_frames", self.placeholder_frames),
+            ("skipped_references", self.skipped_references),
         ]
     }
 }
@@ -104,6 +119,14 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    pub(crate) fn begin_cohort(&mut self, inputs: &mut Cohort<'_, '_>) {
+        self.policy.begin_cohort(inputs);
+    }
+
+    pub(crate) fn end_cohort(&mut self) {
+        self.policy.end_cohort();
+    }
+
     pub(crate) fn replace_keys(&self) -> &'static [&'static str] {
         self.policy.replace_keys()
     }
@@ -150,7 +173,9 @@ impl Compiled {
             .ok_or_else(|| PyValueError::new_err("expected an outbound processor"))
     }
 
-    #[pyo3(signature = (output, request, is_finished, chunk_index, new_token_ids=None))]
+    /// For deterministic replay, observed_at supplies the capture's monotonic
+    /// timestamp in seconds. Live producers always use the native clock.
+    #[pyo3(signature = (output, request, is_finished, chunk_index, new_token_ids=None, *, observed_at=None))]
     pub(crate) fn build<'py>(
         &mut self,
         output: &Bound<'py, PyAny>,
@@ -158,7 +183,11 @@ impl Compiled {
         is_finished: bool,
         chunk_index: usize,
         new_token_ids: Option<&Bound<'py, PyAny>>,
+        observed_at: Option<f64>,
     ) -> PyResult<Payload<'py>> {
+        if observed_at.is_some_and(|now| !now.is_finite() || now < 0.0) {
+            return Err(PyValueError::new_err("invalid policy replay timestamp"));
+        }
         // Count attempts before dispatch so an unwind is visible in the
         // producer fault report even if no payload result was returned.
         self.counts.calls += 1;
@@ -168,6 +197,8 @@ impl Compiled {
             finished: is_finished,
             chunk_index,
             new_token_ids,
+            observed_at,
+            counts: &mut self.counts,
         });
         match &result {
             Ok(Some(_)) => self.counts.emitted += 1,

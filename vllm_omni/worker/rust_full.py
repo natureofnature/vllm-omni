@@ -191,6 +191,8 @@ def _execution(route: Any, producer: dict[str, int], endpoint: dict[str, int]) -
                 "defer_errors",
                 "request_errors",
                 "deferred_frames",
+                "placeholder_frames",
+                "skipped_references",
             )
         },
         "inbound": inbound,
@@ -659,6 +661,8 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
                 "defer_errors",
                 "request_errors",
                 "deferred_frames",
+                "placeholder_frames",
+                "skipped_references",
             }.issubset(producer)
             or not isinstance(endpoint, dict)
             or endpoint.get("quarantined") != 0

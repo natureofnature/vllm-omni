@@ -46,6 +46,9 @@ struct Snapshot {
     #[pyo3(get)]
     sampled_token_ids: Py<PyList>,
     additional_information: Option<Py<PyAny>>,
+    model_intermediate_buffer: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    _joyai_finish_on_next_stop: bool,
     sampling_params: Option<Py<PyAny>>,
 }
 
@@ -63,6 +66,13 @@ impl Snapshot {
     #[getter]
     fn additional_information(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.additional_information
+            .as_ref()
+            .map(|value| value.clone_ref(py))
+    }
+
+    #[getter]
+    fn model_intermediate_buffer(&self, py: Python<'_>) -> Option<Py<PyAny>> {
+        self.model_intermediate_buffer
             .as_ref()
             .map(|value| value.clone_ref(py))
     }
@@ -102,6 +112,8 @@ impl State {
             resumable: self.request.resumable && !finished,
             sampled_token_ids: sampled.clone().unbind(),
             additional_information: self.request.info.as_ref().map(|v| v.clone_ref(py)),
+            model_intermediate_buffer: self.request.buffer.as_ref().map(|v| v.clone_ref(py)),
+            _joyai_finish_on_next_stop: self.request.finish_on_next_stop,
             sampling_params: self.request.params.as_ref().map(|v| v.clone_ref(py)),
         }
     }
@@ -290,6 +302,7 @@ impl Worker {
             finished || segment_end,
             state.index,
             segment.map(|_| sampled.as_any()),
+            None,
         )?;
         let packet = match payload {
             Some(packet) => packet,
@@ -633,6 +646,26 @@ impl Worker {
                 // blocked delivery during materialization cannot affect the
                 // packet decisions of a later cohort.
                 let allow_defer = !batch.tagged;
+                if let Some(policy) = &mut self.policy {
+                    // The iterator is lazy. Fixed schedules do not pay for a
+                    // second pass over the cohort or its liveness checks.
+                    policy.begin_cohort(&mut epochs.iter().zip(&batch.frames).filter_map(
+                        |(entry, frame)| {
+                            let epoch = entry.as_ref()?;
+                            let state = self.states.get(&epoch.id)?;
+                            let data = frame.output.as_ref()?;
+                            if state.failed
+                                || state.request.omit
+                                || state.pending.is_some()
+                                || (state.history.stopped && !state.request.resumable)
+                                || !owner.is_live(py, epoch)
+                            {
+                                return None;
+                            }
+                            Some((epoch.stream.as_ref(), data.bind(py)))
+                        },
+                    ));
+                }
                 for (epoch, frame) in epochs.into_iter().zip(batch.frames) {
                     let Some(epoch) = epoch else {
                         continue;
@@ -652,6 +685,9 @@ impl Worker {
                         allow_defer,
                     };
                     self.prepare(py, owner, &epoch, step, &mut group)?;
+                }
+                if let Some(policy) = &mut self.policy {
+                    policy.end_cohort();
                 }
             }
         }

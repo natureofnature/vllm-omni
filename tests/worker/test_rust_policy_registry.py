@@ -109,4 +109,6 @@ def test_compiled_policy_counts_buffering_and_isolates_stream_lifecycle(native):
         "build_errors": 0,
         "defer_errors": 0,
         "deferred_frames": 0,
+        "placeholder_frames": 0,
+        "skipped_references": 0,
     }

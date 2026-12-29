@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Shared tensor and codec scheduling primitives for native stage policies.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PySlice};
+
+pub(crate) fn get<'py>(obj: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        if let Some(v) = dict.get_item(name)? {
+            return Ok(v);
+        }
+    } else if !obj.is_none() && obj.hasattr("get")? {
+        return obj.call_method1("get", (name,));
+    }
+    Ok(obj.py().None().into_bound(obj.py()))
+}
+
+pub(crate) fn rows(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
+    tensor.call_method1("size", (0,))?.extract()
+}
+
+pub(crate) fn numel(tensor: &Bound<'_, PyAny>) -> PyResult<usize> {
+    tensor.call_method0("numel")?.extract()
+}
+
+pub(crate) fn cpu<'py>(tensor: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    tensor.call_method0("detach")?.call_method0("cpu")
+}
+
+pub(crate) fn slice<'py>(
+    tensor: &Bound<'py, PyAny>,
+    start: isize,
+    stop: isize,
+) -> PyResult<Bound<'py, PyAny>> {
+    tensor.get_item(PySlice::new(tensor.py(), start, stop, 1))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Torch<'a, 'py>(pub(crate) &'a Bound<'py, PyModule>);
+
+impl<'py> Torch<'_, 'py> {
+    pub(crate) fn is_tensor(&self, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+        Ok(!value.is_none() && value.is_instance(&self.0.getattr("Tensor")?)?)
+    }
+
+    pub(crate) fn flag(&self, value: bool) -> PyResult<Bound<'py, PyAny>> {
+        self.0.call_method1("tensor", (value,))
+    }
+
+    pub(crate) fn cat(
+        &self,
+        a: &Bound<'py, PyAny>,
+        b: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.0.call_method1("cat", ((a, b),))
+    }
+
+    pub(crate) fn mask(
+        &self,
+        flags: Vec<bool>,
+        like: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kw = PyDict::new(like.py());
+        kw.set_item("dtype", self.0.getattr("bool")?)?;
+        kw.set_item("device", like.getattr("device")?)?;
+        self.0.call_method("tensor", (flags,), Some(&kw))
+    }
+}
+
+pub(crate) fn integer(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    if let Ok(v) = value.extract::<usize>() {
+        return Ok(v);
+    }
+    value
+        .py()
+        .import("builtins")?
+        .getattr("int")?
+        .call1((value,))?
+        .extract()
+}
+
+pub(crate) fn setting(extra: &Bound<'_, PyDict>, key: &str, default: usize) -> PyResult<usize> {
+    let Some(v) = extra.get_item(key)? else {
+        return Ok(default);
+    };
+    if default == 0 && !v.is_truthy()? {
+        return Ok(0);
+    }
+    integer(&v).map_err(|_| PyValueError::new_err(format!("invalid nonnegative {key}")))
+}
+
+pub(crate) fn parse_ramp(value: &Bound<'_, PyAny>) -> Option<Vec<usize>> {
+    // Match parse_chunk_ramp: malformed optional schedules use the fixed
+    // schedule. Its last width need not equal the steady width.
+    let ramp = if let Ok(text) = value.extract::<String>() {
+        text.split(',')
+            .map(|s| s.trim().parse().ok())
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        value
+            .try_iter()
+            .ok()?
+            .map(|item| integer(&item.ok()?).ok())
+            .collect::<Option<Vec<_>>>()?
+    };
+    (ramp.len() >= 2 && !ramp.contains(&0)).then_some(ramp)
+}
