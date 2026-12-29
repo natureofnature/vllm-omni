@@ -1011,6 +1011,15 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             # read is in progress. Keep the original registration for this stream.
             if request_id in self._pending_load_reqs and self._request_ids_mapping.get(request_id) == stream:
                 return
+            native = getattr(self, "_rust_connector", None)
+            previous = self._request_ids_mapping.get(request_id)
+            if native is not None and previous is not None and previous != stream:
+                native.retire(request_id, previous)
+                # A segment pause belongs to the old wire admission. Its
+                # accumulator must never seed a fresh stream on this ID.
+                self._paused_chunk_receivers.discard(request_id)
+                self._send_side_request_payload.pop(previous, None)
+                self._clear_recv_delivery_state(request_id)
             self._request_ids_mapping[request_id] = stream
             if request_id in self._stage_recv_req_ids:
                 return
@@ -1029,7 +1038,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             # such reset: the clock covers the one get.
             if not self._async_chunk:
                 self._recv_wait_since().setdefault(request_id, time.monotonic())
-        self._work_available.set()
+            failed = native is not None and native.authorize(self, request_id)
+        if failed:
+            self.publish_omni_connector_output_to_sink()
+        elif native is None:
+            self._work_available.set()
 
     def recv_chunk(self) -> dict[str, Any]:
         """Collect chunks received by the bg thread since last call.
@@ -1126,7 +1139,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         except DeliverySkippedError:
             return False
         except Exception as error:
-            if not isinstance(completion, DeliveryTicket) or not completion.request_failure:
+            if not getattr(completion, "request_failure", False):
                 raise
             # Only the first failed ticket reports. Its queued siblings were
             # cancelled under the manager lock before this waiter woke up.
@@ -1508,6 +1521,17 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             )
         return str(from_stage), str(to_stage), f"{external_req_id}_{from_stage}_{chunk_id}", metadata
 
+    def _chunk_recv_eligible(self, req_id: str) -> bool:
+        """Check under the runner lock before issuing one exact-key receive."""
+        if not self._async_chunk or self._model_mode == "ar":
+            return True
+        return not (
+            self._payload_is_consumable(self._local_stage_payload_cache.get(req_id))
+            or req_id in self._local_request_metadata
+            or req_id in self._finished_load_reqs
+            or req_id in getattr(self, "_pending_generation_recv_hold", ())
+        )
+
     def _poll_single_request(
         self, req_id: str, *, publish_ready: bool = True, registration: tuple[Any, str] | None = None
     ) -> bool:
@@ -1516,31 +1540,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if connector is None:
             return False
 
-        if self._async_chunk and self._model_mode != "ar":
-            with self._lock:
-                staged_payload = self._local_stage_payload_cache.get(req_id)
-                metadata_in_flight = req_id in self._local_request_metadata
-                scheduler_wakeup_pending = req_id in self._finished_load_reqs
-                pending_generation_hold = req_id in getattr(self, "_pending_generation_recv_hold", ())
-            if (
-                self._payload_is_consumable(staged_payload)
-                or metadata_in_flight
-                or scheduler_wakeup_pending
-                or pending_generation_hold
-            ):
-                logger.debug(
-                    "[Stage-%s] delaying recv for req=%s until staged async payload is handed to scheduler",
-                    self._stage_id,
-                    req_id,
-                )
-                return False
-
         target_stage_id = self._stage_id - 1
         if registration is None:
             registration = self._recv_registration(req_id)
         request, external_req_id = registration
         with self._lock:
-            if not self._recv_current_locked(req_id, registration):
+            if not self._recv_current_locked(req_id, registration) or not self._chunk_recv_eligible(req_id):
                 return False
             chunk_id = self._get_req_chunk.get(req_id, 0)
         from_stage, to_stage, connector_get_key, metadata = self._stage_payload_recv_spec(
@@ -2012,6 +2017,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._chunk_finished_req_ids.clear()
                 request_metadata = dict(self._local_request_metadata)
                 self._local_request_metadata.clear()
+                native = getattr(self, "_rust_connector", None)
+                if native is not None and self._model_mode != "ar":
+                    # Model handoff can precede scheduler drain. Both transitions
+                    # must release the receive hold, in either order.
+                    for req_id in newly_finished | request_metadata.keys():
+                        native.authorize(self, req_id)
                 # _send_side_request_payload is the async accumulation buffer for
                 # future recv chunks. Clearing it on every consumable wake-up drops
                 # intermediate
@@ -2092,7 +2103,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             backend.deliver(tasks, self._MAX_SEND_RETRIES)
         except BaseException as error:
             # An interrupted helper may have published a prefix. Never replay.
-            getattr(self, "_delivery_manager").quarantine(error)
+            native = getattr(self, "_rust_connector", None)
+            if native is None:
+                getattr(self, "_delivery_manager").quarantine(error)
+            elif native.quarantine(self, error):
+                self.publish_omni_connector_output_to_sink()
             raise
 
     def _enqueue_chunk_payload(

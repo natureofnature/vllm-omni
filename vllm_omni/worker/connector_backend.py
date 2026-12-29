@@ -17,13 +17,14 @@ from vllm.logger import init_logger
 from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.delivery import DeliveryState, DeliveryTicket
+from vllm_omni.worker.rust_connector import RustConnector
 
 logger = init_logger(__name__)
 _BACKEND_ENV = "VLLM_OMNI_CONNECTOR_BACKEND"
 _MAX_NATIVE_BATCH = 64
 
 
-def select_connector_backend(vllm_config: Any, model_config: Any) -> BatchBackend | None:
+def select_connector_backend(vllm_config: Any, model_config: Any) -> BatchBackend | RustConnector | None:
     """Select the MRv2 transport before constructing any connector or thread."""
     name = os.environ.get(_BACKEND_ENV, "python")
     if name == "python":
@@ -46,7 +47,10 @@ def select_connector_backend(vllm_config: Any, model_config: Any) -> BatchBacken
     if kind != "SharedMemoryConnector" or not isinstance(extra, dict) or not extra.get("wakeup_scope"):
         raise ValueError(f"{name} requires an explicit SharedMemoryConnector with wakeup_scope")
     if name == "rust":
-        raise RuntimeError("The rust runtime is not available in this build")
+        if getattr(model_config, "session_mode", "turn") == "duplex":
+            raise ValueError("rust does not support duplex sessions")
+        capacity = int(getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1) or 1)
+        return RustConnector(extra, capacity)
     helper = None
     if name == "rust_helper":
         try:

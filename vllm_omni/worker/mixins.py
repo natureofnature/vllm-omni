@@ -19,6 +19,36 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
+    def get_omni_connector_runtime(self) -> tuple[int, str, str, bool] | None:
+        """Report the active runner backend, never the requested environment."""
+        from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+        plane = getattr(self.model_runner, "_omni_data_plane", None)
+        connector = getattr(plane, "_omni_connector", None)
+        if plane is None or connector is None:
+            return None
+        if connector is getattr(plane, "_rust_connector", None):
+            return connector.report()
+        if not isinstance(connector, SharedMemoryConnector) or connector._wire_mode not in (b"atomic-v1", b"locked-v2"):
+            return None
+        # Benchmarks probe the installed transport before timing. Detect a
+        # missing native helper or a live Python save loop under the wrong arm.
+        backend = plane._connector_backend
+        if backend is None and plane._save_thread is not None and connector._batch_claim is None:
+            name = "python"
+        elif backend is not None and plane._save_thread is None and backend.connector is connector:
+            if (backend.helper is None) != (connector._batch_claim is None):
+                return None
+            name = "python_batch" if backend.helper is None else "rust_helper"
+        else:
+            return None
+        return (
+            int(connector.stage_id),
+            name,
+            str(connector.config["wakeup_scope"]),
+            connector._wire_mode == b"atomic-v1",
+        )
+
     def reset_weights(self) -> None:
         invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
         if callable(invalidate):

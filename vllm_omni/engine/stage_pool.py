@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
 import time as _time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -15,6 +16,7 @@ from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import regex as re
 import torch
 from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
@@ -959,6 +961,11 @@ class StagePool:
 
     def _worker_request(self, request: Any, shm_stream: str | None = None) -> Any:
         worker_id = self._worker_request_ids.get(request.request_id)
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
+            # Only OrchestratorRequestState owns these UUIDs. A stream is
+            # shared by updates and downstream stages of one sample only.
+            if worker_id is not None or not shm_stream or not re.match(r"^[0-9a-f]{12}4[0-9a-f]{19}", shm_stream):
+                raise ValueError("Rust SHM requires a fresh admission UUID on every worker request")
         if worker_id is None and shm_stream is None:
             return request
         # Duplex already binds a physical worker ID. Otherwise isolate only

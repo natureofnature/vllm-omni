@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
 import queue
 import threading
 import time
@@ -566,6 +567,10 @@ class OmniEngineBase:
             )
             if self._weight_sharing_config is not None:
                 orchestrator.weight_sharing = self._runtime.sharing
+            if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
+                from vllm_omni.worker.rust_connector import verify_rust_stages
+
+                await verify_rust_stages(self.stage_pools)
             await orchestrator.publish_stage_post_warmup_memory()
             if not startup_future.done():
                 startup_future.set_result(asyncio.get_running_loop())

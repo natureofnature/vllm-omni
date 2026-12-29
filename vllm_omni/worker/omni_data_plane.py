@@ -19,7 +19,6 @@ from vllm.logger import init_logger
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
-from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.connector_backend import select_connector_backend
 from vllm_omni.worker.delivery import (
     DeliveryTimeoutError,
@@ -30,6 +29,7 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     should_accumulate_full_payload_output,
 )
 from vllm_omni.worker.payload_span import get_tensor_span, merge_tensor_spans
+from vllm_omni.worker.rust_connector import NativeDelivery, RustConnector
 
 if TYPE_CHECKING:
     from vllm_omni.outputs import OmniModelRunnerOutput
@@ -183,6 +183,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         )
         self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
         self._connector_backend = select_connector_backend(vllm_config, model_config)
+        self._rust_connector = self._connector_backend if isinstance(self._connector_backend, RustConnector) else None
         self.init_omni_connectors(model_config=model_config)
         try:
             self._init_native_output()
@@ -215,6 +216,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._uncommitted_payloads: dict[str, deque[Any]] = {}
         self._uncommitted_perf_chunks: dict[str, deque[tuple[int, int] | None]] = {}
         self._start_output_worker(max_pending_batches=_NATIVE_OUTPUT_QUEUE_DEPTH)
+        if self._rust_connector is not None:
+            self._rust_connector.start(self)
         if self._connector_backend is not None and self._connector_backend.python_deadlines and self._can_send:
             self._delivery_manager.start_watchdog(self._record_output_error)
 
@@ -253,6 +256,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         return timeout
 
     def _create_send_completion(self, *, request_id: str, put_key: str) -> Any:
+        if getattr(self, "_rust_connector", None) is not None:
+            return NativeDelivery(request_id, put_key, time.monotonic() + self._delivery_manager.delivery_timeout_s)
         return self._delivery_manager.create_ticket(
             request_id=request_id,
             put_key=put_key,
@@ -453,6 +458,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         req_id = str(request_data.req_id)
         external_req_id = str(getattr(request_data, "external_req_id", None) or req_id)
         with self._native_output_lock:
+            if getattr(self, "_rust_connector", None) is not None:
+                with self._lock:
+                    self._request_ids_mapping.setdefault(req_id, external_req_id)
             segment_generation = getattr(request_data, "segment_generation", None)
             previous = self._native_requests.get(req_id)
             request_resumable = bool(getattr(request_data, "resumable", False))
@@ -682,6 +690,18 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 return 0
             for req_id in active_req_ids:
                 self._native_requests[req_id].aborted = True
+                if (native := getattr(self, "_rust_connector", None)) is not None:
+                    stream = self._native_requests[req_id].external_req_id
+                    # Terminal cleanup can block on a send. Invalidate receive
+                    # callbacks before cancel wakes the event bridge, including
+                    # a destructive claim already decoding outside this lock.
+                    with self._lock:
+                        if self._request_ids_mapping.get(req_id, req_id) == stream:
+                            native.withdraw_receive(req_id)
+                            self._clear_recv_delivery_state(req_id)
+                            self._chunk_stream_completed.add(req_id)
+                        native.cancel(stream)
+                    self._native_requests[req_id].skip_chunk_send = True
                 self._native_outputs_in_flight.pop(req_id, None)
                 self._native_terminal_pending.discard(req_id)
                 # Cancellation must not flush a partially accumulated utterance.
@@ -860,7 +880,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 ids = accumulated.get("ids")
                 if isinstance(ids, dict):
                     ids.pop("output", None)
-            return delivered
+            native = getattr(self, "_rust_connector", None)
+            failed = native is not None and self._model_mode != "ar" and native.authorize(self, req_id)
+        if failed:
+            self.publish_omni_connector_output_to_sink()
+        return delivered
 
     def update_pending_generation_recv_hold(
         self,
@@ -874,7 +898,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             and getattr(self, "_model_mode", None) != "ar"
         ):
             return
-        released = False
+        released = failed = False
         with self._lock:
             hold = getattr(self, "_pending_generation_recv_hold", None)
             if hold is None:
@@ -884,7 +908,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     hold.add(req_id)
                 elif req_id in hold:
                     hold.discard(req_id)
+                    if (native := getattr(self, "_rust_connector", None)) is not None:
+                        failed |= native.authorize(self, req_id)
                     released = True
+        if failed:
+            self.publish_omni_connector_output_to_sink()
         if released:
             work = getattr(self, "_work_available", None)
             if work is not None:
@@ -1084,16 +1112,19 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _unlink_unconsumed(self, external_req_id: str) -> int:
         connector = getattr(self, "_omni_connector", None)
-        if not isinstance(connector, SharedMemoryConnector):
+        if (native := getattr(self, "_rust_connector", None)) is not None:
+            return native.release(external_req_id)
+        cleanup = getattr(connector, "cleanup_prefix", None)
+        if not callable(cleanup):
             return 0
         prefix = f"{external_req_id}_{self._stage_id}_"
         # A ticket can release the output worker before the save thread
         # records the inode. Defer only this stream until the last save exits.
         with self._lock:
             if self._pending_save_counts.get(external_req_id):
-                self._release_after_save[external_req_id] = lambda: connector.cleanup_prefix(prefix)
+                self._release_after_save[external_req_id] = lambda: cleanup(prefix)
                 return 0
-        return connector.cleanup_prefix(prefix)
+        return cleanup(prefix)
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
         """Unlink segments these requests left unconsumed; return the count.
@@ -1104,7 +1135,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         can do so before this stage's terminal put lands, so a request still
         live here is reclaimed when its terminal delivery is cleaned up.
         """
-        if not isinstance(getattr(self, "_omni_connector", None), SharedMemoryConnector):
+        if getattr(self, "_rust_connector", None) is None and not callable(
+            getattr(getattr(self, "_omni_connector", None), "cleanup_prefix", None)
+        ):
             return 0
         reclaimed = 0
         with self._native_output_lock:

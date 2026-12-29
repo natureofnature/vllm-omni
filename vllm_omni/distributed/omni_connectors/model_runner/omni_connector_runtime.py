@@ -198,6 +198,8 @@ class _OmniConnectorRuntimeMixin:
         if synchronous and kv_transfer_manager is None:
             raise ValueError("Synchronous payload transport requires a KV transfer manager")
         backend = getattr(self, "_connector_backend", None)
+        if kv_transfer_manager is not None and getattr(self, "_rust_connector", None) is not None:
+            raise ValueError("rust requires a dedicated payload connector without shared KV ownership")
         self._omni_connector: OmniConnectorBase | None = None
         if not synchronous and _should_create_payload_connector(model_config):
             self._omni_connector = (
@@ -328,7 +330,9 @@ class _OmniConnectorRuntimeMixin:
         # -- KV sent accumulator --
         self._kv_sent_req_ids: list[str] = []
 
-        self._lock = threading.Lock()
+        # The native bridge re-enters policy helpers while validating a
+        # decoded event and committing its generation under the same lock.
+        self._lock = threading.RLock() if getattr(self, "_rust_connector", None) is not None else threading.Lock()
         self._omni_connector_output_drain_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._work_available = threading.Event()
@@ -440,6 +444,9 @@ class _OmniConnectorRuntimeMixin:
         self._drop_full_payload_token_end(req_id)
         with self._lock:
             ext_id = self._request_ids_mapping.pop(req_id, None)
+            native = getattr(self, "_rust_connector", None)
+            if native is not None:
+                native.retire(req_id, ext_id or req_id)
             keys_to_clean: list[str] = [req_id]
             if ext_id is not None and ext_id != req_id:
                 keys_to_clean.append(ext_id)
