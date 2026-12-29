@@ -17,6 +17,7 @@ use omni_connector_shm::ShmBackend;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+pub(crate) use spec::resolve_native_spec;
 use spec::{Kind, Spec};
 use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
@@ -172,6 +173,20 @@ impl NativeEndpoint {
     fn lease<'py>(&self, py: Python<'py>) -> PyResult<Lease<'py>> {
         self.try_lease(py)
             .ok_or_else(|| PyRuntimeError::new_err("native connector is closed"))
+    }
+
+    /// The provider owns a separate source buffer through the terminal
+    /// acknowledgement. A successful read transfers an independent tensor
+    /// to the caller. Pool-backed raw endpoints must not opt in.
+    pub(crate) fn owns_kv_tensors(&self) -> bool {
+        #[cfg(feature = "control-zmq")]
+        {
+            self.nixl.is_some()
+        }
+        #[cfg(not(feature = "control-zmq"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn put_object(

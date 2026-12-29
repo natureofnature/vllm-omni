@@ -169,7 +169,7 @@ impl Session {
         caches: &Bound<'py, PyAny>,
         block_size: usize,
         cache_dtype: &str,
-    ) -> PyResult<Vec<(String, Bound<'py, PyBytes>)>> {
+    ) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
         if !self.cfg.send {
             return Err(invalid("KV sender disabled"));
         }
@@ -200,20 +200,27 @@ impl Session {
             .topo
             .send_keys(&row.wire, &from, &to)
             .map_err(invalid)?;
+        let raw = self.endpoint()?.owns_kv_tensors();
         let mut packets = Vec::with_capacity(keys.len());
         for (key, rank) in keys {
-            packets.push((key, wire::encode(payload.for_target(self.cfg.topo, rank)?)?));
+            let shard = payload.for_target(self.cfg.topo, rank)?;
+            let frame = if raw {
+                wire::encode_owned(shard)?
+            } else {
+                wire::encode(shard)?.into_any()
+            };
+            packets.push((key, frame));
         }
         Ok(packets)
     }
 
-    fn publish(&self, py: Python<'_>, key: &str, bytes: &Bound<'_, PyBytes>) -> PyResult<()> {
+    fn publish(&self, py: Python<'_>, key: &str, frame: &Bound<'_, PyAny>) -> PyResult<()> {
         let (from, to) = self.cfg.edge()?;
         for attempt in 0..3 {
             self.check()?;
             // An exception may follow publication. Retry only an explicit
             // negative receipt, which the provider guarantees is definite.
-            if self.endpoint()?.put_strict(py, &from, &to, key, bytes)?.0 {
+            if self.endpoint()?.put_strict(py, &from, &to, key, frame)?.0 {
                 self.state.lock().unwrap().sent += 1;
                 return Ok(());
             }
@@ -331,9 +338,9 @@ impl Session {
                         continue;
                     }
                 };
-                for (key, bytes) in packets {
+                for (key, frame) in packets {
                     row.attempted = true;
-                    match self.publish(py, &key, &bytes) {
+                    match self.publish(py, &key, &frame) {
                         Ok(()) => row.published.push(key),
                         Err(e) => {
                             row.error = Some(e.to_string());

@@ -15,6 +15,7 @@ mod ownership;
 mod receipt;
 mod receive;
 mod route;
+pub(super) use route::configured_sender;
 mod send;
 
 pub(super) use ownership::Ownership;

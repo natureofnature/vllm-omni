@@ -123,17 +123,45 @@ impl Topology {
     }
 }
 
-/// Same edge-specific port convention as the vLLM connector configuration.
-pub fn port(base: u32, stage: u32, rank: u32, replica: u32) -> Result<u16> {
+#[derive(Clone, Copy)]
+pub enum Purpose {
+    RequestForwarding,
+    KvTransfer,
+    Orchestrator,
+}
+
+/// A sender advertises rank zero. Apply the selected source rank once,
+/// including when the sender and receiver have unequal TP group sizes.
+pub fn rank_port(base: u16, rank: usize) -> Result<u16> {
     if rank >= 64 {
         return Err("KV rank overlaps the next replica's port range");
     }
-    if stage >= 16 {
-        return Err("KV source stage must be below 16");
+    base.checked_add((rank * 16) as u16)
+        .filter(|port| *port > 0)
+        .ok_or("transfer port outside 1..65535")
+}
+
+impl Purpose {
+    /// Same edge-specific port convention as the vLLM connector configuration.
+    pub fn port(self, base: u32, stage: u32, rank: u32, replica: u32) -> Result<u16> {
+        if stage >= 16 {
+            return Err("from_stage must be in [0, 16)");
+        }
+        let offset = match self {
+            Self::RequestForwarding => 0,
+            Self::KvTransfer => 100,
+            Self::Orchestrator => 200,
+        };
+        let first = u64::from(base) + offset + u64::from(replica) * 1024 + u64::from(stage);
+        rank_port(
+            u16::try_from(first).map_err(|_| "transfer port outside 1..65535")?,
+            rank as usize,
+        )
     }
-    let port =
-        u64::from(base) + 100 + u64::from(replica) * 1024 + u64::from(rank) * 16 + u64::from(stage);
-    u16::try_from(port).map_err(|_| "KV port outside 1..65535")
+}
+
+pub fn port(base: u32, stage: u32, rank: u32, replica: u32) -> Result<u16> {
+    Purpose::KvTransfer.port(base, stage, rank, replica)
 }
 
 pub fn sample_id(request: &str, index: usize) -> String {
@@ -188,6 +216,34 @@ mod tests {
             assert_eq!(sent.len(), source.max(target));
             assert_eq!(sent, received);
         }
+    }
+
+    #[test]
+    fn direct_and_rank_zero_projection_agree() {
+        for (purpose, offset) in [
+            (Purpose::RequestForwarding, 0),
+            (Purpose::KvTransfer, 100),
+            (Purpose::Orchestrator, 200),
+        ] {
+            let mut seen = std::collections::HashSet::new();
+            for replica in 0..3 {
+                for stage in 0..16 {
+                    let first = purpose.port(30100, stage, 0, replica).unwrap();
+                    for rank in 0..64 {
+                        let actual = purpose.port(30100, stage, rank, replica).unwrap();
+                        assert_eq!(
+                            u32::from(actual),
+                            30100 + offset + replica * 1024 + stage + rank * 16
+                        );
+                        assert_eq!(actual, rank_port(first, rank as usize).unwrap());
+                        assert!(seen.insert(actual));
+                    }
+                }
+            }
+        }
+        assert!(Purpose::RequestForwarding.port(0, 0, 0, 0).is_err());
+        assert!(rank_port(65520, 1).is_err());
+        assert_eq!(rank_port(65519, 1).unwrap(), 65535);
     }
 
     #[test]

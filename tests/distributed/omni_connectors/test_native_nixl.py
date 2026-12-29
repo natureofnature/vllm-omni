@@ -633,7 +633,7 @@ def test_three_stage_dual_role_and_port_projection(sdk):
             while port in ports:
                 port = get_open_port()
             ports.append(port)
-            extra = {"implementation": "rust", "host": HOST, "zmq_port": port - stage}
+            extra = {"implementation": "rust", "host": HOST, "zmq_port": port - stage, "metadata_query_timeout_ms": 500}
             links[str(stage), str(stage + 1)] = ConnectorSpec("NixlConnector", extra)
         config = OmniTransferConfig(connectors=links)
         chain = []

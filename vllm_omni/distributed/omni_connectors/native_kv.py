@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import Any, Protocol, TypeGuard, cast
 
 from .factory import OmniConnectorFactory, native_connector_module
-from .utils.config import ConnectorSpec
+from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
 
 
 class KVTransfer(Protocol):
@@ -182,6 +182,10 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
         extra = {k: v for k, v in connector.items() if k != "type"}
         if cfg.get("stage_id") is not None and extra.get("stage_id") is None:
             extra["stage_id"] = cfg["stage_id"]
+        if name in TRANSFER_ENGINE_CONNECTOR_NAMES:
+            from .utils.kv_utils import get_omni_replica_id
+
+            extra = module.KVTransfer.endpoint_config(cfg, groups, extra, get_omni_replica_id())
         endpoint = OmniConnectorFactory.create_connector(ConnectorSpec(name=name, extra=extra))
     try:
         return cast(KVTransfer, module.KVTransfer(cfg, endpoint, groups, collector))

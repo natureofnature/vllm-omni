@@ -4,6 +4,7 @@
 //! One-time startup projection. A producer listens on an edge/rank port,
 //! while a KV receiver learns the sender address from each request.
 
+use omni_connector_runtime::kv::Purpose;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
@@ -42,7 +43,7 @@ fn base(extra: &Bound<'_, PyDict>) -> PyResult<u32> {
 }
 
 struct Route {
-    offset: u32,
+    purpose: Purpose,
     rank: u32,
     replica: u32,
     stage: u32,
@@ -55,18 +56,15 @@ impl Route {
             .map(|s| integer(&s))
             .transpose()?
             .unwrap_or(self.stage);
-        if source >= 16 {
-            return Err(PyValueError::new_err("from_stage must be in [0, 16)"));
+        let base = base(extra)?;
+        if base == 0 && matches!(self.purpose, Purpose::KvTransfer) {
+            return Err(PyValueError::new_err(
+                "native KV transfer requires a nonzero base port",
+            ));
         }
-        let value = u64::from(base(extra)?)
-            + u64::from(self.offset)
-            + u64::from(self.replica) * 1024
-            + u64::from(self.rank) * 16
-            + u64::from(source);
-        u16::try_from(value)
-            .ok()
-            .filter(|v| *v != 0)
-            .ok_or_else(|| PyValueError::new_err("resolved transfer port must be in [1, 65535]"))
+        self.purpose
+            .port(base, source, self.rank, self.replica)
+            .map_err(PyValueError::new_err)
     }
 }
 
@@ -82,10 +80,11 @@ pub(in crate::provider) fn project(
         .map(|s| integer(&s))
         .transpose()?
         .unwrap_or(0);
-    let offset = match purpose {
-        "request_forwarding" => 0,
-        "kv_transfer" => 100,
-        "orchestrator" => 200,
+    let payload_only = purpose == "stage_payload";
+    let purpose = match purpose {
+        "request_forwarding" => Purpose::RequestForwarding,
+        "kv_transfer" | "stage_payload" => Purpose::KvTransfer,
+        "orchestrator" => Purpose::Orchestrator,
         _ => {
             return Err(PyValueError::new_err(
                 "unsupported native connector purpose",
@@ -93,7 +92,7 @@ pub(in crate::provider) fn project(
         }
     };
     let route = Route {
-        offset,
+        purpose,
         rank,
         replica,
         stage,
@@ -102,6 +101,12 @@ pub(in crate::provider) fn project(
         .get_item("role")?
         .is_some_and(|r| r.eq("receiver").unwrap_or(false))
     {
+        // A payload-only NIXL source can advertise a dynamically bound
+        // port on each receipt. Fixed ports share the stage-owner range.
+        if payload_only && (!extra.contains("zmq_port")? || base(extra)? == 0) {
+            extra.set_item("zmq_port", 0)?;
+            return Ok(());
+        }
         extra.set_item("zmq_port", route.port(extra)?)?;
         return Ok(());
     }
@@ -119,6 +124,9 @@ pub(in crate::provider) fn project(
     }
     if extra.contains("zmq_port")? {
         extra.del_item("zmq_port")?;
+    }
+    if request_scoped && matches!(purpose, Purpose::KvTransfer) {
+        return Ok(());
     }
     if let Some(config) = extra.get_item("outgoing")? {
         let outgoing = config.cast::<PyDict>()?;

@@ -83,6 +83,26 @@ The endpoint counts these calls as `unprotected_reads`. Configure the
 sender's fixed port through the normal stage route resolver so replicas
 and tensor-parallel ranks receive their own ports.
 
+For NIXL KV caches, the owner validates the TP mapping before opening
+the endpoint. Set a nonzero `zmq_port` base (default 50051). Environment
+variables in the base expand before projection. The source listens on
+`base + 100 + source_stage + 16 * local_rank + 1024 * replica_id`.
+Request forwarding and orchestration share the rank and replica formula
+with purpose offsets 0 and 200 respectively. A receiver given the source's
+rank-zero contact adds only the selected source-rank offset. This applies
+both to the engine's address and to `sender_host` plus `sender_zmq_port`
+in a KV configuration. This explicit port is the final rank-zero listener,
+including the source replica offset. A direct endpoint outside the KV
+session takes its peer's exact port. A pure KV receiver opens no listener.
+
+For payload-only diffusion the world leader alone opens the endpoint.
+A fixed nonzero base uses the same stage and replica offsets as KV.
+Omit the base or use zero for a dynamic port when each publication
+forwards its bound address. An input-only stage never binds the source
+port. An intermediate sender can also read from an upstream receipt.
+When sharing a host, use distinct bases for independent deployments and
+ensure their projected port ranges do not overlap.
+
 Every tensor input is snapshotted separately. Source clones, destination
 allocation and local stream synchronization happen on the invoking thread.
 Finish writes on other streams before calling `put`. Receivers use their own
@@ -91,6 +111,21 @@ their positions without a DMA descriptor. Non-tensor records use the native
 Omni codec. Object and structured control headers always use DRAM, including
 when the tensor payload is configured for VRAM. The reader owns the resulting
 tensors independently.
+
+With `rust_full`, a KV session can use the direct NIXL provider. A
+host-only cache uses the existing packed KV bytes. A cache with accelerator
+layers packs its header and all layers into a single uint8 tensor on that
+accelerator. Layers split across different accelerators fail before
+publication. The producer synchronizes packing before the runner releases
+its cache blocks. The provider keeps its own registration through the
+acknowledgement or unresolved transfer.
+
+The receiver accepts either encoding. It checks the frame against the
+registered length, then verifies the header, layer shapes and byte spans
+before allocating output tensors. A failed decode after a claim is terminal.
+The session rejects raw providers that lack independent tensor ownership.
+Run `tests/distributed/omni_connectors/test_rust_kv_nixl.py` for CPU
+interoperability, cancellation and malformed-frame checks.
 
 An unanswered metadata query can produce a polling miss. Retry the same key
 and peer or call `abandon_get(key)` when the request is over. A timed-out

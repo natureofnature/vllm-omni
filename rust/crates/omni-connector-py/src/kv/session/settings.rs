@@ -112,13 +112,7 @@ impl Address {
     }
 
     pub fn metadata<'py>(&self, py: Python<'py>, rank: usize) -> PyResult<Bound<'py, PyDict>> {
-        if rank >= 64 {
-            return Err(invalid("KV sender rank exceeds replica port range"));
-        }
-        let port = self
-            .port
-            .checked_add((rank * 16) as u16)
-            .ok_or_else(|| invalid("KV sender rank port overflow"))?;
+        let port = omni_connector_runtime::kv::rank_port(self.port, rank).map_err(invalid)?;
         let meta = PyDict::new(py);
         meta.set_item("source_host", &self.host)?;
         meta.set_item("source_port", port)?;
@@ -139,6 +133,7 @@ pub(super) struct Settings {
     pub target: Option<u32>,
     pub connector: Option<String>,
     pub role: Option<String>,
+    pub configured_sender: Option<Address>,
 }
 
 impl Settings {
@@ -199,10 +194,20 @@ impl Settings {
         };
         let mut connector = None;
         let mut role = None;
+        let mut configured_sender = None;
         let mut on_device = false;
         if let Some(v) = cfg.get_item("connector_config")?.filter(|v| !v.is_none()) {
             let extra = v.cast::<PyDict>()?;
             connector = Some(required(extra, "type")?.extract::<String>()?);
+            if recv && connector.as_deref() == Some("NixlConnector") {
+                // An explicitly configured cache sender advertises its
+                // already-projected rank-zero address, just like the engine.
+                configured_sender = super::stage::configured_sender(extra)?;
+                if let Some(sender) = &configured_sender {
+                    omni_connector_runtime::kv::rank_port(sender.port, topo.sizes().0 - 1)
+                        .map_err(invalid)?;
+                }
+            }
             role = extra
                 .get_item("role")?
                 .map(|s| s.extract::<String>())
@@ -237,6 +242,7 @@ impl Settings {
             target,
             connector,
             role,
+            configured_sender,
         })
     }
 

@@ -186,7 +186,22 @@ impl<'py> Reads<'_, 'py> {
                         bytes = bytes
                             .checked_add(n)
                             .ok_or_else(|| invalid("KV byte count overflow"))?;
-                        let decoded = wire::decode(data.bind(py)).and_then(|p| {
+                        let frame = data.bind(py);
+                        if endpoint.owns_kv_tensors() {
+                            // Object framing can add bytes, but a KV frame
+                            // may never exceed the registered read extent.
+                            let length = if let Ok(b) = frame.cast::<PyBytes>() {
+                                b.as_bytes().len()
+                            } else if frame.is_instance(&py.import("torch")?.getattr("Tensor")?)? {
+                                frame.call_method0("numel")?.extract::<usize>()?
+                            } else {
+                                return Err(invalid("expected packed KV bytes or tensor"));
+                            };
+                            if length > n {
+                                return Err(invalid("KV frame exceeds registered length"));
+                            }
+                        }
+                        let decoded = wire::decode(frame).and_then(|p| {
                             if p.request != plan.ids[slot.id] {
                                 return Err(invalid("KV request ID mismatch"));
                             }

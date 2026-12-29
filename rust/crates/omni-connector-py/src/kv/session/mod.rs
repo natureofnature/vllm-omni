@@ -126,7 +126,13 @@ impl Session {
     fn address(&self, per_call: Option<&Bound<'_, PyDict>>) -> PyResult<Option<Address>> {
         match Address::resolve(per_call, self.cfg.source)? {
             Some(v) => Ok(Some(v)),
-            None => Ok(self.state.lock().unwrap().address.clone()),
+            None => Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .address
+                .clone()
+                .or_else(|| self.cfg.configured_sender.clone())),
         }
     }
 }
@@ -176,8 +182,16 @@ impl KVTransfer {
             }
         }
         if let Some(endpoint) = &connector {
-            if (cfg.send || cfg.recv) && endpoint.get().supports_raw_data() {
-                return Err(invalid("raw KV endpoint requires device leases"));
+            // NIXL owns each publication and returns an independent tensor.
+            // A pooled provider would need an explicit release contract.
+            let owns = endpoint.get().owns_kv_tensors();
+            if (cfg.send || cfg.recv)
+                && (endpoint.get().supports_raw_data() != owns
+                    || owns != (cfg.connector.as_deref() == Some("NixlConnector")))
+            {
+                return Err(invalid(
+                    "KV endpoint and owned raw tensor configuration disagree",
+                ));
             }
         }
         Ok(Self(Arc::new(Session {
@@ -210,6 +224,60 @@ impl KVTransfer {
         v.setattr("target_tp_size", b)?;
         v.setattr("local_rank", r)?;
         Ok(v)
+    }
+
+    /// Project a shared KV edge once, before creating a listener. Payload-only
+    /// stages advertise their actual bind port independently of cache ports.
+    #[staticmethod]
+    fn endpoint_config<'py>(
+        config: &Bound<'py, PyDict>,
+        groups: &Bound<'py, PyDict>,
+        extra: &Bound<'py, PyDict>,
+        replica_id: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let groups = Groups::read(groups)?;
+        let settings = Settings::parse(config, false, groups.tp.rank, groups.tp.size)?;
+        let name = settings
+            .connector
+            .as_deref()
+            .ok_or_else(|| invalid("missing KV transfer connector"))?;
+        let (senders, receivers, rank) = settings.topo.sizes();
+        let cache = settings.send || settings.recv;
+        if cache && (senders.max(receivers) > 64 || settings.source.is_some_and(|s| s >= 16)) {
+            return Err(invalid(
+                "KV rank or source stage overlaps the next port range",
+            ));
+        }
+        let role = if settings.send {
+            Some("sender")
+        } else if settings.recv {
+            Some("receiver")
+        } else {
+            settings.role.as_deref()
+        };
+        let resolved = crate::provider::resolve_native_spec(
+            name,
+            extra,
+            settings.stage,
+            role,
+            settings.source,
+            settings.target,
+            Some(if cache {
+                "kv_transfer"
+            } else {
+                "stage_payload"
+            }),
+            rank as u32,
+            replica_id,
+            true,
+        )?;
+        if settings.send {
+            let port = required(&resolved, "zmq_port")?.extract::<u16>()?;
+            // Validate the entire sending TP range, including remote ranks,
+            // before any of the workers attempts to bind.
+            omni_connector_runtime::kv::rank_port(port, senders - 1 - rank).map_err(invalid)?;
+        }
+        Ok(resolved)
     }
 
     #[getter]

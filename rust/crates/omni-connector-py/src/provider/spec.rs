@@ -113,7 +113,7 @@ impl Spec {
 #[pyfunction]
 #[pyo3(signature=(name, extra, *, stage_id=None, role=None, from_stage=None, to_stage=None, purpose=None, local_rank=0, replica_id=0, request_scoped=false))]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_native_spec<'py>(
+pub(crate) fn resolve_native_spec<'py>(
     name: &str,
     extra: &Bound<'py, PyDict>,
     stage_id: Option<u32>,

@@ -80,7 +80,12 @@ pub(super) fn configured_peer(config: &Bound<'_, PyAny>) -> PyResult<Option<Addr
     else {
         return Ok(None);
     };
-    let spec = spec.cast::<PyDict>()?;
+    configured_sender(spec.cast::<PyDict>()?)
+}
+
+pub(in crate::kv::session) fn configured_sender(
+    spec: &Bound<'_, PyDict>,
+) -> PyResult<Option<Address>> {
     if let Some(name) = spec.get_item("sender_host")?.filter(|name| !name.is_none()) {
         let host = name.extract::<String>()?;
         if discovery(&host) {

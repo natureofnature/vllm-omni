@@ -892,4 +892,13 @@ def resolve_omni_kv_config_for_stage(
         omni_from = str(from_s)
         omni_to = stage_id_str
 
+    if (
+        omni_conn_cfg is not None
+        and omni_conn_cfg["type"] in TRANSFER_ENGINE_CONNECTOR_NAMES
+        and omni_conn_cfg.get("role") == "auto"
+        and native_connector_requested(omni_conn_cfg)
+    ):
+        # Project neutral declarations before clients advertise the sender.
+        omni_conn_cfg["role"] = "sender" if outgoing else "receiver"
+
     return omni_conn_cfg, omni_from, omni_to

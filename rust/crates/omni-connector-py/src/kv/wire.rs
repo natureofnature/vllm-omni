@@ -305,8 +305,16 @@ fn with_stream_fence<T>(
 }
 
 pub(super) fn encode_tensor(data: Packet<'_>) -> PyResult<Bound<'_, PyAny>> {
-    let py = data.metadata.py();
-    let torch = py.import("torch")?;
+    encode_selected(data, false)
+}
+
+/// Keep host-only layers on the byte path. Mixed or accelerator layers
+/// share one device frame, synchronized before the cache lease can end.
+pub(super) fn encode_owned(data: Packet<'_>) -> PyResult<Bound<'_, PyAny>> {
+    encode_selected(data, true)
+}
+
+fn encode_selected(data: Packet<'_>, host_bytes: bool) -> PyResult<Bound<'_, PyAny>> {
     let mut target: Option<Bound<'_, PyAny>> = None;
     for tensor in data.layers.iter().flatten().flatten() {
         let device = tensor.getattr("device")?;
@@ -320,8 +328,12 @@ pub(super) fn encode_tensor(data: Packet<'_>) -> PyResult<Bound<'_, PyAny>> {
         }
     }
     let Some(device) = target else {
+        if host_bytes {
+            return Ok(encode(data)?.into_any());
+        }
         return pack_tensor(data, None);
     };
+    let torch = data.metadata.py().import("torch")?;
     with_stream_fence(&torch, &device, || pack_tensor(data, Some(&device)))
 }
 

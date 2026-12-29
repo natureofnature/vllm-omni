@@ -26,6 +26,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.distributed.omni_connectors.utils.config import (
     TRANSFER_ENGINE_CONNECTOR_NAMES,
+    native_connector_requested,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import (
     KV_TRANSFER_PORT_OFFSET,
@@ -390,6 +391,19 @@ class StageEngineCoreClientBase(_StageClientBase):
         connector_config = omni_kv_config.get("connector_config")
         if not isinstance(connector_config, dict):
             return None
+        if connector_config.get("type") in TRANSFER_ENGINE_CONNECTOR_NAMES and native_connector_requested(
+            connector_config
+        ):
+            # Direct omni_kv_config can bypass the transfer graph resolver.
+            connector_config = connector_config.copy()
+            if connector_config.get("role") in (None, "auto"):
+                sender = omni_kv_config.get("need_send_cache") or (
+                    not omni_kv_config.get("need_recv_cache")
+                    and str(omni_kv_config.get("omni_from_stage")) == str(self.stage_id)
+                )
+                connector_config["role"] = "sender" if sender else "receiver"
+            if omni_kv_config.get("need_send_cache"):
+                connector_config.setdefault("zmq_port", 50051)
         return connector_config
 
     def _build_payload_sender_info(self) -> dict[str, Any] | None:
