@@ -11,6 +11,7 @@ mod speech;
 mod text;
 
 use super::context::{Call, EngineProcessor, Guard};
+use super::models::first;
 use crate::policy::{attr, ops::get, InputTransform};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -66,17 +67,6 @@ fn additional<'py>(prompt: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyDict>> 
     } else {
         Ok(PyDict::new(prompt.py()))
     }
-}
-
-fn first<'py>(info: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
-    let value = get(info, key)?;
-    if let Ok(values) = value.cast::<PyList>() {
-        if values.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(values.get_item(0)?));
-    }
-    Ok((!value.is_none()).then_some(value))
 }
 
 fn flag(info: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {

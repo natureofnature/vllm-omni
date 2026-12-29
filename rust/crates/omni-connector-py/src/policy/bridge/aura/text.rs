@@ -5,12 +5,8 @@ use super::*;
 use regex::{NoExpand, Regex};
 use std::sync::LazyLock;
 
-fn whitespace(c: char) -> bool {
-    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
-}
-pub(super) fn strip(text: &str) -> &str {
-    text.trim_matches(whitespace)
-}
+pub(super) use super::super::models::strip;
+use super::super::models::whitespace;
 
 fn completion<'py>(source: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let outputs = attr(source, "outputs")?;

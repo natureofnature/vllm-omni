@@ -5,7 +5,7 @@
 
 use crate::policy::{attr, ops::get};
 use pyo3::prelude::*;
-use pyo3::types::{PyCFunction, PyDict};
+use pyo3::types::{PyCFunction, PyDict, PyList};
 
 pub(super) struct Tools {
     pub tokenizer: Py<PyAny>,
@@ -89,20 +89,53 @@ pub(super) fn length<'py>(
                 .unbind())
         })?;
     let kw = PyDict::new(py);
-    kw.set_item("task_type", task)?;
-    kw.set_item("additional_information", info)?;
-    kw.set_item("tokenize_prompt", tokenize)?;
     for (key, table) in [
         ("codec_language_id", &tools.languages),
         ("spk_is_dialect", &tools.dialects),
     ] {
         kw.set_item(key, table.as_ref().map(|v| v.bind(py).copy()).transpose()?)?;
     }
+    estimate(info, task, tokenize, &kw)
+}
+
+pub(super) fn estimate<'py>(
+    info: &Bound<'py, PyDict>,
+    task: &str,
+    tokenize: Bound<'py, PyCFunction>,
+    kw: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = info.py();
+    kw.set_item("task_type", task)?;
+    kw.set_item("additional_information", info)?;
+    kw.set_item("tokenize_prompt", tokenize)?;
     py.import("vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder")?
         .getattr("Qwen3TTSPromptEmbedsBuilder")?
         .call_method(
             "estimate_prompt_len_from_additional_information",
             (),
-            Some(&kw),
+            Some(kw),
         )
+}
+
+/// Python also treats the four ASCII information separators as whitespace.
+pub(super) fn whitespace(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+pub(super) fn strip(text: &str) -> &str {
+    text.trim_matches(whitespace)
+}
+
+/// AURA and JoyAI both take the first list item, even an explicit None.
+pub(super) fn first<'py>(
+    info: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let value = get(info, key)?;
+    if let Ok(values) = value.cast::<PyList>() {
+        if values.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(values.get_item(0)?));
+    }
+    Ok((!value.is_none()).then_some(value))
 }

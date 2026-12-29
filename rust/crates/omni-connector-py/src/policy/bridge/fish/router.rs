@@ -6,10 +6,7 @@
 
 use super::*;
 
-/// Python's str.strip includes the four ASCII information separators.
-pub(super) fn strip(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
-}
+pub(super) use super::super::models::strip;
 
 fn routed(mut text: &str) -> String {
     if text.contains("</think>") || strip(text).starts_with("<think>") {

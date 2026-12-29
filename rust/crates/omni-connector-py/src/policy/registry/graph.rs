@@ -31,7 +31,7 @@ impl Node {
     fn accepts(&self, source: &Node, edge: &Edge) -> bool {
         let worker = edge.worker();
         if source.role() != edge.from
-            || source.role() == ASR && !source.multimodal
+            || matches!(source.role(), ASR | JOY) && !source.multimodal
             || self.role() != edge.to
             || source.async_chunk != edge.mode.streaming()
             || self.async_chunk != edge.target_mode().streaming()
@@ -154,7 +154,7 @@ impl Projection {
             && nodes[0].multimodal
             && nodes[1].role() == ("turn_controller", "ar");
         let duplex = fish
-            || nodes[0].role() == ASR
+            || matches!(nodes[0].role(), ASR | JOY)
             || nodes[0].role() == ("personaplex", "ar")
             || nodes[0].processor.as_deref() == Some(QWEN3_STREAM) && nodes.len() == 3;
         if nodes.iter().any(|n| n.session != session)

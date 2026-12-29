@@ -167,6 +167,7 @@ const fn engine_prompt(source: &'static str, target: &'static str, input: &'stat
     }
 }
 
+const JOY: Role = ("joyvl", "ar");
 const ASR: Role = ("asr", "ar");
 const AURA: Role = ("aura", "ar");
 const JUDGE: Role = ("response_judge", "ar");
@@ -194,6 +195,14 @@ const fn engine_bridge(
         can_end: false,
     }
 }
+static ASR_TO_JOY: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.joyai_vl_interaction.asr_to_joyai",
+    bridge::joyai::asr,
+);
+static JOY_TO_TTS: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.joyai_vl_interaction.joyai_action_to_tts",
+    bridge::joyai::talker,
+);
 static ASR_TO_JUDGE: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.aura_omni.asr2judge",
     bridge::aura::judge::before,
@@ -365,6 +374,10 @@ const fn diffusion_prompt(
 }
 
 static EDGES: &[Edge] = &[
+    engine_bridge((ASR, JOY), (Mode::Full, Mode::Full), &ASR_TO_JOY, Context::Model, true, true),
+    engine_bridge((ASR, JOY), (Mode::Stream, Mode::Stream), &ASR_TO_JOY, Context::Model, true, true),
+    engine_bridge((JOY, TTS), (Mode::Full, Mode::Full), &JOY_TO_TTS, Context::Model, false, true),
+    engine_bridge((JOY, TTS), (Mode::Stream, Mode::Stream), &JOY_TO_TTS, Context::Model, false, true),
     engine_bridge((ASR, JUDGE), (Mode::Full, Mode::Full), &ASR_TO_JUDGE, Context::Model, false, true),
     engine_bridge((ASR, JUDGE), (Mode::Stream, Mode::Stream), &ASR_TO_JUDGE, Context::Model, false, true),
     engine_bridge((JUDGE, AURA), (Mode::Full, Mode::Full), &JUDGE_TO_AURA, Context::Model, true, false),
