@@ -203,7 +203,7 @@ type Outcome = (&'static str, Option<String>);
 #[pymethods]
 impl Endpoint {
     #[new]
-    #[pyo3(signature=(stage,model_mode,async_chunk,extra,max_active,*,resumable=false,pending_generation=false,input_wait_timeout_s=0.0))]
+    #[pyo3(signature=(stage,model_mode,async_chunk,extra,max_active,*,resumable=false,pending_generation=false,input_wait_timeout_s=0.0,route=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -215,6 +215,7 @@ impl Endpoint {
         resumable: bool,
         pending_generation: bool,
         input_wait_timeout_s: f64,
+        route: Option<Py<crate::policy::StageRoute>>,
     ) -> PyResult<Self> {
         let config = Config::parse(stage, async_chunk, extra, max_active, input_wait_timeout_s)?;
         let mut receiver = Receiver::new(
@@ -224,6 +225,7 @@ impl Endpoint {
             model_mode,
             resumable,
             pending_generation,
+            route,
         )?;
         let (engine, providers) = match extra.get_item("runtime_links")? {
             Some(links) => {

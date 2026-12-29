@@ -9,7 +9,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList, PySet, PyTuple, PyType};
 
+use crate::policy::Readiness;
+
 pub(super) struct Schema {
+    readiness: Readiness,
     pub(super) ar: bool,
     pub(super) resumable: bool,
     pub(super) pending_generation: bool,
@@ -69,9 +72,16 @@ fn control(section: &str, key: &str) -> bool {
 }
 
 impl Schema {
-    pub(super) fn new(py: Python<'_>, ar: bool, resumable: bool, pending: bool) -> PyResult<Self> {
+    pub(super) fn new(
+        py: Python<'_>,
+        ar: bool,
+        resumable: bool,
+        pending: bool,
+        readiness: Readiness,
+    ) -> PyResult<Self> {
         let torch = py.import("torch")?;
         Ok(Self {
+            readiness,
             ar,
             resumable,
             pending_generation: pending && !ar,
@@ -138,6 +148,55 @@ impl Schema {
         Ok(false)
     }
 
+    // Music 3 carries the conditioning itself. Codes are optional debug
+    // output. Validate an incoming span before committing any state, solely
+    // from tensor metadata, and use the engine's own window budget.
+    fn acoustic_windows(
+        &self,
+        incoming: &Bound<'_, PyDict>,
+        codes: Option<&Bound<'_, PyAny>>,
+        finished: bool,
+    ) -> PyResult<Option<usize>> {
+        let Readiness::LatentWindows(windows) = self.readiness else {
+            return Ok(None);
+        };
+        let Some(latent) = incoming.get_item("latent")?.filter(|v| !v.is_none()) else {
+            return if finished && codes.is_none() {
+                Ok(None)
+            } else {
+                Err(PyValueError::new_err(
+                    "MiniMax Music 3 missing acoustic latent",
+                ))
+            };
+        };
+        let invalid = || PyValueError::new_err("invalid MiniMax Music 3 acoustic span");
+        if !self.is_tensor(&latent)? {
+            return Err(invalid());
+        }
+        let shape = latent.getattr("shape")?.extract::<Vec<usize>>()?;
+        let [n, width] = shape.as_slice() else {
+            return Err(invalid());
+        };
+        if *n == 0 || *width != windows.features {
+            return Err(invalid());
+        }
+        if let Some(meta) = section(incoming, "meta")? {
+            if let Some(frames) = meta.get_item("codec_chunk_frames")? {
+                if !frames.is_exact_instance_of::<PyInt>() || frames.extract::<usize>()? != *n {
+                    return Err(invalid());
+                }
+            }
+        }
+        if let Some(codes) = codes {
+            if !self.is_tensor(codes)?
+                || codes.getattr("shape")?.extract::<Vec<usize>>()? != [*n, windows.codebooks]
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(Some(n.div_ceil(windows.hop.get())))
+    }
+
     pub(super) fn chunk(
         &self,
         incoming: &Bound<'_, PyDict>,
@@ -146,6 +205,7 @@ impl Schema {
     ) -> PyResult<Option<Chunk>> {
         let payload = match previous {
             Some(old) if self.ar => self.merge(old, incoming)?,
+            Some(_) if matches!(self.readiness, Readiness::LatentWindows(_)) => incoming.clone(),
             Some(old) => {
                 // A metadata-only generation snapshot can be followed by
                 // another claim before the model has taken the cache.
@@ -166,7 +226,8 @@ impl Schema {
         };
         let boundary = Boundary::read(self, source, self.resumable)?;
         let codes = audio(incoming)?;
-        if !self.ar && !boundary.finished && !boundary.segment {
+        let windows = self.acoustic_windows(incoming, codes.as_ref(), boundary.finished)?;
+        if windows.is_none() && !self.ar && !boundary.finished && !boundary.segment {
             let Some(codes) = &codes else { return Ok(None) };
             if !self.content(codes)? {
                 return Ok(None);
@@ -175,7 +236,14 @@ impl Schema {
         // Readiness depends on newly arrived rows, not what the model has
         // yet to consume from earlier chunks.
         let consumable = self.consumable(incoming, codes.as_ref())?;
-        let update = self.metadata(source, previous_update, &boundary, consumable, !meta_only)?;
+        let update = self.metadata(
+            source,
+            previous_update,
+            &boundary,
+            consumable,
+            !meta_only,
+            windows,
+        )?;
         Ok(Some(Chunk {
             payload: payload.unbind(),
             update,

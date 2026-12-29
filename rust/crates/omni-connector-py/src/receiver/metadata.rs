@@ -153,7 +153,7 @@ impl Schema {
     ) -> PyResult<(Option<Py<PyAny>>, bool)> {
         let boundary = Boundary::read(self, data, false)?;
         Ok((
-            self.metadata(data, None, &boundary, true, true)?,
+            self.metadata(data, None, &boundary, true, true, None)?,
             boundary.skip,
         ))
     }
@@ -165,6 +165,7 @@ impl Schema {
         boundary: &Boundary,
         consumable: bool,
         allow_flat_length: bool,
+        fallback_windows: Option<usize>,
     ) -> PyResult<Option<Py<PyAny>>> {
         let py = data.py();
         let meta = section(data, "meta")?.unwrap_or_else(|| PyDict::new(py));
@@ -185,6 +186,8 @@ impl Schema {
             };
             if let Some(ids) = ids {
                 prompt = Some(PyTuple::new(py, prompt_ids(&ids)?)?);
+            } else if let Some(n) = fallback_windows {
+                prompt = Some(PyTuple::new(py, std::iter::repeat_n(0, n))?);
             }
             if self.resumable && !consumable && (boundary.finished || boundary.segment) {
                 prompt = Some(PyTuple::empty(py));

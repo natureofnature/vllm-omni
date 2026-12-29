@@ -225,7 +225,21 @@ static MOSS_INPUT: Input = Input::new(
     audio::moss_input,
 );
 
+static MUSIC3_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minimax_music3.ar2acoustic",
+    audio::music3_input,
+);
+
 const EDGES: &[Edge] = &[
+    engine_prompt("minimax_music3_ar", "minimax_music3_acoustic", &MUSIC3_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.minimax_music3.ar2acoustic_async_chunk",
+        audio::music3_stream,
+        "minimax_music3_ar",
+        "minimax_music3_acoustic",
+        None,
+    ),
     engine_prompt("moss_tts", "moss_tts_codec", &MOSS_INPUT),
     engine_prompt("moss_tts_local", "moss_tts_local_codec", &MOSS_INPUT),
     codec(
@@ -697,7 +711,7 @@ pub(super) fn resolve(
 }
 
 #[pyclass(frozen, module = "_omni_shm")]
-pub(super) struct StageRoute {
+pub(crate) struct StageRoute {
     #[pyo3(get)]
     stage: u32,
     #[pyo3(get)]
@@ -711,7 +725,37 @@ pub(super) struct StageRoute {
     engine_target: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Readiness {
+    #[default]
+    Codes,
+    LatentWindows(audio::music3::AcousticWindows),
+}
+
 impl StageRoute {
+    pub(crate) fn readiness(
+        &self,
+        py: Python<'_>,
+        stage: u32,
+        worker: &str,
+        streaming: bool,
+    ) -> PyResult<Readiness> {
+        if self.stage != stage || self.worker_type != worker || self.async_chunk != streaming {
+            return Err(PyValueError::new_err(
+                "rust_full receive route does not match the endpoint",
+            ));
+        }
+        if self.inbound().is_some()
+            && streaming
+            && self.role() == ("minimax_music3_acoustic", "generation")
+        {
+            return Ok(Readiness::LatentWindows(
+                audio::music3::AcousticWindows::read(py)?,
+            ));
+        }
+        Ok(Readiness::Codes)
+    }
+
     fn role(&self) -> (&str, &str) {
         (&self.model_stage, &self.worker_type)
     }

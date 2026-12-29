@@ -394,6 +394,7 @@ class RustFullDataPlane:
                 resumable=uses_native_resumable_speech(model_config),
                 pending_generation=bool(getattr(model_config, "supports_pending_generation", False)),
                 input_wait_timeout_s=DEFAULT_INPUT_WAIT_TIMEOUT_S,
+                route=self._route,
             )
             check_provider_report(
                 self._provider_links,

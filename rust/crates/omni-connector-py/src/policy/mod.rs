@@ -8,6 +8,7 @@ mod audio;
 mod omni;
 pub(crate) mod ops;
 mod registry;
+pub(crate) use registry::{Readiness, StageRoute};
 mod rows;
 pub(crate) use rows::Rows;
 mod tts;
@@ -73,6 +74,9 @@ trait StagePolicy: Send + Sync {
     }
     fn allows_segments(&self) -> bool {
         true
+    }
+    fn terminal_sent(&self, _stream: &str) -> bool {
+        false
     }
     fn row_width(&self) -> Option<usize> {
         None
@@ -155,6 +159,10 @@ impl Compiled {
     pub(crate) fn suppress_client(&self) -> bool {
         self.policy.suppress_client()
     }
+    pub(crate) fn terminal_sent(&self, stream: &str) -> bool {
+        self.policy.terminal_sent(stream)
+    }
+
     pub(crate) fn allows_segments(&self) -> bool {
         self.policy.allows_segments()
     }

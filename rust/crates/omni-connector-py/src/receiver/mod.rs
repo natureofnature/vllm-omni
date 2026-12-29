@@ -249,6 +249,7 @@ impl Receiver {
 #[pymethods]
 impl Receiver {
     #[new]
+    #[pyo3(signature=(stage,async_chunk,model_mode,resumable,pending_generation,*,route=None))]
     pub(crate) fn new(
         py: Python<'_>,
         stage: u32,
@@ -256,11 +257,22 @@ impl Receiver {
         model_mode: &str,
         resumable: bool,
         pending_generation: bool,
+        route: Option<Py<crate::policy::StageRoute>>,
     ) -> PyResult<Self> {
+        let readiness = route
+            .map(|r| r.get().readiness(py, stage, model_mode, async_chunk))
+            .transpose()?
+            .unwrap_or_default();
         Ok(Self {
             stage,
             streaming: async_chunk,
-            schema: Schema::new(py, model_mode == "ar", resumable, pending_generation)?,
+            schema: Schema::new(
+                py,
+                model_mode == "ar",
+                resumable,
+                pending_generation,
+                readiness,
+            )?,
             registrations: HashMap::new(),
             operations: HashMap::new(),
             waiting: Requests::new(),

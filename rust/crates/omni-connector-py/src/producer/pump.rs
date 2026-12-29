@@ -23,6 +23,7 @@ struct State {
     index: usize,
     pending: Option<VecDeque<(u64, Frame)>>,
     terminal: Option<u64>,
+    terminal_emitted: bool,
     failed: bool,
     full: Accumulator,
 }
@@ -327,7 +328,16 @@ impl Worker {
             crate::policy::Origin::Live(&state.history.ids),
         )?;
         let packet = match payload {
-            Some(packet) => packet,
+            Some(packet) => {
+                // Only a policy emitting its own terminal span can opt out
+                // of the later synthetic marker. Keep the latch on this
+                // epoch, even if policy state or token history is reset.
+                if segment.is_none() && policy.terminal_sent(&epoch.stream) {
+                    state.terminal_emitted = true;
+                }
+                packet
+            }
+            None if finished && segment.is_none() && state.terminal_emitted => return Ok(None),
             None if finished || segment_end => {
                 if !role.streaming {
                     self.withheld += 1;

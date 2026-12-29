@@ -12,6 +12,7 @@ mod full;
 mod higgs;
 mod mimo;
 mod moss;
+pub(in crate::policy) mod music3;
 mod persona;
 pub(in crate::policy) mod samples;
 mod schedule;
@@ -31,6 +32,7 @@ pub(super) use full::{covo_full, covo_input, liquid_full, liquid_input};
 pub(super) use higgs::{higgs_full, higgs_input, higgs_v2, higgs_v2_input, higgs_v3};
 pub(super) use mimo::{mimo_full, mimo_input, mimo_stream};
 pub(super) use moss::{moss_delay, moss_input, moss_raw};
+pub(super) use music3::{music3_input, music3_stream};
 pub(super) use persona::{persona_full, persona_input, persona_stream};
 pub(super) use stream::{audio8, breeze, fish_omni, fish_speech, liquid, voxtral};
 
