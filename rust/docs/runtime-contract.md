@@ -5,7 +5,9 @@ send**. Its tests inject time and publication evidence. They run without
 Python, GPUs, worker threads or shared memory. The crate has no transport
 backend or binding and leaves the Python connector unchanged.
 
-Run from `rust/` with Cargo, rustfmt and Clippy installed.
+The [native SHM backend](native-shm.md) and its Python helper live in
+separate crates. Run these checks from `rust/` after fetching the locked
+dependencies with Cargo.
 
 ```sh
 cargo test --locked --offline --workspace

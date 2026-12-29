@@ -1,3 +1,3 @@
 [workspace]
 resolver = "2"
-members = ["crates/omni-connector-core"]
+members = ["crates/omni-connector-core", "crates/omni-connector-shm", "crates/omni-connector-py"]
