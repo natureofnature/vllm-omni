@@ -16,7 +16,7 @@ const NDARRAY: &str = "__ndarray__";
 const IMAGE: &str = "__pil_image__";
 const MAX_RANK: usize = 64;
 
-fn tensor_width(dtype: &str) -> PyResult<usize> {
+pub(crate) fn tensor_width(dtype: &str) -> PyResult<usize> {
     Ok(match dtype {
         "bool" | "int8" | "uint8" | "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e5m2"
         | "float8_e5m2fnuz" | "float8_e8m0fnu" => 1,

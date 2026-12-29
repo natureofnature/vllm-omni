@@ -60,6 +60,18 @@ fn discovery_discloses_no_addresses_and_does_not_grow_legacy_history() {
         inspect(),
         Discovery::Published(charge.generation().to_owned())
     );
+    let sized = Discovery::sized_request("k").unwrap();
+    let reply = table.respond(&sized);
+    assert_eq!(
+        Discovery::decode_sized(&reply).unwrap(),
+        (inspect(), Some(charge.size()))
+    );
+    assert!(Discovery::decode_sized(&reply[..reply.len() - 1]).is_err());
+    assert_eq!(
+        Discovery::decode_sized(NOT_FOUND).unwrap(),
+        (Discovery::Legacy, None)
+    );
+    assert_eq!(table.respond(&[sized.as_slice(), b"x"].concat()), NOT_FOUND);
     assert_eq!(table.usage().claims, 0);
     let exact = reader(&charge);
     assert_ne!(table.respond(&exact.encode(false).unwrap()), NOT_FOUND);

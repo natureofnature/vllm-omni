@@ -127,13 +127,25 @@ pub enum Discovery {
 
 impl Discovery {
     pub fn request(key: &str) -> io::Result<Vec<u8>> {
+        Self::probe(key, false)
+    }
+
+    pub fn sized_request(key: &str) -> io::Result<Vec<u8>> {
+        Self::probe(key, true)
+    }
+
+    fn probe(key: &str, sized: bool) -> io::Result<Vec<u8>> {
         if !valid_key(key) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut body = GET.to_vec();
-        write::write_map_len(&mut body, 1)?;
+        write::write_map_len(&mut body, if sized { 2 } else { 1 })?;
         write::write_str(&mut body, "key")?;
         write::write_str(&mut body, key)?;
+        if sized {
+            write::write_str(&mut body, "size")?;
+            write::write_bool(&mut body, true)?;
+        }
         Ok(body)
     }
 
@@ -152,16 +164,42 @@ impl Discovery {
         Err(io::ErrorKind::InvalidData.into())
     }
 
-    pub(super) fn key(bytes: &[u8]) -> Option<&str> {
+    /// An optional eight-byte size is bound to the exact generation.
+    /// Peers predating the probe can answer NOT_FOUND. In that case a
+    /// client can repeat the original no-claim discovery request.
+    pub fn decode_sized(reply: &[u8]) -> io::Result<(Self, Option<usize>)> {
+        let split = DISCOVERED.len() + 32;
+        if reply.len() == split + 8 {
+            let bytes = u64::from_be_bytes(reply[split..].try_into().expect("eight bytes"));
+            return Ok((
+                Self::decode(&reply[..split])?,
+                Some(usize::try_from(bytes).map_err(|_| io::ErrorKind::InvalidData)?),
+            ));
+        }
+        Ok((Self::decode(reply)?, None))
+    }
+
+    pub(super) fn key(bytes: &[u8]) -> Option<(&str, bool)> {
         let mut data = bytes.strip_prefix(GET)?;
-        if read::read_map_len(&mut data).ok()? != 1 || text(&mut data, 16)? != "key" {
+        let fields = read::read_map_len(&mut data).ok()?;
+        if !matches!(fields, 1 | 2) || text(&mut data, 16)? != "key" {
             return None;
         }
         let key = text(&mut data, MAX_KEY)?;
-        data.is_empty().then_some(key)
+        if fields == 2 && (text(&mut data, 16)? != "size" || !read::read_bool(&mut data).ok()?) {
+            return None;
+        }
+        data.is_empty().then_some((key, fields == 2))
     }
 
-    pub(super) fn reply(generation: Option<&str>) -> Vec<u8> {
-        [DISCOVERED, generation.unwrap_or_default().as_bytes()].concat()
+    pub(super) fn reply(generation: Option<(&str, usize)>, sized: bool) -> Vec<u8> {
+        let mut bytes = DISCOVERED.to_vec();
+        if let Some((id, size)) = generation {
+            bytes.extend_from_slice(id.as_bytes());
+            if sized {
+                bytes.extend_from_slice(&(size as u64).to_be_bytes());
+            }
+        }
+        bytes
     }
 }

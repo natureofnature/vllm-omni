@@ -13,6 +13,8 @@ use pyo3::types::{PyBool, PyDict};
 pub(super) enum Kind {
     Shm,
     Store(store::Config),
+    #[cfg(feature = "control-zmq")]
+    Nixl(super::device::nixl::Config),
 }
 
 pub(super) struct Spec {
@@ -50,6 +52,14 @@ impl Spec {
             "SharedMemoryConnector" => Kind::Shm,
             "MooncakeStoreConnector" => Kind::Store(store::Config::mooncake(extra)?),
             "YuanrongConnector" => Kind::Store(store::Config::yuanrong(extra)?),
+            #[cfg(feature = "control-zmq")]
+            "NixlConnector" => Kind::Nixl(super::device::nixl::Config::parse(extra)?),
+            #[cfg(not(feature = "control-zmq"))]
+            "NixlConnector" => {
+                return Err(PyValueError::new_err(
+                    "native NixlConnector requires a build with --features control-zmq",
+                ))
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported native connector: {name}"
@@ -101,7 +111,8 @@ impl Spec {
 }
 
 #[pyfunction]
-#[pyo3(signature=(name, extra, *, stage_id=None, role=None, from_stage=None, to_stage=None))]
+#[pyo3(signature=(name, extra, *, stage_id=None, role=None, from_stage=None, to_stage=None, purpose=None, local_rank=0, replica_id=0, request_scoped=false))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_native_spec<'py>(
     name: &str,
     extra: &Bound<'py, PyDict>,
@@ -109,6 +120,10 @@ pub(super) fn resolve_native_spec<'py>(
     role: Option<&str>,
     from_stage: Option<u32>,
     to_stage: Option<u32>,
+    purpose: Option<&str>,
+    local_rank: u32,
+    replica_id: u32,
+    request_scoped: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = extra.copy()?;
     for (field, id) in [
@@ -153,6 +168,14 @@ pub(super) fn resolve_native_spec<'py>(
         }
         out.set_item("role", role)?;
     }
+    #[cfg(feature = "control-zmq")]
+    if name == "NixlConnector" {
+        if let Some(purpose) = purpose {
+            super::device::route::project(&out, purpose, local_rank, replica_id, request_scoped)?;
+        }
+    }
+    #[cfg(not(feature = "control-zmq"))]
+    let _ = (purpose, local_rank, replica_id, request_scoped);
     Spec::parse(name, &out)?;
     out.set_item("implementation", "rust")?;
     Ok(out)

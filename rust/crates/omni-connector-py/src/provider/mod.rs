@@ -5,6 +5,8 @@
 //! A short owner lock leases the selected provider. No Python call, SDK call,
 //! blocking wait or provider destruction occurs under that lock.
 
+#[cfg(feature = "control-zmq")]
+mod device;
 pub(crate) mod ordered;
 mod shm;
 mod spec;
@@ -26,6 +28,8 @@ pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
 pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "control-zmq")]
+    module.add("NATIVE_NIXL_API_VERSION", 1)?;
     module.add("NATIVE_ENDPOINT_API_VERSION", 1)?;
     module.add("RUNTIME_PROVIDER_API_VERSION", 1)?;
     module.add_class::<NativeEndpoint>()?;
@@ -52,10 +56,14 @@ fn permanent(py: Python<'_>, reason: impl std::fmt::Display) -> PyErr {
 enum Provider {
     Shm(Box<ShmBackend>),
     Store(Arc<store::Store>),
+    #[cfg(feature = "control-zmq")]
+    Nixl(Arc<device::nixl::Nixl>),
 }
 
 fn retire(py: Python<'_>, provider: Provider) -> PyResult<()> {
     match provider {
+        #[cfg(feature = "control-zmq")]
+        Provider::Nixl(endpoint) => endpoint.stop(),
         Provider::Shm(backend) => py.detach(|| drop(backend)),
         Provider::Store(store) => {
             if let Some(workers) = store.workers() {
@@ -103,6 +111,8 @@ pub(crate) struct NativeEndpoint {
     owner: Mutex<Option<Arc<Provider>>>,
     closing: Mutex<()>,
     store_workers: Option<Arc<store::Workers>>,
+    #[cfg(feature = "control-zmq")]
+    nixl: Option<Arc<device::nixl::Nixl>>,
     puts: AtomicU64,
     gets: AtomicU64,
     sent: AtomicU64,
@@ -118,6 +128,8 @@ impl NativeEndpoint {
         let config = extra.copy()?;
         config.set_item("implementation", "rust")?;
         let (provider, store_workers) = match spec.kind {
+            #[cfg(feature = "control-zmq")]
+            Kind::Nixl(options) => (Provider::Nixl(device::nixl::Nixl::open(py, options)?), None),
             Kind::Shm => (
                 Provider::Shm(Box::new(py.detach(|| {
                     ShmBackend::open(spec.scope.as_deref(), spec.stage, spec.atomic, spec.wakeups)
@@ -136,6 +148,11 @@ impl NativeEndpoint {
             stage_id: spec.stage.map_or(-1, i64::from),
             config: config.unbind(),
             store_workers,
+            #[cfg(feature = "control-zmq")]
+            nixl: match &provider {
+                Provider::Nixl(endpoint) => Some(endpoint.clone()),
+                _ => None,
+            },
             owner: Mutex::new(Some(Arc::new(provider))),
             closing: Mutex::new(()),
             puts: AtomicU64::default(),
@@ -190,8 +207,15 @@ impl NativeEndpoint {
         obj: &Bound<'_, PyAny>,
         strict: bool,
     ) -> PyResult<Put> {
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            let _lease = self.lease(py)?;
+            return Ok(self.count_put(endpoint.put(py, key, obj)?));
+        }
         let bytes = codec::encode(py, obj)?;
         let result = match &*self.lease(py)? {
+            #[cfg(feature = "control-zmq")]
+            Provider::Nixl(_) => unreachable!("raw publication is handled before encoding"),
             Provider::Shm(backend) => shm::publish(py, backend, to, key, &bytes)?,
             Provider::Store(store) => store.put(
                 py,
@@ -200,11 +224,15 @@ impl NativeEndpoint {
                 strict,
             )?,
         };
+        Ok(self.count_put(result))
+    }
+
+    fn count_put(&self, result: Put) -> Put {
         if result.0 {
             self.puts.fetch_add(1, Relaxed);
             self.sent.fetch_add(result.1 as u64, Relaxed);
         }
-        Ok(result)
+        result
     }
 
     pub(crate) fn get_object(
@@ -218,6 +246,8 @@ impl NativeEndpoint {
     ) -> PyResult<Get> {
         let end = parse_deadline(deadline)?;
         let result = match &*self.lease(py)? {
+            #[cfg(feature = "control-zmq")]
+            Provider::Nixl(endpoint) => endpoint.get(py, key, metadata, end)?,
             Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end)?,
             Provider::Store(store) => store.get(
                 py,
@@ -247,7 +277,37 @@ impl NativeEndpoint {
 
     #[getter]
     pub(crate) fn supports_raw_data(&self) -> bool {
-        false
+        #[cfg(feature = "control-zmq")]
+        {
+            self.nixl.is_some()
+        }
+        #[cfg(not(feature = "control-zmq"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "control-zmq")]
+    fn get_connection_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        match &*self.lease(py)? {
+            Provider::Nixl(endpoint) => endpoint.info(py),
+            _ => Ok(PyDict::new(py)),
+        }
+    }
+
+    #[cfg(feature = "control-zmq")]
+    fn update_sender_info(
+        &self,
+        py: Python<'_>,
+        sender_host: &str,
+        sender_zmq_port: u16,
+    ) -> PyResult<()> {
+        match &*self.lease(py)? {
+            Provider::Nixl(endpoint) => endpoint.update(sender_host, sender_zmq_port),
+            _ => Err(PyValueError::new_err(
+                "endpoint does not use a sender address",
+            )),
+        }
     }
 
     #[getter]
@@ -306,6 +366,11 @@ impl NativeEndpoint {
     }
 
     pub(crate) fn abandon_get(&self, py: Python<'_>, get_key: &str) {
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            endpoint.abandon(get_key);
+            return;
+        }
         if let Some(Provider::Store(store)) = self.try_lease(py).as_deref() {
             store.abandon(get_key);
         }
@@ -317,6 +382,8 @@ impl NativeEndpoint {
         };
         match &*provider {
             Provider::Shm(backend) => Ok(py.detach(|| backend.cleanup(request_id))?),
+            #[cfg(feature = "control-zmq")]
+            Provider::Nixl(endpoint) => Ok(endpoint.cleanup(request_id, false)? != 0),
             Provider::Store(_) => Ok(false),
         }
     }
@@ -329,6 +396,8 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 Ok(py.detach(|| backend.cleanup_available_prefix(key_prefix))?)
             }
+            #[cfg(feature = "control-zmq")]
+            Provider::Nixl(endpoint) => endpoint.cleanup(key_prefix, true),
             Provider::Store(_) => Ok(0),
         }
     }
@@ -342,6 +411,8 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 py.detach(|| backend.reap_consumed(max_keys));
             }
+            #[cfg(feature = "control-zmq")]
+            Provider::Nixl(endpoint) => endpoint.reap(),
             Provider::Store(_) => {}
         }
         Ok(())
@@ -350,7 +421,7 @@ impl NativeEndpoint {
     fn get_wakeup_generation(&self, py: Python<'_>) -> Option<u64> {
         match &*self.try_lease(py)? {
             Provider::Shm(backend) => backend.get_wakeup_generation(),
-            Provider::Store(_) => None,
+            _ => None,
         }
     }
 
@@ -365,7 +436,7 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 Ok(py.detach(|| backend.wait_for_change(generation, timeout)))
             }
-            Provider::Store(_) => Ok(false),
+            _ => Ok(false),
         }
     }
 
@@ -377,6 +448,10 @@ impl NativeEndpoint {
         metrics.set_item("puts", self.puts.load(Relaxed))?;
         metrics.set_item("gets", self.gets.load(Relaxed))?;
         metrics.set_item("bytes_transferred", self.sent.load(Relaxed))?;
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            endpoint.health(py, &metrics)?;
+        }
         if let Some(Provider::Store(store)) = provider.as_deref() {
             store.health(&metrics)?;
         } else if let Some(workers) = &self.store_workers {
@@ -398,12 +473,21 @@ impl NativeEndpoint {
                         backend.stop_publications();
                     }
                     Provider::Store(store) => store.stop(),
+                    #[cfg(feature = "control-zmq")]
+                    Provider::Nixl(endpoint) => endpoint.stop(),
                 }
             }
             provider
         });
         if let Some(provider) = provider.and_then(Arc::into_inner) {
             retire(py, provider)?;
+        }
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            endpoint.drain(
+                py,
+                Duration::from_millis(100).saturating_sub(start.elapsed()),
+            )?;
         }
         if let Some(workers) = &self.store_workers {
             workers.start_retirement(py)?;
@@ -423,6 +507,10 @@ impl NativeEndpoint {
             .map_err(|_| PyValueError::new_err("invalid drain timeout"))?;
         if self.owner.lock().unwrap().is_some() {
             return Ok(false);
+        }
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            return endpoint.drain(py, limit.saturating_sub(start.elapsed()));
         }
         match &self.store_workers {
             Some(workers) => {

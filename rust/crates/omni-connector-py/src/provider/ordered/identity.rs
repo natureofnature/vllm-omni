@@ -76,6 +76,8 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     }
     match kind {
         Kind::Shm => false,
+        #[cfg(feature = "control-zmq")]
+        Kind::Nixl(_) => false,
         Kind::Store(Config::Mooncake { .. }) => matches!(
             key,
             "host" | "master" | "metadata_server" | "segment" | "localbuf" | "proto" | "rdma"
@@ -101,6 +103,10 @@ pub(super) fn claim(
         Some(if sending { "sender" } else { "receiver" }),
         Some(source),
         Some(target),
+        None,
+        0,
+        0,
+        false,
     )?;
     let mut spec = Spec::parse(name, &config)?;
     if matches!(spec.kind, Kind::Store(_)) && extra.contains("atomic_chunk_shm")? {
@@ -283,6 +289,8 @@ impl Identity {
         let edge = (1u8, name, source, target, scope);
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
+            #[cfg(feature = "control-zmq")]
+            Kind::Nixl(_) => return Err(PyValueError::new_err("NIXL requires a direct endpoint")),
             Kind::Shm => (digest((edge, spec.atomic)), digest((edge, spec.wakeups))),
             Kind::Store(Config::Mooncake {
                 host,

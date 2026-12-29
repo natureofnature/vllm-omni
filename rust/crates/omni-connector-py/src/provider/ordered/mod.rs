@@ -254,6 +254,10 @@ impl Bindings {
             let source = link.source;
             let target = link.target;
             let adapter: Arc<dyn Transport> = match spec.kind {
+                #[cfg(feature = "control-zmq")]
+                Kind::Nixl(_) => {
+                    return Err(PyValueError::new_err("NIXL requires a direct endpoint"))
+                }
                 Kind::Shm => match &shm {
                     Some((mode, wake, owner)) if (*mode, *wake) == (spec.atomic, spec.wakeups) => {
                         Arc::clone(owner)

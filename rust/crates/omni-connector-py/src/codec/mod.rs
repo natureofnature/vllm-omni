@@ -10,6 +10,8 @@ mod objects;
 mod wire;
 
 pub(crate) use arrays::tensor as decode_tensor;
+#[cfg(feature = "control-zmq")]
+pub(crate) use arrays::tensor_width;
 
 pub(crate) const MAX_FRAME_BYTES: usize = wire::MAX_BYTES;
 
@@ -217,11 +219,11 @@ fn restore_key(py: Python<'_>, key: Output<'_>) -> PyResult<Py<PyAny>> {
             Ok(PyTuple::new(py, keys)?.into_any().unbind())
         }
         Value::Map(..) => Err(PyValueError::new_err("invalid MessagePack map key")),
-        scalar => restore(py, scalar),
+        scalar => restore::<false>(py, scalar),
     }
 }
 
-fn restore(py: Python<'_>, value: Output<'_>) -> PyResult<Py<PyAny>> {
+fn restore<const PLAIN: bool>(py: Python<'_>, value: Output<'_>) -> PyResult<Py<PyAny>> {
     match value {
         Value::Nil => Ok(py.None()),
         Value::Bool(b) => b.into_py_any(py),
@@ -232,23 +234,34 @@ fn restore(py: Python<'_>, value: Output<'_>) -> PyResult<Py<PyAny>> {
         Value::List(items) => {
             let list = PyList::empty(py);
             for item in items {
-                list.append(restore(py, item)?)?;
+                list.append(restore::<PLAIN>(py, item)?)?;
             }
             Ok(list.into_any().unbind())
         }
         Value::Map(entries, _) => {
-            if let Some(array) = arrays::restore(py, &entries)? {
-                return Ok(array);
+            if !PLAIN {
+                if let Some(array) = arrays::restore(py, &entries)? {
+                    return Ok(array);
+                }
             }
             let dict = PyDict::new(py);
             for (k, v) in entries {
+                if PLAIN && !matches!(k, Value::Text(_)) {
+                    return Err(PyValueError::new_err(
+                        "metadata requires string field names",
+                    ));
+                }
                 let key = restore_key(py, k)?;
                 if dict.contains(&key)? {
                     return Err(PyValueError::new_err("duplicate MessagePack map key"));
                 }
-                dict.set_item(key, restore(py, v)?)?;
+                dict.set_item(key, restore::<PLAIN>(py, v)?)?;
             }
-            objects::restore(dict)
+            if PLAIN {
+                Ok(dict.into_any().unbind())
+            } else {
+                objects::restore(dict)
+            }
         }
     }
 }
@@ -257,7 +270,46 @@ pub(crate) fn decode(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| wire::unpack(data))
         .map_err(PyValueError::new_err)?;
-    restore(py, value)
+    restore::<false>(py, value)
+}
+
+/// Control metadata must never invoke model object or tensor constructors.
+#[cfg(feature = "control-zmq")]
+pub(crate) fn decode_metadata(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyDict>> {
+    let value = py
+        .detach(|| wire::unpack(data))
+        .map_err(PyValueError::new_err)?;
+    Ok(restore::<true>(py, value)?
+        .into_bound(py)
+        .cast_into::<PyDict>()?
+        .unbind())
+}
+
+/// A transport reaper can finish an unanswered claim without attaching
+/// to Python or restoring payload objects.
+#[cfg(feature = "control-zmq")]
+pub(crate) fn claim_identity(data: &[u8]) -> Option<(&str, &str)> {
+    let Value::Map(fields, _) = wire::unpack(data).ok()? else {
+        return None;
+    };
+    let (mut generation, mut claim) = (None, None);
+    for (key, value) in fields {
+        let Value::Text(key) = key else {
+            return None;
+        };
+        let target = match key {
+            "generation" => &mut generation,
+            "claim_id" => &mut claim,
+            _ => continue,
+        };
+        let Value::Text(value) = value else {
+            return None;
+        };
+        if target.replace(value).is_some() {
+            return None;
+        }
+    }
+    Some((generation?, claim?))
 }
 
 /// Serialize one object using the native Omni MessagePack codec.

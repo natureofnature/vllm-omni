@@ -50,3 +50,106 @@ Run `cargo test --locked --workspace` and
 `control` suite includes Python wire fixtures, a native loopback test
 with a lost reply and a fresh socket, and concurrent claim/expiry tests.
 These tests exercise control-plane contracts independently of SDK hardware.
+
+## Native NIXL endpoints
+
+The `control-zmq` build also exposes `NATIVE_NIXL_API_VERSION = 1`.
+Install the NIXL or RIXL SDK supported by the deployed vLLM. Select
+`NixlConnector` with `extra.implementation: rust` for a direct endpoint.
+Ordered MRv2 transport has a separate startup check. The direct endpoint
+uses vLLM's NIXL agent wrapper for SDK calls. Rust owns request state,
+transfer planning, the wire codec and every registration lifetime.
+
+```python
+from _omni_shm import NativeEndpoint
+
+with NativeEndpoint("NixlConnector", {
+    "host": "127.0.0.1", "role": "sender", "zmq_port": 0
+}) as tx, NativeEndpoint("NixlConnector", {"role": "receiver"}) as rx:
+    peer = tx.get_connection_info()
+    rx.update_sender_info(peer["host"], peer["zmq_port"])
+    ok, size, receipt = tx.put("0", "1", "fresh-stream-0", {"ids": [3, 4]})
+    assert ok
+    assert rx.get("0", "1", "fresh-stream-0", receipt) == ({"ids": [3, 4]}, size)
+assert rx.drain(timeout=5) and tx.drain(timeout=5)
+```
+
+A receiver can use forwarded metadata, per-request `source_host` and
+`source_port`, or the configured sender address. An exact generation is
+preferred. An explicit schema-1 descriptor without a generation bypasses
+the handshake for compatibility. In that case the external owner must
+keep all source memory registered until the read is physically complete.
+The endpoint counts these calls as `unprotected_reads`. Configure the
+sender's fixed port through the normal stage route resolver so replicas
+and tensor-parallel ranks receive their own ports.
+
+Every tensor input is snapshotted separately. Source clones, destination
+allocation and local stream synchronization happen on the invoking thread.
+Finish writes on other streams before calling `put`. Receivers use their own
+current accelerator unless `receive_device` is explicit. Empty tensors retain
+their positions without a DMA descriptor. Non-tensor records use the native
+Omni codec. Object and structured control headers always use DRAM, including
+when the tensor payload is configured for VRAM. The reader owns the resulting
+tensors independently.
+
+An unanswered metadata query can produce a polling miss. Retry the same key
+and peer or call `abandon_get(key)` when the request is over. A timed-out
+connection that never sent the GET needs no reconciliation. When a sent
+GET loses its reply the endpoint retains its claim ID, read slot and byte
+reservation across per-call deadlines. A definite miss ends that ID.
+Closing abandons outstanding queries. Two native control threads reconcile
+abandoned or acknowledged operations independently of the SDK host. They
+use bounded requests, jittered backoff and one repair at a time per peer.
+Any fault after an acquired lease is terminal to the caller and raises
+`PermanentTransferError`, even if physical retirement is pending.
+
+Each endpoint has one non-daemon SDK host. Simultaneous READs use isolated
+NIXL agents with distinct local names. The host opens additional wrappers
+lazily and reuses only fully released slots. The publishing agent stays
+independent of all READs on a duplex endpoint. The host checks cancellation
+and the caller's deadline before each DMA submission and again before
+handoff. It polls outstanding handles individually. It keeps both owners
+after `PROC`, `ERR`, polling exceptions and logical timeouts. The source
+can retire if no READ was submitted or if every submitted handle reported
+`DONE`. An ambiguous local cleanup then quarantines the receiver's wrapper
+and buffers for the remaining process lifetime. A handle that never reaches
+`DONE` keeps its source pinned as well. Close
+stops new work and waits up to 100 ms for the host. Use `drain(timeout=...)`
+to retry the join. During interpreter shutdown the host retains unresolved
+registrations. A vendor call that never returns can still block process
+exit. Recreate endpoints in each child process after a fork.
+
+Default limits are 1 GiB per payload, 8 GiB of owned buffers, 4,096
+reservations and 16 concurrent read agents. Adjust `max_payload_bytes`,
+`max_pinned_bytes`, `max_pending_transfers` and `max_read_agents` for the
+deployment. Each additional agent has its own vendor runtime costs. With
+multiple slots one peer may use all but one, leaving room for another peer.
+Single-slot deployments use their full capacity.
+
+The receiver reserves a slot and bytes before a remote claim. Native
+discovery supports an optional size hint tied to the exact generation.
+Receipts also include a size. Unknown-size peers reserve up to one maximum
+payload, capped by the pool budget after subtracting unavailable bytes.
+This can reduce legacy concurrency. Admission counts both directions and
+serves waiting reads in arrival order among requests that fit. Exhaustion
+by retained resources raises `BlockingIOError` before a claim. A payload
+that exceeds the configured limit is a permanent error even when discovery
+can reject it before claiming. The receiver checks the returned size before
+allocation. No READ is posted for an oversized payload.
+
+`health()` reports held bytes and entries, pending reads, deferred reads,
+quarantines and the claim counters above. `read_agents` counts instantiated
+wrappers and `occupied_read_slots` counts the slots in use. An unresolved
+READ fault or an unanswered GET marks a live endpoint degraded.
+`unanswered_gets` tracks retained queries until retry or abandonment.
+Exhaustion by unavailable resources and a quarantined publishing agent
+make the endpoint unhealthy. `sender_fault` reports that publishing has
+stopped. Only unclaimed publications
+can expire. `VLLM_OMNI_NIXL_LEASE_S` and `VLLM_OMNI_NIXL_XFER_TIMEOUT_S`
+override `lease_seconds` and `transfer_timeout_s` respectively.
+
+Run `tests/distributed/omni_connectors/test_native_nixl*.py` with the
+feature-enabled extension on the Python path. The suite uses real ZeroMQ,
+a CPU SDK double, both Python and Rust peers, fault injection and
+subprocess teardown. Verify the actual deployed SDK and device transport
+separately.

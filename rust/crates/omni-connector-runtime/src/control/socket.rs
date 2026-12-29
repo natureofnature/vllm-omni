@@ -149,6 +149,20 @@ impl Channel {
         data: &[u8],
         deadline: Instant,
     ) -> io::Result<Vec<u8>> {
+        self.request_tracked(host, port, data, deadline, &mut false)
+    }
+
+    /// A failed connect or pre-send expiry cannot have acquired a lease.
+    /// A sent GET with a lost reply requires exact claim reconciliation.
+    pub fn request_tracked(
+        &self,
+        host: &str,
+        port: u16,
+        data: &[u8],
+        deadline: Instant,
+        sent: &mut bool,
+    ) -> io::Result<Vec<u8>> {
+        *sent = false;
         if port == 0 || data.len() > MAX_REQUEST {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -159,6 +173,7 @@ impl Channel {
         socket.connect(&addr).map_err(zmq_error)?;
         wait(&socket, zmq::POLLOUT, deadline)?;
         socket.send(data, zmq::DONTWAIT).map_err(zmq_error)?;
+        *sent = true;
         wait(&socket, zmq::POLLIN, deadline)?;
         let reply = socket.recv_bytes(zmq::DONTWAIT).map_err(zmq_error)?;
         if socket.get_rcvmore().map_err(zmq_error)? {

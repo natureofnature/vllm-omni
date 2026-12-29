@@ -94,7 +94,15 @@ def resolve_connector_spec(
     """Copy and resolve a connector spec for one stage worker."""
     if native_connector_requested(spec.extra):
         native = native_connector_module(spec.name)
-        resolved = native.resolve_native_spec(spec.name, spec.extra, stage_id=stage_id, role=role)
+        resolved = native.resolve_native_spec(
+            spec.name,
+            spec.extra,
+            stage_id=stage_id,
+            role=role,
+            purpose=purpose,
+            local_rank=local_rank,
+            replica_id=replica_id,
+        )
         return ConnectorSpec(name=spec.name, extra=resolved)
 
     extra = dict(spec.extra or {})
@@ -183,6 +191,8 @@ def create_connectors_from_config(
                 native = native_connector_module(connector_spec.name)
                 stage = None if caller_stage_id is None or caller_stage_id == "orchestrator" else int(caller_stage_id)
                 role = None if is_sender is None else ("sender" if is_sender else "receiver")
+                transfer = connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES
+                orchestrator = caller_stage_id == "orchestrator"
                 extra = native.resolve_native_spec(
                     connector_spec.name,
                     connector_spec.extra,
@@ -190,6 +200,9 @@ def create_connectors_from_config(
                     to_stage=int(to_stage),
                     stage_id=stage,
                     role=role,
+                    purpose="orchestrator" if orchestrator else purpose,
+                    local_rank=get_connector_local_rank() if transfer and not orchestrator else 0,
+                    replica_id=max(int(os.environ.get("VLLM_OMNI_REPLICA_ID", "0")), 0) if transfer else 0,
                 )
                 connector = OmniConnectorFactory.create_connector(ConnectorSpec(name=connector_spec.name, extra=extra))
             elif connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES:

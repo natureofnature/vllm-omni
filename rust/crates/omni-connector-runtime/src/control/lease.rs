@@ -302,6 +302,18 @@ impl Book {
         state.retire(key)
     }
 
+    pub fn cleanup_prefix(&self, prefix: &str) -> usize {
+        let mut state = self.lock();
+        state.preparing.retain(|key, _| !key.starts_with(prefix));
+        let keys: Vec<_> = state
+            .published
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.into_iter().filter(|k| state.retire(k)).count()
+    }
+
     pub fn expire(&self, time: Instant) {
         let mut state = self.lock();
         let keys: Vec<_> = state
@@ -336,14 +348,15 @@ impl Book {
     }
 
     pub fn respond(&self, request: &[u8]) -> Vec<u8> {
-        if let Some(key) = Discovery::key(request) {
+        if let Some((key, sized)) = Discovery::key(request) {
             let state = self.lock();
             return Discovery::reply(
                 state
                     .published
                     .get(key)
                     .filter(|entry| entry.open(state.closing))
-                    .map(|entry| entry.generation.as_str()),
+                    .map(|entry| (entry.generation.as_str(), entry.held.bytes)),
+                sized,
             );
         }
         let Some((query, done)) = Query::decode(request) else {
