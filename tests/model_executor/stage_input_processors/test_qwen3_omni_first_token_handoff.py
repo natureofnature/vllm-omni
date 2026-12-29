@@ -342,7 +342,7 @@ def test_cleanup_lets_the_same_external_id_speak_again():
             _lock=threading.Lock(),
             _pending_full_payload_send={},
             _drop_full_payload_token_end=lambda _req_id: None,
-            _cleanup_recv_delivery_state=lambda _req_id: None,
+            _clear_recv_delivery_state=lambda _req_id: None,
             _request_ids_mapping={},
             _pending_save_counts={},
             _deferred_send_cleanup=set(),
