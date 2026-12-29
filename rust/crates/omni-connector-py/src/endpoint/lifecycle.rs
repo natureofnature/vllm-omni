@@ -39,6 +39,9 @@ pub(super) struct Registry {
     pub releases: Vec<String>,
     pub sequence: u64,
     next_epoch: u64,
+    // A scheduler notification can outlive successful transport retirement.
+    // Keep only epochs with undrained notifications, never all past requests.
+    signal_epochs: HashMap<String, u64>,
     pub stopping_senders: bool,
     pub closed: bool,
     pub fault: Option<String>,
@@ -110,6 +113,7 @@ impl Registry {
             }
         }
         let epoch = self.next_epoch;
+        self.signal_epochs.remove(req);
         self.current.insert(
             req.to_owned(),
             Active {
@@ -132,6 +136,37 @@ impl Registry {
 }
 
 impl Endpoint {
+    /// The receiver may already have installed a successor while the old
+    /// producer was encoding. Admit local output under the same registry
+    /// lock as a wire send. An expired admission cancels its own stream but
+    /// still needs to report that failure to the matching scheduler client.
+    pub(crate) fn admit_signal(&self, req: &str, epoch: u64, failure: bool) -> bool {
+        let mut state = lock(&self.registry);
+        if state.closed
+            || state.stopping_senders
+            || !state.current.get(req).is_some_and(|active| {
+                active.producer && active.epoch == epoch && (failure || !active.cancelled)
+            })
+        {
+            return false;
+        }
+        state.signal_epochs.insert(req.to_owned(), epoch);
+        true
+    }
+
+    /// Normal retirement preserves a pending notice. New receiver or
+    /// producer admission revokes it, even if that successor already ended.
+    pub(crate) fn consume_signal(&self, req: &str, epoch: u64, retain: bool) -> bool {
+        let mut state = lock(&self.registry);
+        if state.signal_epochs.get(req) != Some(&epoch) {
+            return false;
+        }
+        if !retain {
+            state.signal_epochs.remove(req);
+        }
+        true
+    }
+
     // Detached producer mutations must stop waiting for torch once the
     // endpoint has been closed, even when a tensor operation remains stuck.
     fn open_receiver(&self) -> Option<MutexGuard<'_, Receiver>> {

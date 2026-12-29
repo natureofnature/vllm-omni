@@ -45,6 +45,20 @@ pub(crate) struct Qwen3Policy {
     torch: Py<PyModule>,
 }
 
+impl Qwen3Policy {
+    pub(crate) fn replace_keys(&self) -> &'static [&'static str] {
+        &["embed.tts_bos", "embed.tts_eos", "embed.tts_pad"]
+    }
+
+    /// A preemption may replay only the unpublished streaming prefill.
+    /// Previously emitted rows and the sampled/tool-cut decision survive.
+    pub(crate) fn discard_prefill(&mut self, stream: &str) {
+        if let Processor::Thinker(builder) = &mut self.processor {
+            builder.discard_prefill(stream);
+        }
+    }
+}
+
 #[pymethods]
 impl Qwen3Policy {
     /// The model config is read once. A projection key is safe only when

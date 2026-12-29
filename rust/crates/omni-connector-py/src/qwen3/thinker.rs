@@ -338,6 +338,12 @@ impl Thinker {
         self.streams.remove(stream);
     }
 
+    pub(super) fn discard_prefill(&mut self, stream: &str) {
+        if let Some(state) = self.streams.get_mut(stream) {
+            state.streaming = None;
+        }
+    }
+
     pub(super) fn build<'py>(
         &mut self,
         torch: Torch<'_, 'py>,
