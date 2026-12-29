@@ -181,6 +181,19 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         )
         self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
         self.init_omni_connectors(model_config=model_config)
+        try:
+            self._init_native_output()
+        except BaseException:
+            # The mixin already started I/O. close() requires a fully initialized plane.
+            for cleanup in (self._stop_output_worker, super().shutdown_omni_connectors):
+                try:
+                    cleanup()
+                except BaseException:
+                    logger.exception("Failed to clean up after MRv2 data plane initialization error")
+            raise
+
+    def _init_native_output(self) -> None:
+        model_config = self.model_config
         self._delivery_manager = OmniDeliveryManager(
             delivery_timeout_s=self._connector_delivery_timeout(),
             shutdown_timeout_s=_DEFAULT_SHUTDOWN_TIMEOUT_S,
@@ -191,7 +204,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             else should_accumulate_full_payload_output(model_config, self._custom_process_func)
         )
         self._native_resumable = uses_native_resumable_speech(model_config)
-        spec_config = getattr(vllm_config, "speculative_config", None)
+        spec_config = getattr(self.vllm_config, "speculative_config", None)
         self.uses_dflash = spec_config is not None and spec_config.method == "dflash"
         self._pending_streaming_prefills: dict[str, Any] = {}
         self._paused_chunk_receivers: set[str] = set()
@@ -219,14 +232,19 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _connector_delivery_timeout(self) -> float:
         config = getattr(getattr(self, "_omni_connector", None), "config", None)
-        extra = config.get("extra", {}) if isinstance(config, dict) else {}
-        value = extra.get("delivery_timeout_s", _DEFAULT_DELIVERY_TIMEOUT_S)
+        # OmniConnectorFactory passes spec.extra directly. Older callers wrap it.
+        if isinstance(config, Mapping) and "delivery_timeout_s" not in config:
+            config = config.get("extra")
+        if not isinstance(config, Mapping) or "delivery_timeout_s" not in config:
+            return _DEFAULT_DELIVERY_TIMEOUT_S
+
+        value = config["delivery_timeout_s"]
         try:
             timeout = float(value)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"invalid connector delivery_timeout_s: {value!r}") from error
-        if timeout <= 0:
-            raise ValueError("connector delivery_timeout_s must be positive")
+        if isinstance(value, bool) or not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError(f"connector delivery_timeout_s must be positive and at most {threading.TIMEOUT_MAX}")
         return timeout
 
     def _create_send_completion(self, *, request_id: str, put_key: str) -> Any:
@@ -397,7 +415,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _stop_output_worker(self) -> None:
         worker = getattr(self, "_native_output_worker", None)
-        if worker is None:
+        if worker is None or worker.ident is None:
             return
         self._native_output_closed = True
         self._delivery_manager.shutdown(RuntimeError("MRv2 output worker shutdown"))

@@ -1983,24 +1983,27 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         """Poll one pass and return requests that still have a stream open.
 
         A request whose terminal chunk arrived in this pass is not returned,
-        so the drain does not poll it again. Ready requests are published as
-        one cohort.
+        so the drain does not poll it again. Publish async readiness and
+        failures together, even when only failures can wake an idle scheduler.
         """
         self._drain_recv_claim_abandons()
         ready: list[str] = []
+        failed = False
         for req_id in pending_ids:
             if self._stop_event.is_set():
                 break
             try:
                 if self._expire_recv_if_needed(req_id):
+                    failed = True
                     continue
                 if self._poll_single_request(req_id, publish_ready=False):
                     ready.append(req_id)
             except PermanentTransferError as exc:
                 self._record_permanent_recv_failure(req_id, str(exc))
+                failed = True
             except Exception:
                 logger.warning("Error receiving data for %s", req_id, exc_info=True)
-        if ready and self._async_chunk:
+        if (ready or failed) and self._async_chunk:
             self.publish_omni_connector_output_to_sink()
         if not ready:
             return ready

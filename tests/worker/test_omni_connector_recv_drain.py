@@ -5,13 +5,19 @@
 
 from __future__ import annotations
 
+import queue
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from vllm.v1.engine import EngineCoreRequestType
+from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
+from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+from vllm_omni.distributed.omni_connectors.connectors.base import PermanentTransferError
+from vllm_omni.engine.stage_engine_core_proc import _bind_native_data_plane_ready_sink
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -76,12 +82,12 @@ class _Connector:
             return True
 
 
-def _host(connector: _Connector) -> _Host:
+def _host(connector: _Connector, *, async_chunk: bool = True) -> _Host:
     host = _Host()
     host.init_omni_connectors(
         SimpleNamespace(
             stage_connector_config=None,
-            async_chunk=True,
+            async_chunk=async_chunk,
             worker_type="ar",
             custom_process_next_stage_input_func=None,
             scheduling_metadata_adapter=None,
@@ -152,6 +158,79 @@ def test_queued_chunks_are_drained_without_rescanning_misses():
         f"({legacy_connector.gets / drain_connector.gets:.2f}x fewer)"
     )
     assert drain_connector.gets * 2 <= legacy_connector.gets
+
+
+class _FailingConnector(_Connector):
+    def get(self, from_stage, to_stage, get_key, metadata=None):
+        if get_key == "r0_0_0":
+            raise PermanentTransferError("bad payload")
+        return super().get(from_stage, to_stage, get_key, metadata)
+
+
+@pytest.mark.parametrize("failure", ["permanent", "timeout"])
+@pytest.mark.parametrize("with_ready", [False, True])
+def test_async_recv_failure_wakes_idle_scheduler_once(mocker, request, failure, with_ready):
+    connector = _FailingConnector()
+    host = _host(connector)
+    request.addfinalizer(host.shutdown_omni_connectors)
+    scheduler = OmniSchedulerMixin()
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler._init_omni_connector_output_inbox()
+    input_queue: queue.SimpleQueue[tuple[EngineCoreRequestType, None]] = queue.SimpleQueue()
+    executor = mocker.Mock(spec=UniProcExecutor)
+    parallel = SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1)
+    executor.vllm_config = SimpleNamespace(parallel_config=parallel)
+    executor.driver_worker = mocker.Mock()
+    executor.driver_worker.worker.model_runner._omni_data_plane = host
+    assert _bind_native_data_plane_ready_sink(executor, scheduler, input_queue)
+    assert not scheduler.has_requests()
+
+    host._pending_load_reqs["r0"].client_index = 7
+    if failure == "timeout":
+        # Async streams normally track their wait in the coordinator. Inject
+        # an expired receive here to exercise the poller's failure handoff.
+        mocker.patch.object(host, "_input_wait_timeout_s", return_value=1.0)
+        host._recv_wait_since()["r0"] = time.monotonic() - 10
+        reason = "timed out waiting for connector input"
+    else:
+        reason = "bad payload"
+
+    if with_ready:
+        _queue(connector, 1, 1)
+    publish = mocker.spy(host, "publish_omni_connector_output_to_sink")
+    active = host._poll_pending_requests_once(["r0", "r1"] if with_ready else ["r0"])
+    assert active == (["r1"] if with_ready else [])
+    assert "r0" not in host._pending_load_reqs
+    assert scheduler.has_requests()
+    publish.assert_called_once_with()
+    assert input_queue.get_nowait() == (EngineCoreRequestType.WAKEUP, None)
+    assert input_queue.empty()
+    (output,) = scheduler._drain_omni_connector_outputs()
+    assert output.chunk_ready_req_ids == ({"r1"} if with_ready else set())
+    assert set(output.permanent_recv_failures) == {"r0"}
+    client, message = output.permanent_recv_failures["r0"]
+    assert client == 7 and reason in message
+    assert not scheduler.has_requests()
+    assert not host.get_omni_connector_output().permanent_recv_failures
+
+
+def test_empty_and_missed_recv_do_not_publish(mocker, request):
+    host = _host(_Connector())
+    request.addfinalizer(host.shutdown_omni_connectors)
+    publish = mocker.spy(host, "publish_omni_connector_output_to_sink")
+    assert host._poll_pending_requests_once([]) == []
+    assert host._poll_pending_requests_once(["r0"]) == []
+    publish.assert_not_called()
+
+
+def test_full_payload_recv_failure_stays_on_runner_path(mocker, request):
+    host = _host(_FailingConnector(), async_chunk=False)
+    request.addfinalizer(host.shutdown_omni_connectors)
+    sink = mocker.Mock()
+    host.set_omni_connector_output_sink(sink)
+    assert host._poll_pending_requests_once(["r0"]) == []
+    sink.assert_not_called()
+    assert set(host.get_omni_connector_output().permanent_recv_failures) == {"r0"}
 
 
 def _legacy_loop(host: _Host) -> None:

@@ -2679,6 +2679,98 @@ def _wait_for_consumer_chunk(
     raise AssertionError(f"Timed out waiting for chunk for {req_id}; last_output={last_output!r}")
 
 
+def _shm_timeout_model(extra):
+    return SimpleNamespace(
+        stage_id=1,
+        async_chunk=True,
+        worker_type="generation",
+        custom_process_next_stage_input_func=None,
+        stage_connector_config={
+            "name": "SharedMemoryConnector",
+            "extra": {"stage_id": 1, "role": "receiver", "wakeup_scope": uuid.uuid4().hex, **extra},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({}, 30),
+        ({"delivery_timeout_s": 5}, 5),
+        ({"delivery_timeout_s": 60}, 60),
+        ({"delivery_timeout_s": threading.TIMEOUT_MAX}, threading.TIMEOUT_MAX),
+        ({"extra": {"delivery_timeout_s": "12.5"}}, 12.5),
+        ({"delivery_timeout_s": 5, "extra": {"delivery_timeout_s": 60}}, 5),
+    ],
+)
+def test_factory_delivery_timeout(extra, expected):
+    plane = OmniRunnerDataPlane(SimpleNamespace(), _shm_timeout_model(extra))
+    try:
+        assert isinstance(plane._omni_connector, SharedMemoryConnector)
+        assert plane._delivery_manager.delivery_timeout_s == expected
+    finally:
+        plane.close()
+
+
+@pytest.mark.parametrize("value", [0, -1, None, True, "invalid", "nan", "inf", 10**400, threading.TIMEOUT_MAX + 1])
+def test_invalid_factory_delivery_timeout_releases_connector(value):
+    model = _shm_timeout_model({"delivery_timeout_s": value, "extra": {"delivery_timeout_s": 5}})
+    # Keep a reference to inspect the I/O resources after construction fails.
+    plane = object.__new__(OmniRunnerDataPlane)
+    with pytest.raises(ValueError, match="delivery_timeout_s"):
+        plane.__init__(SimpleNamespace(), model)
+        plane.close()
+    assert not plane._recv_thread.is_alive()
+    assert not plane._save_thread.is_alive()
+    assert plane._omni_connector._wake_closed
+
+
+@pytest.mark.parametrize("fail_at", ["manager", "thread_start", "worker"])
+def test_data_plane_startup_failure_unwinds_io(monkeypatch, fail_at):
+    plane = object.__new__(OmniRunnerDataPlane)
+    startup_error = RuntimeError("startup failed")
+
+    def fail_startup(**kwargs):
+        raise startup_error
+
+    if fail_at == "manager":
+        monkeypatch.setattr("vllm_omni.worker.omni_data_plane.OmniDeliveryManager", fail_startup)
+    elif fail_at == "thread_start":
+        start_thread = threading.Thread.start
+
+        def fail_output_thread(thread):
+            if thread is getattr(plane, "_native_output_worker", None):
+                raise startup_error
+            start_thread(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", fail_output_thread)
+    else:
+        start = plane._start_output_worker
+        stop = plane._stop_output_worker
+
+        def start_then_fail(**kwargs):
+            start(**kwargs)
+            raise startup_error
+
+        def stop_then_fail():
+            stop()
+            raise RuntimeError("cleanup failed")
+
+        monkeypatch.setattr(plane, "_start_output_worker", start_then_fail)
+        monkeypatch.setattr(plane, "_stop_output_worker", stop_then_fail)
+
+    with pytest.raises(RuntimeError) as exc:
+        plane.__init__(SimpleNamespace(), _shm_timeout_model({}))
+    assert exc.value is startup_error
+    if fail_at == "thread_start":
+        assert plane._native_output_worker.ident is None
+    else:
+        assert getattr(plane, "_native_output_worker", None) is None
+    assert not plane._recv_thread.is_alive()
+    assert not plane._save_thread.is_alive()
+    assert plane._omni_connector._wake_closed
+
+
 def _make_real_shm_stage_pair(
     *,
     from_stage: int,
