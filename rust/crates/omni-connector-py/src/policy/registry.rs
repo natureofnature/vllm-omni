@@ -220,7 +220,38 @@ static MING_INPUT: Input = Input::new(
     audio::samples::ming_input,
 );
 
+static MOSS_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.moss_tts.talker2codec",
+    audio::moss_input,
+);
+
 const EDGES: &[Edge] = &[
+    engine_prompt("moss_tts", "moss_tts_codec", &MOSS_INPUT),
+    engine_prompt("moss_tts_local", "moss_tts_local_codec", &MOSS_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.moss_tts.talker2codec_delay_async_chunk",
+        audio::moss_delay,
+        "moss_tts",
+        "moss_tts_codec",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.moss_tts.talker2codec_raw_async_chunk",
+        audio::moss_raw,
+        "moss_tts",
+        "moss_tts_codec",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.moss_tts.talker2codec_raw_async_chunk",
+        audio::moss_raw,
+        "moss_tts_local",
+        "moss_tts_local_codec",
+        None,
+    ),
     engine_prompt("glm_tts", "glm_tts_dit", &GLM_INPUT),
     codec(
         Mode::Stream,
