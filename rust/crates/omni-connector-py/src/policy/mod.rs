@@ -5,6 +5,7 @@
 //! Policies receive snapshots, never transport handles or scheduler locks.
 
 mod audio;
+mod bridge;
 mod diffusion;
 mod omni;
 pub(crate) mod ops;
@@ -100,6 +101,12 @@ trait InputTransform: Send + Sync {
     // Single-prompt adapters use None until their only source finishes.
     fn single_result(&self) -> bool {
         false
+    }
+
+    /// An engine call runs on an independent invocation. Implementations
+    /// may lend an immutable tool cache, never request-local cursors.
+    fn invocation(&self) -> Option<Box<dyn InputTransform>> {
+        None
     }
 
     fn transform<'py>(
@@ -343,15 +350,26 @@ impl InputPolicy {
 
     #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false))]
     fn transform<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         source_outputs: &Bound<'py, PyAny>,
         prompt: Option<&Bound<'py, PyAny>>,
         streaming: bool,
         new_prompt_len_snapshot: Option<usize>,
         requires_multimodal_data: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        self.hook.count();
-        let result = match self.context {
+        // Drop the Python borrow before entering tokenizers or model code.
+        // A synchronous callback may invoke the same processor recursively.
+        let (hook, context, invocation, single) = {
+            let inner = slf.try_borrow()?;
+            (
+                inner.hook,
+                inner.context,
+                inner.policy.invocation(),
+                inner.policy.single_result(),
+            )
+        };
+        hook.count();
+        let result = match context {
             Some(registry::Context::Stateless)
                 if streaming || requires_multimodal_data || new_prompt_len_snapshot.is_some() =>
             {
@@ -359,12 +377,24 @@ impl InputPolicy {
                     "undeclared streaming or multimodal context for stateless engine input",
                 ))
             }
-            _ => self
-                .policy
-                .transform(source_outputs, prompt, streaming, new_prompt_len_snapshot),
+            Some(registry::Context::Utterance) if requires_multimodal_data => Err(
+                PyValueError::new_err("undeclared multimodal context for an utterance"),
+            ),
+            Some(_) => invocation.unwrap_or_else(|| (hook.construct)()).transform(
+                source_outputs,
+                prompt,
+                streaming,
+                new_prompt_len_snapshot,
+            ),
+            None => slf.try_borrow_mut()?.policy.transform(
+                source_outputs,
+                prompt,
+                streaming,
+                new_prompt_len_snapshot,
+            ),
         };
         let result = result.and_then(|rows| {
-            if !self.policy.single_result() {
+            if !single {
                 return Ok(rows.into_any());
             }
             match rows.len() {
@@ -375,8 +405,8 @@ impl InputPolicy {
                 )),
             }
         });
-        if self.context.is_some() {
-            self.hook.record(result.is_ok());
+        if context.is_some() {
+            hook.record(result.is_ok());
         }
         result
     }

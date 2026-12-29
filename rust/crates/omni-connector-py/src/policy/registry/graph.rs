@@ -148,10 +148,15 @@ impl Projection {
         // Admit duplex only for model families with tested lifecycle rules.
         // Qwen duplex commits each utterance as a separate request on the
         // standard three-stage streaming graph, without resumable commits.
-        let duplex = nodes[0].role() == ("personaplex", "ar")
+        let fish = nodes.len() == 4
+            && nodes[0].role() == THINKER
+            && nodes[0].multimodal
+            && nodes[1].role() == ("turn_controller", "ar");
+        let duplex = fish
+            || nodes[0].role() == ("personaplex", "ar")
             || nodes[0].processor.as_deref() == Some(QWEN3_STREAM) && nodes.len() == 3;
         if nodes.iter().any(|n| n.session != session)
-            || !(session == "turn" || session == "duplex" && duplex)
+            || !(session == "turn" && !fish || session == "duplex" && duplex)
         {
             return Err(PyValueError::new_err("unsupported rust_full session graph"));
         }
@@ -184,13 +189,14 @@ impl Projection {
             let next = outgoing[index];
             // The Fish bridge deliberately bypasses its independent control
             // stage. No other isolated worker or skipped stage is valid.
-            let controller = index == 1
-                && nodes.len() == 4
-                && node.role() == ("turn_controller", "ar")
+            let controller = fish
+                && index == 1
                 && node.multimodal
                 && previous.is_none()
                 && next.is_none()
-                && outgoing[0].is_some_and(|link| link.target == 2 && link.edge.worker().is_none())
+                && outgoing[0].is_some_and(|link| {
+                    link.target == 2 && link.edge.context() == Some(Context::Utterance)
+                })
                 && node.async_chunk == nodes[0].async_chunk;
             if node.downstream != next.is_some()
                 || node.processor.as_deref() != next.and_then(|l| l.edge.worker().map(|b| b.path))

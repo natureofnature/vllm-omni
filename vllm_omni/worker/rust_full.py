@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
 from copy import copy
 from dataclasses import dataclass, fields, replace
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -163,6 +164,16 @@ class NativeInputProcessor:
     path: str
     engine_only: bool = False
 
+    @cached_property
+    def _engine_policy(self) -> Any:
+        # Only model tools are shared. Rust constructs a fresh invocation
+        # for each call and holds no mutable Python borrow across callbacks.
+        return _extension().InputPolicy(self.path)
+
+    def __reduce__(self):
+        # Do not serialize process-local tokenizer objects into stage metadata.
+        return type(self), (self.path, self.engine_only)
+
     @property
     def __name__(self) -> str:
         """Preserve the processor identity used by orchestrator routing."""
@@ -177,18 +188,12 @@ class NativeInputProcessor:
     ) -> list[Any] | dict[str, Any] | None:
         streaming = bool(getattr(streaming_context, "enabled", False))
         if self.engine_only:
-            # A full engine input is entirely local to this invocation. Never
-            # allocate request state for an unsupported streaming invocation.
-            return (
-                _extension()
-                .InputPolicy(self.path)
-                .transform(
-                    source_outputs,
-                    prompt,
-                    streaming,
-                    getattr(streaming_context, "new_prompt_len_snapshot", None),
-                    requires_multimodal_data=requires_multimodal_data,
-                )
+            return self._engine_policy.transform(
+                source_outputs,
+                prompt,
+                streaming,
+                getattr(streaming_context, "new_prompt_len_snapshot", None),
+                requires_multimodal_data=requires_multimodal_data,
             )
         states = streaming_context.bridge_states if streaming else {}
         policy = states.get(self.path)

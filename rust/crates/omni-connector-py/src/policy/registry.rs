@@ -61,6 +61,7 @@ impl Mode {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Context {
     Stateless,
+    Utterance,
 }
 
 pub(super) struct Builder {
@@ -164,6 +165,36 @@ const fn engine_prompt(source: &'static str, target: &'static str, input: &'stat
         can_end: true,
     }
 }
+
+const fn fish_prompt(mode: Mode, target: &'static str, input: &'static Input) -> Edge {
+    Edge {
+        mode,
+        from: THINKER,
+        to: (target, "ar"),
+        carrier: Carrier::Engine {
+            input,
+            context: Context::Utterance,
+            target_mode: mode,
+            distance: 2,
+            multimodal: false,
+        },
+        can_start: true,
+        can_end: false,
+    }
+}
+
+static FISH_S2: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.fish_realtime.thinker2s2pro",
+    bridge::fish::s2,
+);
+static FISH_DRAMA: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.fish_realtime.thinker2drama3",
+    bridge::fish::drama,
+);
+static FISH_QWEN: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.fish_realtime.thinker2qwen3tts",
+    bridge::fish::qwen,
+);
 
 static OMNI_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_token_only",
@@ -289,6 +320,22 @@ const fn diffusion_prompt(
 }
 
 static EDGES: &[Edge] = &[
+    fish_prompt(Mode::Stream, "fish_speech_slow_ar", &FISH_S2),
+    fish_prompt(Mode::Stream, "drama3_tts", &FISH_DRAMA),
+    fish_prompt(Mode::Stream, "qwen3_tts", &FISH_QWEN),
+    fish_prompt(Mode::Full, "qwen3_tts", &FISH_QWEN),
+    Edge {
+        from: ("drama3_tts", "ar"),
+        to: ("dac_decoder", "generation"),
+        mode: Mode::Stream,
+        can_start: false,
+        can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.fish_omni.fish_omni_to_dac_decoder_async_chunk",
+            construct: audio::fish_omni,
+            input: None,
+        }),
+    },
     engine_prompt("minimax_music3_ar", "minimax_music3_acoustic", &MUSIC3_INPUT),
     codec(
         Mode::Stream,
@@ -756,7 +803,9 @@ pub(super) fn resolve(
                 && ((stage == 0 && edge.can_start)
                     || (stage != 0
                         && EDGES.iter().any(|prior| {
-                            prior.target_mode() == edge.mode && prior.to == edge.from
+                            prior.target_mode() == edge.mode
+                                && prior.to == edge.from
+                                && (prior.context() != Some(Context::Utterance) || stage == 2)
                         })))
             {
                 return Ok(edge.worker());
@@ -909,7 +958,9 @@ impl StageRoute {
             ));
         }
         let role = (model_stage.as_str(), worker_type.as_str());
-        let engine_link = |e: &&Edge| e.context().is_some() && e.mode.streaming() == async_chunk;
+        let engine_link = |e: &&Edge| {
+            e.context() == Some(Context::Stateless) && e.mode.streaming() == async_chunk
+        };
         // A processor-less source is only a candidate. Admission requires
         // matching the target role, exact transform and logical graph below.
         let engine_source = processor.is_none()
