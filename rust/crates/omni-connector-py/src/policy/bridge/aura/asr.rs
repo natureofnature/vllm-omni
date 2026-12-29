@@ -18,14 +18,19 @@ impl EngineProcessor for Asr {
             .rows
             .iter()
             .zip(prompts)
-            .map(|((source, _), prompt)| Row::new(source, prompt))
+            .map(|((source, _), prompt)| Row::new(Transcript::Live(source.clone()), prompt))
             .collect::<PyResult<Vec<_>>>()?;
         prepare(&rows, input, &guard, || owners.check(&guard, input))
     }
 }
 
+pub(super) enum Transcript<'py> {
+    Live(Bound<'py, PyAny>),
+    Judged(String),
+}
+
 pub(super) struct Row<'py> {
-    source: Bound<'py, PyAny>,
+    source: Transcript<'py>,
     prompt: Bound<'py, PyDict>,
     info: Bound<'py, PyDict>,
     session: Option<String>,
@@ -44,12 +49,12 @@ fn session_id(info: &Bound<'_, PyDict>) -> PyResult<Option<String>> {
 }
 
 impl<'py> Row<'py> {
-    pub(super) fn new(source: &Bound<'py, PyAny>, prompt: Bound<'py, PyDict>) -> PyResult<Self> {
+    pub(super) fn new(source: Transcript<'py>, prompt: Bound<'py, PyDict>) -> PyResult<Self> {
         let info = additional(&prompt)?;
         let session = session_id(&info)?;
         let duplex = session.is_some() && get(&info, "aura_duplex")?.is_truthy()?;
         Ok(Self {
-            source: source.clone(),
+            source,
             prompt,
             info,
             session,
@@ -181,7 +186,10 @@ fn render<'py>(
         Some(value) => value.str()?.to_str()?.to_owned(),
         None => settings.getattr("DEFAULT_AURA_SYSTEM_PROMPT")?.extract()?,
     };
-    let transcript = text::transcript(&row.source, info)?;
+    let transcript = match &row.source {
+        Transcript::Live(output) => text::transcript(output, info)?,
+        Transcript::Judged(text) => text.clone(),
+    };
     let mm = vision(row)?;
     let tool = get(info, "aura_tool_followup")?.is_truthy()?;
     let two_token = get(info, "aura_two_token")?.is_truthy()?;

@@ -5,6 +5,7 @@
 //! exchange worker payloads. The duplex plugin owns committed history.
 
 mod asr;
+pub(in crate::policy) mod judge;
 mod length;
 mod speech;
 mod text;
@@ -128,7 +129,10 @@ impl<'py> Owners<'py> {
         Ok(Self(owners))
     }
     fn check(&self, guard: &Guard<'py>, input: Call<'_, 'py>) -> PyResult<()> {
-        let prompts = paired(guard, input.prompt)?;
+        self.check_prompts(&paired(guard, input.prompt)?)
+    }
+
+    fn check_prompts(&self, prompts: &[Bound<'py, PyDict>]) -> PyResult<()> {
         for (prompt, stamps) in prompts.iter().zip(&self.0) {
             let info = additional(prompt)?;
             for (key, stamp) in TAGS.iter().zip(stamps) {

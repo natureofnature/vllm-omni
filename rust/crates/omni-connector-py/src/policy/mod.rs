@@ -22,6 +22,7 @@ use std::collections::HashMap;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("POLICY_API_VERSION", 1)?;
+    bridge::aura::judge::register(module)?;
     module.add_class::<registry::StageRoute>()?;
     module.add_class::<Compiled>()?;
     module.add_class::<InputPolicy>()?;

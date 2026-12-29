@@ -169,6 +169,7 @@ const fn engine_prompt(source: &'static str, target: &'static str, input: &'stat
 
 const ASR: Role = ("asr", "ar");
 const AURA: Role = ("aura", "ar");
+const JUDGE: Role = ("response_judge", "ar");
 
 const fn engine_bridge(
     roles: (Role, Role),
@@ -193,6 +194,14 @@ const fn engine_bridge(
         can_end: false,
     }
 }
+static ASR_TO_JUDGE: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.aura_omni.asr2judge",
+    bridge::aura::judge::before,
+);
+static JUDGE_TO_AURA: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.aura_omni.judge2aura",
+    bridge::aura::judge::after,
+);
 static ASR_TO_AURA: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.aura_omni.asr2aura",
     bridge::aura::asr,
@@ -356,6 +365,10 @@ const fn diffusion_prompt(
 }
 
 static EDGES: &[Edge] = &[
+    engine_bridge((ASR, JUDGE), (Mode::Full, Mode::Full), &ASR_TO_JUDGE, Context::Model, false, true),
+    engine_bridge((ASR, JUDGE), (Mode::Stream, Mode::Stream), &ASR_TO_JUDGE, Context::Model, false, true),
+    engine_bridge((JUDGE, AURA), (Mode::Full, Mode::Full), &JUDGE_TO_AURA, Context::Model, true, false),
+    engine_bridge((JUDGE, AURA), (Mode::Stream, Mode::Stream), &JUDGE_TO_AURA, Context::Model, true, false),
     engine_bridge((ASR, AURA), (Mode::Full, Mode::Full), &ASR_TO_AURA, Context::Model, true, true),
     engine_bridge((ASR, AURA), (Mode::Stream, Mode::Stream), &ASR_TO_AURA, Context::Model, true, true),
     engine_bridge((AURA, TTS), (Mode::Full, Mode::Full), &AURA_TO_TTS, Context::Utterance, false, false),

@@ -30,6 +30,8 @@ from typing import Any
 
 from vllm.logger import init_logger
 
+from vllm_omni.engine.worker_stream import native_streams_enabled
+
 logger = init_logger(__name__)
 
 RESPONSE_JUDGE_STAGE = "response_judge"
@@ -129,6 +131,8 @@ class _PendingTurn:
     # an earlier turn of the same request id arriving late) is judged on its own.
     decided_for: Any = None
     rejected: bool = False
+    # The plugin and forwarding bridge must evaluate the same request.
+    evaluate: Callable[[JudgeSpec, Any], bool] | None = None
 
 
 def _owned(streaming_context: Any) -> dict[str, _PendingTurn]:
@@ -308,7 +312,8 @@ def _rejects(pending: _PendingTurn | None, output: Any) -> bool:
     if pending is None or pending.spec is None or not pending.transcript:
         return False
     try:
-        return _FORMATS[pending.spec.format][1](pending.spec, output)
+        evaluate = pending.evaluate if pending.evaluate is not None else _FORMATS[pending.spec.format][1]
+        return evaluate(pending.spec, output)
     except Exception:
         logger.exception(
             "response judge output could not be read; letting request %s through",
@@ -330,6 +335,12 @@ def judge_rejects(output: Any, streaming_context: Any) -> bool:
 def _cached_rejects(pending: _PendingTurn | None, output: Any) -> bool:
     if pending is None:
         return False
+    if native_streams_enabled():
+        from _omni_shm import aura_judge_verdict
+
+        # Fail outside the unreadable-output handler, including on cache hits.
+        if pending.evaluate is not aura_judge_verdict:
+            raise RuntimeError("rust_full requires the native response judge evaluator")
     if pending.decided_for is not output:
         pending.rejected = _rejects(pending, output)
         pending.decided_for = output
