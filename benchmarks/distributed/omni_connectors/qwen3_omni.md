@@ -1,5 +1,7 @@
 # Qwen3-Omni end-to-end SHM measurements
 
+[Measured results](qwen3_omni_results.md) · [Per-launch CSV](qwen3_omni_results.csv)
+
 Use a Linux host with two visible CUDA GPUs, a local Qwen3-Omni-30B-A3B-Instruct
 checkpoint and a clean checkout with the [native extension](../../../rust/docs/native-shm.md)
 on `PYTHONPATH`. Build the extension with the same Python interpreter as
