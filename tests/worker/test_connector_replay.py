@@ -73,6 +73,19 @@ def _turn():
             yield key, to_dict(chunk)
 
 
+def test_native_codec_replays_thinker_payloads():
+    native = pytest.importorskip("_omni_shm")
+    reference = OmniSerde()
+    chunks = list(_turn())
+    assert chunks and any("decode" in payload.get("embed", {}) for _, payload in chunks[1:])
+    for _, chunk in chunks:
+        wire = native.encode_payload(chunk)
+        expected = reference.serialize(chunk)
+        assert wire == expected
+        torch.testing.assert_close(native.decode_payload(expected), chunk, rtol=0, atol=0)
+        torch.testing.assert_close(reference.deserialize(wire), chunk, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("atomic", [False, True])
 def test_replay_thinker_to_talker(atomic):
     runtime = pytest.importorskip("_omni_shm").Runtime

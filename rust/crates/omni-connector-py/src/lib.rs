@@ -104,10 +104,13 @@ fn claim_batch(
     Ok(())
 }
 
+mod codec;
 mod runtime;
 
 #[pymodule]
 fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(codec::encode_payload, module)?)?;
+    module.add_function(wrap_pyfunction!(codec::decode_payload, module)?)?;
     module.add_class::<ShmBackend>()?;
     module.add_class::<runtime::Runtime>()?;
     module.add_function(wrap_pyfunction!(publish_batch, module)?)?;
