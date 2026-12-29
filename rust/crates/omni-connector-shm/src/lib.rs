@@ -34,9 +34,11 @@ fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
+type PublicationRecord = (u64, Option<(String, u64)>);
+
 #[derive(Default)]
 struct Pending {
-    keys: IndexMap<String, u64>,
+    keys: IndexMap<String, PublicationRecord>,
     cursor: usize,
 }
 
@@ -103,6 +105,19 @@ impl ShmBackend {
     }
 
     pub fn publish(&self, stage: u32, key: &str, bytes: &[u8], end: Deadline) -> Result<(), Error> {
+        self.publish_recorded(stage, key, bytes, end, None, || {})
+    }
+
+    /// Record publication before pending-key bookkeeping and FIFO hints.
+    pub fn publish_recorded(
+        &self,
+        stage: u32,
+        key: &str,
+        bytes: &[u8],
+        end: Deadline,
+        owner: Option<(&str, u64)>,
+        committed: impl FnOnce(),
+    ) -> Result<(), Error> {
         transfer::check_deadline(end)?;
         if !self.marker.visible(stage)? {
             return Err(Error::Permanent(io::Error::new(
@@ -113,7 +128,14 @@ impl ShmBackend {
         self.reap_consumed(4);
         let mut pending = self.pending.lock().unwrap();
         let ino = transfer::publish(&self.name(key), bytes, end)?;
-        pending.keys.insert(key.to_owned(), ino);
+        committed();
+        pending.keys.insert(
+            key.to_owned(),
+            (
+                ino,
+                owner.map(|(stream, generation)| (stream.to_owned(), generation)),
+            ),
+        );
         drop(pending);
         if let Some(dir) = &self.wake_directory {
             scope::wake(dir, stage);
@@ -144,7 +166,7 @@ impl ShmBackend {
 
     pub fn cleanup(&self, key: &str) -> io::Result<bool> {
         let mut pending = self.pending.lock().unwrap();
-        let Some(&ino) = pending.keys.get(key) else {
+        let Some(&(ino, _)) = pending.keys.get(key) else {
             return Ok(false);
         };
         let removed = transfer::cleanup(&self.name(key), ino)?;
@@ -153,15 +175,29 @@ impl ShmBackend {
     }
 
     pub fn cleanup_prefix(&self, prefix: &str) -> io::Result<usize> {
+        self.cleanup_matching(|key, _| {
+            key.strip_prefix(prefix)
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+    }
+
+    pub fn cleanup_generation(&self, stream: &str, generation: u64) -> io::Result<usize> {
+        self.cleanup_matching(|_, owner| {
+            owner.is_some_and(|(s, g)| s == stream && *g == generation)
+        })
+    }
+
+    fn cleanup_matching(
+        &self,
+        matches: impl Fn(&str, Option<&(String, u64)>) -> bool,
+    ) -> io::Result<usize> {
         let mut pending = self.pending.lock().unwrap();
         let mut cleared = 0;
         let mut failure = None;
         let mut index = 0;
-        while let Some((key, &ino)) = pending.keys.get_index(index) {
-            if key
-                .strip_prefix(prefix)
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-            {
+        while let Some((key, (ino, owner))) = pending.keys.get_index(index) {
+            let ino = *ino;
+            if matches(key, owner.as_ref()) {
                 match transfer::cleanup(&self.name(key), ino) {
                     Ok(removed) => {
                         cleared += usize::from(removed);
@@ -185,7 +221,7 @@ impl ShmBackend {
         let total = pending.keys.len();
         for _ in 0..max_keys.min(total) {
             let index = pending.cursor % pending.keys.len();
-            let (key, &ino) = pending.keys.get_index(index).unwrap();
+            let (key, &(ino, _)) = pending.keys.get_index(index).unwrap();
             let path = PathBuf::from(ROOT).join(self.name(key));
             let consumed = match fs::symlink_metadata(path) {
                 Ok(info) => info.ino() != ino,
@@ -205,7 +241,7 @@ impl ShmBackend {
 impl Drop for ShmBackend {
     fn drop(&mut self) {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, &ino) in &pending.keys {
+        for (key, &(ino, _)) in &pending.keys {
             // A busy claim may still expire. Exclusive scope retirement
             // reclaims anything left after the last peer exits.
             let _ = transfer::cleanup(&self.name(key), ino);

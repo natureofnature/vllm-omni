@@ -47,17 +47,21 @@ fn before_claim(error: io::Error) -> Error {
 
 pub type Deadline = Option<Duration>;
 
+pub fn monotonic() -> io::Result<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+}
+
 pub fn check_deadline(deadline: Deadline) -> Result<(), Error> {
     if let Some(end) = deadline {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: ts is a valid writable timespec for the duration of the call.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        if Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32) >= end {
+        if monotonic()? >= end {
             return Err(Error::Expired);
         }
     }

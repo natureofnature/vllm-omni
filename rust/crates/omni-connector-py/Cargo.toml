@@ -14,3 +14,4 @@ doctest = false
 [dependencies]
 omni-connector-shm = { path = "../omni-connector-shm" }
 pyo3 = { version = "0.27", features = ["extension-module"] }
+omni-connector-runtime = { path = "../omni-connector-runtime" }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-//! Bounded synchronous SHM helpers. Python owns admission, retries and wakeups.
+//! Python binding for synchronous batch helpers and the threaded SHM runtime.
 
 use omni_connector_shm::transfer::{self, Deadline, Error};
 use pyo3::exceptions::PyValueError;
@@ -104,9 +104,12 @@ fn claim_batch(
     Ok(())
 }
 
+mod runtime;
+
 #[pymodule]
 fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ShmBackend>()?;
+    module.add_class::<runtime::Runtime>()?;
     module.add_function(wrap_pyfunction!(publish_batch, module)?)?;
     module.add_function(wrap_pyfunction!(claim_batch, module)?)?;
     Ok(())

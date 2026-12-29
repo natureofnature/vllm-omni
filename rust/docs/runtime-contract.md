@@ -63,9 +63,14 @@ the owner, and a known unpublished attempt cannot restart. Only uncertain
 publication or unresolved I/O at expiry requires quarantine. Repeated
 cancellation cannot move the deadline or release resources.
 
-## Future runtime responsibilities
+## Native runtime and Python adapter
 
-These rules describe integration work outside this crate.
+The `omni-connector-runtime` crate uses these decisions in a threaded Linux
+endpoint exposed as `_omni_shm.Runtime`. See the
+[build and interoperability commands](native-shm.md) for the extension.
+Each endpoint runs a sender, receiver and deadline thread. Those threads
+only execute Rust. Python uses the endpoint from its model-output worker
+and a blocking event bridge. PyO3 releases the GIL during waits.
 
 - **Admission and order.** Python prepares owned bytes and supplies the key,
   stream, generation, operation ID and deadline. Reserve bounded work and
@@ -97,3 +102,58 @@ These rules describe integration work outside this crate.
   error. Never poll that key again. Check generation on both success and
   failure and again after unlocked decode. Python retains model readiness
   and scheduling decisions.
+
+### Endpoint calls
+
+Construct `Runtime(scope, stage, atomic, send_slots, recv_slots, wakeups=True)`
+once per worker. Both capacities must be positive. They cover operations
+through acknowledgment, including completed but unread events. Size receive
+capacity for every active stream. The queues bound operation counts.
+Published unread SHM has its own lifetime and no new byte limit.
+
+Admission uses `op = (generation, sequence)`. Allocate sequence numbers
+starting at one across both directions of the endpoint. Only accepted
+admissions advance the counter. Under one submission lock, register the
+candidate in the adapter and issue the call. On an exception, resolve
+`lookup(op)` before allowing further submissions. An active operation
+already belongs to Rust. An absent ID above the admitted high-water mark
+has no decision. Never resubmit acknowledged IDs. Fence the endpoint if
+the lookup itself is ambiguous. Release the lock before any waits.
+
+| Call | Outcome and ownership |
+| --- | --- |
+| `try_send(op, stream, stage, key, bytes, deadline, max_attempts)` | Copies the immutable serialized payload. The deadline is an absolute Python `time.monotonic()` value. The attempt count includes the initial send. |
+| `authorize_recv(op, stream, key, size, deadline)` | Grants one exact-key receive credit. Pass `None` for unknown size. Use `deadline=None` only if scheduling owns cancellation. |
+| `wait_send_space(deadline, stream, generation, key)` | Wait for both capacity and stream availability. Drain any previously accepted sends that hold slots first. |
+| `wait_send(op)` | Returns status, withdrawal flag and detail. A result survives late observation. |
+| `wait_events(limit=64)` | Returns receive and control events. Each tuple contains op, stream, key, kind, outcome, bytes and detail. Empty after shutdown and event drain. |
+| `ack(op)` | Releases an observed result once. A cancelled receive still inside I/O retains its physical credit until that I/O ends. |
+
+Both admission calls return `accepted`, `full`, `busy`, `fenced` or `closed`.
+Only `accepted` transfers ownership. Retain `full` and `busy` inputs for
+retry. A coalesced `space` control event wakes the bridge on receive credit
+release. Recheck waiting registrations after each acknowledgment to cover
+an authorization arriving while the previous event is being processed.
+
+The sender rotates eligible stream heads in last-service order. A delayed
+retry stalls only its own stream. Sends resolve to `published`, `cancelled`,
+`expired`, `attempts_exhausted`, `permanent` or `quarantined`. Receives resolve
+to `claimed`, `cancelled`, `expired`, `permanent` or `consumed_error`.
+A receive finishing a destructive claim after cancellation or expiry drops
+the data and increments `discarded_claims`. Only `claimed` carries bytes.
+
+### Shutdown and reuse
+
+`cancel(stream, generation)` withdraws interest, fences new operations and
+prevents retries. Use `retire(stream, generation)` once no old producer can
+resubmit. Release an unread publication with `cleanup(stream, generation)`
+only after all consumers have finished. Cleanup matches both the recorded
+owner and the original physical inode.
+
+`close(timeout=5.0)` takes a relative timeout in seconds. Stop admission,
+cancel queued work and let an active send settle within both its original
+deadline and the shutdown budget. A worker panic, unresolved publication
+or stalled shutdown fences the endpoint and wakes all waiters. The last
+worker retains backend resources through physical completion. On
+`quarantined`, stop all stages and restart in a fresh scope. Never replay
+an uncertain send.

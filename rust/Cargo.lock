@@ -122,8 +122,17 @@ version = "0.1.0"
 name = "omni-connector-py"
 version = "0.1.0"
 dependencies = [
+ "omni-connector-runtime",
  "omni-connector-shm",
  "pyo3",
+]
+
+[[package]]
+name = "omni-connector-runtime"
+version = "0.1.0"
+dependencies = [
+ "omni-connector-core",
+ "omni-connector-shm",
 ]
 
 [[package]]
