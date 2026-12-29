@@ -12,6 +12,7 @@ mod full;
 mod higgs;
 mod mimo;
 mod persona;
+pub(in crate::policy) mod samples;
 mod schedule;
 mod stream;
 mod window;

@@ -9,6 +9,8 @@ mod arrays;
 mod objects;
 mod wire;
 
+pub(crate) use arrays::tensor as decode_tensor;
+
 pub(crate) const MAX_FRAME_BYTES: usize = wire::MAX_BYTES;
 
 use pyo3::buffer::PyBuffer;

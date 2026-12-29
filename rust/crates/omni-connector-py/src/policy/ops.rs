@@ -143,3 +143,42 @@ pub(crate) fn long_tensor<'py>(
     options.set_item("dtype", torch.0.getattr("long")?)?;
     torch.0.call_method(op, (length,), Some(&options))
 }
+
+/// Read just the requested metadata field. EngineCore flattens nested groups
+/// into dotted keys before IPC. Keep list/scalar owners and materialize only
+/// the tensor being consumed, through the same checked CPU decoder as SHM.
+pub(crate) fn additional<'py>(info: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    if info.is_none() {
+        return Ok(info.clone());
+    }
+    if info.is_instance_of::<PyDict>() {
+        return match key.split_once('.') {
+            Some((group, name)) => field(info, group, name),
+            None => get(info, key),
+        };
+    }
+    let entry = get(&info.getattr("entries")?, key)?;
+    if entry.is_none() {
+        return Ok(entry);
+    }
+    let bytes = super::attr(&entry, "tensor_data")?;
+    if !bytes.is_none() {
+        let shape = super::attr(&entry, "tensor_shape")?
+            .extract::<Option<Vec<usize>>>()?
+            .ok_or_else(|| PyValueError::new_err("metadata tensor shape is required"))?;
+        let dtype = super::attr(&entry, "tensor_dtype")?;
+        let format = dtype
+            .extract::<Option<&str>>()?
+            .filter(|value| !value.is_empty())
+            .unwrap_or("float32");
+        return Ok(
+            crate::codec::decode_tensor(info.py(), format, shape, bytes.extract()?)?
+                .into_bound(info.py()),
+        );
+    }
+    let list = super::attr(&entry, "list_data")?;
+    if !list.is_none() {
+        return Ok(list);
+    }
+    super::attr(&entry, "scalar_data")
+}

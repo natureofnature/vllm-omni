@@ -56,7 +56,7 @@ impl Mode {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Context {
     Stateless,
 }
@@ -134,6 +134,20 @@ const fn codec(
     }
 }
 
+const fn engine_prompt(source: &'static str, target: &'static str, input: &'static Input) -> Edge {
+    Edge {
+        mode: Mode::Full,
+        from: (source, "ar"),
+        to: (target, "generation"),
+        carrier: Carrier::Engine {
+            input,
+            context: Context::Stateless,
+        },
+        can_start: true,
+        can_end: true,
+    }
+}
+
 static OMNI_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_token_only",
     omni::input,
@@ -179,7 +193,47 @@ static HIGGS_V2_INPUT: Input = Input::new(
     audio::higgs_v2_input,
 );
 
+static STEP_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.step_audio2.thinker2token2wav",
+    audio::samples::step_input,
+);
+static CHATTER_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.chatterbox.t3_to_s3gen",
+    audio::samples::chatter_input,
+);
+static ACE_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ace_music_flash.ar2acoustic",
+    audio::samples::ace_input,
+);
+
 const EDGES: &[Edge] = &[
+    engine_prompt("step_audio2_thinker", "token2wav", &STEP_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.step_audio2.thinker2token2wav_async_chunk",
+        audio::samples::step_stream,
+        "step_audio2_thinker",
+        "token2wav",
+        None,
+    ),
+    engine_prompt("chatterbox_original_t3", "chatterbox_s3gen", &CHATTER_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.chatterbox.t3_to_s3gen_async_chunk",
+        audio::samples::chatter_stream,
+        "chatterbox_original_t3",
+        "chatterbox_s3gen",
+        None,
+    ),
+    engine_prompt("ace_music_flash_ar", "ace_music_flash_acoustic", &ACE_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.ace_music_flash.ar2acoustic_async_chunk",
+        audio::samples::ace_stream,
+        "ace_music_flash_ar",
+        "ace_music_flash_acoustic",
+        None,
+    ),
     codec(
         Mode::Full,
         "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",
@@ -436,17 +490,7 @@ const EDGES: &[Edge] = &[
             input: None,
         }),
     },
-    Edge {
-        from: ("higgs_audio_v2", "ar"),
-        to: CODE2WAV,
-        mode: Mode::Full,
-        can_start: true,
-        can_end: true,
-        carrier: Carrier::Engine {
-            input: &HIGGS_V2_INPUT,
-            context: Context::Stateless,
-        },
-    },
+    engine_prompt("higgs_audio_v2", "code2wav", &HIGGS_V2_INPUT),
 ];
 
 #[pyfunction]
@@ -500,17 +544,23 @@ pub(super) fn engine_edge_counts() -> HashMap<&'static str, HashMap<&'static str
 }
 
 pub(super) fn input(path: &str) -> PyResult<(&'static Input, Option<Context>)> {
-    EDGES
-        .iter()
-        .find_map(|edge| {
-            let input = edge.input()?;
-            (input.path == path).then_some((input, edge.context()))
-        })
-        .ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "Unsupported rust_full stage input processor {path:?}"
-            ))
-        })
+    let mut inputs = EDGES.iter().filter_map(|edge| {
+        let input = edge.input()?;
+        (input.path == path).then_some((input, edge.context()))
+    });
+    let Some((hook, context)) = inputs.next() else {
+        return Err(PyValueError::new_err(format!(
+            "Unsupported rust_full stage input processor {path:?}"
+        )));
+    };
+    // Aliases may share an input. The hook and its carrier context must
+    // remain unambiguous regardless of registry order.
+    if inputs.any(|(other, kind)| !std::ptr::eq(hook, other) || kind != context) {
+        return Err(PyValueError::new_err(format!(
+            "Ambiguous rust_full stage input processor {path:?}"
+        )));
+    }
+    Ok((hook, context))
 }
 
 /// The direct producer ABI predates model_stage and worker_type. Only a

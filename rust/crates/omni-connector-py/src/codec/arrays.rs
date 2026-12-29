@@ -179,7 +179,12 @@ fn check_size(shape: &[usize], width: usize, data: &[u8]) -> PyResult<()> {
     Ok(())
 }
 
-fn tensor(py: Python<'_>, format: &str, shape: Vec<usize>, data: &[u8]) -> PyResult<Py<PyAny>> {
+pub(crate) fn tensor(
+    py: Python<'_>,
+    format: &str,
+    shape: Vec<usize>,
+    data: &[u8],
+) -> PyResult<Py<PyAny>> {
     check_size(&shape, tensor_width(format)?, data)?;
     let torch = py.import("torch")?;
     let kwargs = PyDict::new(py);
