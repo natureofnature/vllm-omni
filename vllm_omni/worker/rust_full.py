@@ -53,6 +53,7 @@ def _extension() -> Any:
         "check_topology",
         "policy_hooks",
         "input_policy_counts",
+        "engine_edge_counts",
         "encode_payload",
         "decode_payload",
         "SnapshotPlan",
@@ -103,7 +104,7 @@ def _connector_extra(config: Any, stage: int) -> dict[str, Any]:
     return extra
 
 
-def _validate(vllm_config: Any, model: Any) -> tuple[int, str, dict[str, Any]]:
+def _validate(vllm_config: Any, model: Any) -> tuple[int, str]:
     parallel = vllm_config.parallel_config
     if sys.platform != "linux" or any(
         getattr(parallel, attr, 1) != 1 for attr in ("tensor_parallel_size", "pipeline_parallel_size")
@@ -114,7 +115,7 @@ def _validate(vllm_config: Any, model: Any) -> tuple[int, str, dict[str, Any]]:
     if not model.async_chunk and getattr(model, "scheduling_metadata_adapter", None) is not None:
         raise ValueError("rust_full supports only the default scheduling metadata adapter")
     stage, mode = int(model.stage_id), model.worker_type
-    return stage, mode, _connector_extra(model, stage)
+    return stage, mode
 
 
 def _stage_route(native: Any, model: Any) -> Any:
@@ -124,6 +125,8 @@ def _stage_route(native: Any, model: Any) -> Any:
         model.worker_type,
         bool(model.async_chunk),
         getattr(model, "custom_process_next_stage_input_func", None),
+        requires_full_payload_input=getattr(model, "requires_full_payload_input", None),
+        has_downstream_stages=getattr(model, "has_downstream_stages", None),
     )
 
 
@@ -132,6 +135,12 @@ class NativeInputProcessor:
     """Persist stream-local native state in the orchestrator's existing context."""
 
     path: str
+    engine_only: bool = False
+
+    @property
+    def __name__(self) -> str:
+        """Preserve the processor identity used by orchestrator routing."""
+        return self.path.rsplit(".", 1)[-1]
 
     def __call__(
         self,
@@ -141,14 +150,35 @@ class NativeInputProcessor:
         streaming_context: Any = None,
     ) -> list[Any]:
         streaming = bool(getattr(streaming_context, "enabled", False))
+        if self.engine_only:
+            # A full engine input is entirely local to this invocation. Never
+            # allocate request state for an unsupported streaming invocation.
+            return (
+                _extension()
+                .InputPolicy(self.path)
+                .transform(
+                    source_outputs,
+                    prompt,
+                    streaming,
+                    getattr(streaming_context, "new_prompt_len_snapshot", None),
+                    requires_multimodal_data=requires_multimodal_data,
+                )
+            )
         states = streaming_context.bridge_states if streaming else {}
         policy = states.get(self.path)
-        if policy is None:
+        staged = policy is None
+        if staged:
             policy = _extension().InputPolicy(self.path)
-            states[self.path] = policy
-        return policy.transform(
-            source_outputs, prompt, streaming, getattr(streaming_context, "new_prompt_len_snapshot", None)
+        result = policy.transform(
+            source_outputs,
+            prompt,
+            streaming,
+            getattr(streaming_context, "new_prompt_len_snapshot", None),
+            requires_multimodal_data=requires_multimodal_data,
         )
+        if staged and streaming:
+            states[self.path] = policy
+        return result
 
 
 token_only = NativeInputProcessor(TOKEN_ONLY)
@@ -157,11 +187,19 @@ token_only = NativeInputProcessor(TOKEN_ONLY)
 def resolve_input_processor(path: str) -> NativeInputProcessor:
     if _extension().policy_hooks().get(path) != "input":
         raise ValueError(f"Unsupported rust_full stage input processor {path!r}")
-    return token_only if path == TOKEN_ONLY else NativeInputProcessor(path)
+    return (
+        token_only
+        if path == TOKEN_ONLY
+        else NativeInputProcessor(path, engine_only=path in _extension().engine_edge_counts())
+    )
 
 
-def _execution(route: Any, producer: dict[str, int], endpoint: dict[str, int]) -> dict[str, Any]:
-    """Label actual policy calls and native operations by directed edge."""
+def _execution(route: Any, producer: dict[str, int] | None, endpoint: dict[str, int] | None) -> dict[str, Any]:
+    """Label actual policy calls and native operations by directed worker edge."""
+    if not route.needs_transport:
+        return {"processor": None, "policy": None, "inbound": None, "outbound": None}
+    if producer is None or endpoint is None:
+        raise RuntimeError("Missing rust_full worker transport execution data")
     inbound = outbound = None
     if route.inbound is not None:
         source, target = route.inbound
@@ -223,13 +261,18 @@ class _Cohort:
     def publish_output(self, output: OmniModelRunnerOutput) -> None:
         if self.plane._stopping:
             raise RuntimeError("rust_full stopped before output materialization completed")
-        self.plane._producer.publish_output(output, self.token)
+        if self.plane._transport:
+            self.plane._producer.publish_output(output, self.token)
+        else:
+            # Keep pooler_output and multimodal_outputs for the engine.
+            output.inter_stage_outputs = None
 
     def get_omni_connector_output(self) -> OmniConnectorOutput:
         return self.plane.get_omni_connector_output()
 
     def fail(self, reason: str) -> None:
-        self.plane._producer.fail(self.token, reason)
+        if self.plane._transport:
+            self.plane._producer.fail(self.token, reason)
 
     def completed(self, future: Future) -> None:
         if future.cancelled():
@@ -251,12 +294,14 @@ class RustFullDataPlane:
     backend = _BACKEND
 
     def __init__(self, vllm_config: Any, model_config: Any):
-        stage, mode, extra = _validate(vllm_config, model_config)
+        stage, mode = _validate(vllm_config, model_config)
         native = _extension()
         self._digest = _digest(native)
         self._snapshot_abi = native.SNAPSHOT_API_VERSION
         self._policy_abi = native.POLICY_API_VERSION
         self._route = _stage_route(native, model_config)
+        self._transport = self._route.needs_transport
+        extra = _connector_extra(model_config, stage) if self._transport else None
         self._can_send = self._route.outbound is not None
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
         self._drain_lock = threading.RLock()
@@ -312,6 +357,9 @@ class RustFullDataPlane:
                 from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
 
                 self._probe = WorkerTripwires(strict=True, processor=self._route.processor)
+            if not self._transport:
+                logger.info("MRv2 engine input only stage=%s extension=%s", stage, self._digest)
+                return
             self._endpoint = native.Endpoint(
                 stage,
                 mode,
@@ -349,7 +397,11 @@ class RustFullDataPlane:
             self._endpoint.quarantine(str(error))
             logger.exception("Native rust_full pump failed")
 
-    def report(self) -> tuple[int, str, str, bool]:
+    def report(self) -> tuple[int, str, str | None, bool | None]:
+        if not self._transport:
+            if self._stopping or self.awaiting_start:
+                raise RuntimeError("rust_full engine stage is not running")
+            return self._route.stage, _BACKEND, None, None
         if self._stopping or len(self._threads) != 2 or not all(t.is_alive() for t in self._threads):
             raise RuntimeError("rust_full requires both native pumps")
         self._producer.check()
@@ -357,14 +409,18 @@ class RustFullDataPlane:
 
     def coverage(self) -> dict[str, Any]:
         runtime = self.report()
-        producer = self._producer.stats()
-        endpoint = self._endpoint.counters()
-        outstanding = {
-            **{key: producer[key] for key in ("active", "queued", "reserved", "processing", "pending_commits")},
-            "streams": endpoint["active"],
-            "retiring": endpoint["retiring"],
-            "deferred_releases": endpoint["deferred_releases"],
-        }
+        producer = self._producer.stats() if self._transport else None
+        endpoint = self._endpoint.counters() if self._transport else None
+        outstanding = (
+            {}
+            if producer is None or endpoint is None
+            else {
+                **{key: producer[key] for key in ("active", "queued", "reserved", "processing", "pending_commits")},
+                "streams": endpoint["active"],
+                "retiring": endpoint["retiring"],
+                "deferred_releases": endpoint["deferred_releases"],
+            }
+        )
         return {
             "runtime": runtime,
             "owners": self._route.owners(),
@@ -373,7 +429,7 @@ class RustFullDataPlane:
             "extension_sha256": self._digest,
             "snapshot_abi": self._snapshot_abi,
             "async_chunk": self._route.async_chunk,
-            "processor": self._producer.processor,
+            "processor": self._producer.processor if self._transport else None,
             "sink_bound": self._sink is not None,
             "producer": producer,
             "endpoint": endpoint,
@@ -388,7 +444,8 @@ class RustFullDataPlane:
         elif self._startup is not None:
             return
         self._sink = sink
-        self._endpoint.set_sink(self._publish_ready if sink is not None else None)
+        if self._transport:
+            self._endpoint.set_sink(self._publish_ready if sink is not None else None)
 
     def _publish_ready(self) -> None:
         sink = self._sink
@@ -398,6 +455,8 @@ class RustFullDataPlane:
                 sink(signals)
 
     def get_omni_connector_output(self) -> OmniConnectorOutput:
+        if not self._transport:
+            return OmniConnectorOutput()
         with self._drain_lock:
             ready, finished, metadata, received, failures = self._endpoint.drain()
             return OmniConnectorOutput(
@@ -428,11 +487,16 @@ class RustFullDataPlane:
     def register_request(self, request: Any) -> None:
         if self.awaiting_start:
             raise RuntimeError("rust_full cannot register requests before scheduler binding")
-        self._producer.register_request(request)
+        if self._transport:
+            self._producer.register_request(request)
+        elif self._stopping or getattr(request, "resumable", False):
+            raise RuntimeError("rust_full engine stage cannot register a stopped or resumable request")
 
     def register_receivers(self, handles: list[Any]) -> None:
         if self.awaiting_start:
             raise RuntimeError("rust_full cannot register receivers before scheduler binding")
+        if handles and self._route.inbound is None:
+            raise ValueError("rust_full stage has no incoming worker edge")
         for handle in handles:
             req = handle.request_id
             stream = handle.external_req_id if handle.external_req_id is not None else req
@@ -443,30 +507,36 @@ class RustFullDataPlane:
 
     def resume_chunk_receivers(self, req_ids: Iterable[str]) -> None:
         for req in req_ids:
+            if self._route.inbound is None:
+                raise ValueError("rust_full stage has no incoming worker edge")
             self._endpoint.resume(req)
 
     def recv_full_payload_inputs(self, scheduler_output: Any) -> dict[str, Any] | None:
-        return self._endpoint.full_inputs()
+        return self._endpoint.full_inputs() if self._route.inbound is not None else None
 
     def pop_local_stage_payload(self, req_id: str) -> Any:
-        return self._endpoint.pop(req_id)
+        return self._endpoint.pop(req_id) if self._route.inbound is not None else None
 
     def update_pending_generation_recv_hold(self, req_ids: Iterable[str], pending_req_ids: set[str]) -> None:
         if self.awaiting_start:
             self.check_warmup_ids(req_ids)
             self.check_warmup_ids(pending_req_ids)
             return
-        for req in req_ids:
-            self._endpoint.hold(req, req in pending_req_ids)
+        if self._route.inbound is not None:
+            for req in req_ids:
+                self._endpoint.hold(req, req in pending_req_ids)
 
     def reserve_output(self, output: Any) -> None:
         if hasattr(output, "_rust_full_reservation"):
             raise RuntimeError("Model output already owns a rust_full reservation")
-        token = self._producer.reserve_outputs(output.req_ids)
+        if self._stopping or self.awaiting_start:
+            raise RuntimeError("rust_full stage cannot reserve output before startup or during shutdown")
+        token = self._producer.reserve_outputs(output.req_ids) if self._transport else 0
         try:
             output._rust_full_reservation = token
         except BaseException as error:
-            self._producer.fail(token, str(error))
+            if self._transport:
+                self._producer.fail(token, str(error))
             raise
 
     def cohort(self, output: Any) -> _Cohort:
@@ -478,21 +548,28 @@ class RustFullDataPlane:
         self.cohort(output).publish_output(output)
 
     def commit_resumable_outputs(self, commits: list[Any]) -> None:
-        self._producer.commit_resumable_outputs(commits)
+        if self._transport:
+            self._producer.commit_resumable_outputs(commits)
+        elif commits:
+            raise ValueError("no engine-only resumable commits")
 
     def reset_request_checkpoint(self, req_id: str, target_tokens: int) -> None:
         if self.awaiting_start:
             self.check_warmup_ids([req_id])
             return
-        self._producer.reset_request_checkpoint(req_id, target_tokens)
+        if self._transport:
+            self._producer.reset_request_checkpoint(req_id, target_tokens)
 
     def request_terminal(self, req_ids: set[str]) -> int:
-        return self._producer.request_terminal(req_ids)
+        return self._producer.request_terminal(req_ids) if self._transport else 0
 
     def abort_requests(self, req_ids: set[str]) -> None:
-        self._producer.abort_requests(req_ids)
+        if self._transport:
+            self._producer.abort_requests(req_ids)
 
     def release_shm_resources(self, request_ids: list[str]) -> int:
+        if not self._transport:
+            return 0
         reclaimed = 0
         first_error = None
         for stream in request_ids:
@@ -505,7 +582,8 @@ class RustFullDataPlane:
         return reclaimed
 
     def drain_outputs(self) -> None:
-        self._producer.drain_outputs()
+        if self._transport:
+            self._producer.drain_outputs()
 
     @property
     def stopped(self) -> bool:
@@ -586,7 +664,7 @@ class RustFullDataPlane:
     def close(self) -> None:
         if self._closed:
             return
-        if self._stopping or self._startup is not None:
+        if self._stopping or self._startup is not None or not self._transport:
             self._stop()
             return
         try:
@@ -600,6 +678,61 @@ class RustFullDataPlane:
         self._stop()
 
 
+def _valid_probe(probe: Any) -> bool:
+    enabled = os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1"
+    if not isinstance(probe, dict) or probe.get("enabled") is not enabled:
+        return False
+    counts = probe.get("counts")
+    if not isinstance(counts, dict):
+        return False
+    if not enabled:
+        return not counts
+    return counts.keys() == {
+        "python_builder",
+        "python_codec",
+        "python_publish",
+        "python_receive",
+        "python_accumulate",
+        "python_snapshot",
+        "python_io_loop",
+    } and all(type(value) is int and value == 0 for value in counts.values())
+
+
+def _valid_transport(report: dict[str, Any], required: bool) -> bool:
+    if not required:
+        return (
+            "producer" in report
+            and report["producer"] is None
+            and "endpoint" in report
+            and report["endpoint"] is None
+            and report.get("outstanding") == {}
+            and report.get("quiescent") is True
+        )
+    producer, endpoint = report.get("producer"), report.get("endpoint")
+    return not (
+        not isinstance(producer, dict)
+        or producer.get("running") != 1
+        or not {
+            "built",
+            "encoded",
+            "emitted",
+            "buffered",
+            "build_errors",
+            "defer_errors",
+            "request_errors",
+            "deferred_frames",
+            "placeholder_frames",
+            "skipped_references",
+            "rejected_audio",
+        }.issubset(producer)
+        or not isinstance(endpoint, dict)
+        or endpoint.get("quarantined") != 0
+        or not {"submitted", "sent", "authorized", "decoded", "received", "send_errors", "recv_errors"}.issubset(
+            endpoint
+        )
+    )
+
+
 async def verify_rust_full_stages(pools: list[Any]) -> None:
     """Validate the resolved model graph and installed workers before admission."""
     native = _extension()
@@ -607,6 +740,8 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
     routes = []
     sources = []
     inputs = []
+    requires_multimodal_data = []
+    engine_hooks = native.engine_edge_counts()
     for pool in pools:
         if len(pool.live_replica_ids()) != 1 or pool.stage_type == "diffusion":
             raise ValueError("rust_full requires a dedicated local worker per stage")
@@ -616,21 +751,27 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
         processor = client.custom_process_input_func
         if processor is not None and type(processor) is not NativeInputProcessor:
             raise ValueError("rust_full requires a native stage input processor")
+        if processor is not None and processor.engine_only is not (processor.path in engine_hooks):
+            raise ValueError("rust_full input carrier does not match its declared transform")
         inputs.append(processor.path if processor is not None else None)
+        requires_multimodal_data.append(bool(getattr(client, "requires_multimodal_data", False)))
         sources.append(list(client.engine_input_source or ()))
         routes.append(_stage_route(native, pool.stage_vllm_config.model_config))
-    native.check_topology(routes, sources, inputs)
+    native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     expected = None
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
         route = routes[stage]
         model = pool.stage_vllm_config.model_config
-        extra = _connector_extra(model, stage)
-        signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
-        if expected is None:
-            expected = signature
-        if signature != expected:
-            raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
+        runtime_expected: tuple[int, str, str | None, bool | None] = (stage, _BACKEND, None, None)
+        if route.needs_transport:
+            extra = _connector_extra(model, stage)
+            signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
+            if expected is None:
+                expected = signature
+            if signature != expected:
+                raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
+            runtime_expected = (stage, _BACKEND, *signature[:2])
         reports = await pool.collective_rpc(replica_id=replicas[0], method="get_omni_connector_coverage", timeout=30.0)
         if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
             raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
@@ -640,39 +781,17 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
         probe = report.get("tripwires")
         if (
             not isinstance(runtime, (tuple, list))
-            or tuple(runtime) != (stage, _BACKEND, *signature[:2])
+            or tuple(runtime) != runtime_expected
             or report.get("extension_sha256") != digest
             or report.get("snapshot_abi") != 1
-            or report.get("async_chunk") is not signature[2]
+            or report.get("async_chunk") is not bool(model.async_chunk)
             or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
             or report.get("sink_bound") is not True
             or report.get("owners") != route.owners()
             or report.get("policy_abi") != 1
-            or not isinstance(producer, dict)
-            or producer.get("running") != 1
-            or not {
-                "built",
-                "encoded",
-                "emitted",
-                "buffered",
-                "build_errors",
-                "defer_errors",
-                "request_errors",
-                "deferred_frames",
-                "placeholder_frames",
-                "skipped_references",
-                "rejected_audio",
-            }.issubset(producer)
-            or not isinstance(endpoint, dict)
-            or endpoint.get("quarantined") != 0
-            or not {"submitted", "sent", "authorized", "decoded", "received", "send_errors", "recv_errors"}.issubset(
-                endpoint
-            )
+            or not _valid_transport(report, route.needs_transport)
             or report.get("execution") != _execution(route, producer, endpoint)
-            or not isinstance(probe, dict)
-            or probe.get("enabled") is not (os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1")
-            or not isinstance(probe.get("counts"), dict)
-            or any(probe["counts"].values())
+            or not _valid_probe(probe)
         ):
             raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
     logger.info("Verified %d rust_full stages extension=%s", len(pools), digest)

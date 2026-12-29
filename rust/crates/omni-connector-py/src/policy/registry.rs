@@ -15,53 +15,105 @@ pub(super) struct Input {
     pub(super) path: &'static str,
     pub(super) construct: fn() -> Box<dyn InputTransform>,
     calls: AtomicU64,
+    succeeded: AtomicU64,
+    errors: AtomicU64,
 }
 
 impl Input {
+    const fn new(path: &'static str, construct: fn() -> Box<dyn InputTransform>) -> Self {
+        Self {
+            path,
+            construct,
+            calls: AtomicU64::new(0),
+            succeeded: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        }
+    }
+
     pub(super) fn count(&self) {
         self.calls.fetch_add(1, Relaxed);
     }
+
+    pub(super) fn record(&self, success: bool) {
+        let counter = if success {
+            &self.succeeded
+        } else {
+            &self.errors
+        };
+        counter.fetch_add(1, Relaxed);
+    }
 }
 
-#[pyfunction]
-pub(super) fn input_policy_counts() -> HashMap<&'static str, u64> {
-    EDGES
-        .iter()
-        .filter_map(|edge| edge.input)
-        .map(|input| (input.path, input.calls.load(Relaxed)))
-        .collect()
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Full,
+    Stream,
 }
 
-pub(super) struct Edge {
+impl Mode {
+    fn streaming(self) -> bool {
+        self == Self::Stream
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Context {
+    Stateless,
+}
+
+pub(super) struct Builder {
     pub(super) path: &'static str,
     pub(super) construct: Factory,
-    streaming: bool,
+    input: Option<&'static Input>,
+}
+
+enum Carrier {
+    Worker(Builder),
+    Engine {
+        input: &'static Input,
+        context: Context,
+    },
+}
+
+struct Edge {
     from: Role,
     to: Role,
-    input: Option<&'static Input>,
+    mode: Mode,
+    carrier: Carrier,
     can_start: bool,
     can_end: bool,
 }
 
+impl Edge {
+    fn worker(&self) -> Option<&Builder> {
+        match &self.carrier {
+            Carrier::Worker(builder) => Some(builder),
+            Carrier::Engine { .. } => None,
+        }
+    }
+
+    fn input(&self) -> Option<&'static Input> {
+        match &self.carrier {
+            Carrier::Worker(builder) => builder.input,
+            Carrier::Engine { input, .. } => Some(input),
+        }
+    }
+
+    fn context(&self) -> Option<Context> {
+        match &self.carrier {
+            Carrier::Engine { context, .. } => Some(*context),
+            Carrier::Worker(_) => None,
+        }
+    }
+}
+
 const THINKER: Role = ("thinker", "ar");
 const TALKER: Role = ("talker", "ar");
-const CODE2WAV: Role = ("code2wav", "generation");
-static OMNI_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_token_only",
-    construct: omni::input,
-    calls: AtomicU64::new(0),
-};
-
 const TTS: Role = ("qwen3_tts", "ar");
-static TTS_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_token_only",
-    construct: tts::input,
-    calls: AtomicU64::new(0),
-};
+const CODE2WAV: Role = ("code2wav", "generation");
 
-// A codec link joins one AR source and its generation decoder. Its
-// synchronous form can also own the corresponding token-only input hook.
 const fn codec(
+    mode: Mode,
     path: &'static str,
     construct: Factory,
     source: &'static str,
@@ -69,150 +121,331 @@ const fn codec(
     input: Option<&'static Input>,
 ) -> Edge {
     Edge {
-        path,
-        construct,
-        streaming: input.is_none(),
+        mode,
         from: (source, "ar"),
         to: (target, "generation"),
-        input,
+        carrier: Carrier::Worker(Builder {
+            path,
+            construct,
+            input,
+        }),
         can_start: true,
         can_end: true,
     }
 }
 
-static LIQUID_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_token_only",
-    construct: audio::liquid_input,
-    calls: AtomicU64::new(0),
-};
-
-static COVO_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_token_only",
-    construct: audio::covo_input,
-    calls: AtomicU64::new(0),
-};
-
-static AUDEX_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_token_only",
-    construct: audio::audex_input,
-    calls: AtomicU64::new(0),
-};
-
-static MIMO_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_token_only",
-    construct: audio::mimo_input,
-    calls: AtomicU64::new(0),
-};
-
-static PERSONA_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_token_only",
-    construct: audio::persona_input,
-    calls: AtomicU64::new(0),
-};
-
-static HIGGS_INPUT: Input = Input {
-    path:
-        "vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_token_only",
-    construct: audio::higgs_input,
-    calls: AtomicU64::new(0),
-};
-
-static INDEX_INPUT: Input = Input {
-    path: "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_token_only",
-    construct: audio::index_input,
-    calls: AtomicU64::new(0),
-};
-
-static CONFUCIUS_INPUT: Input = Input {
-    path:
-        "vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_token_only",
-    construct: audio::confucius_input,
-    calls: AtomicU64::new(0),
-};
+static OMNI_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_token_only",
+    omni::input,
+);
+static TTS_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_token_only",
+    tts::input,
+);
+static LIQUID_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_token_only",
+    audio::liquid_input,
+);
+static COVO_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_token_only",
+    audio::covo_input,
+);
+static AUDEX_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_token_only",
+    audio::audex_input,
+);
+static MIMO_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_token_only",
+    audio::mimo_input,
+);
+static PERSONA_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_token_only",
+    audio::persona_input,
+);
+static HIGGS_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_token_only",
+    audio::higgs_input,
+);
+static INDEX_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_token_only",
+    audio::index_input,
+);
+static CONFUCIUS_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_token_only",
+    audio::confucius_input,
+);
+static HIGGS_V2_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.higgs_audio_v2.talker2code2wav",
+    audio::higgs_v2_input,
+);
 
 const EDGES: &[Edge] = &[
-    codec("vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",audio::index,"indextts2_talker","indextts2_s2mel_decoder",Some(&INDEX_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",audio::index,"indextts2_5_talker","indextts2_5_s2mel_decoder",Some(&INDEX_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_full_payload",audio::confucius,"confucius4_tts_talker","confucius4_tts_decoder",Some(&CONFUCIUS_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v2.talker2code2wav_async_chunk", audio::higgs_v2, "higgs_audio_v2", "code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_async_chunk", audio::higgs_v3, "higgs_audio_v3", "code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_full_payload", audio::higgs_full, "higgs_audio_v3", "code2wav", Some(&HIGGS_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_omni", "audex_code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload", audio::audex_full, "audex_omni", "audex_code2wav", Some(&AUDEX_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_thinker", "audex_code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload", audio::audex_full, "audex_thinker", "audex_code2wav", Some(&AUDEX_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2xcodec_full_payload", audio::xcodec, "audex_tta_thinker", "audex_xcodec", Some(&AUDEX_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_async_chunk", audio::mimo_stream, "fused_thinker_talker", "code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_full_payload", audio::mimo_full, "fused_thinker_talker", "code2wav", Some(&MIMO_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_async_chunk", audio::persona_stream, "personaplex", "code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_full_payload", audio::persona_full, "personaplex", "code2wav", Some(&PERSONA_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_async_chunk", audio::liquid, "lfm3_temporal", "lfm3_code2wav", None),
-    codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_full_payload", audio::liquid_full, "lfm3_temporal", "lfm3_code2wav", Some(&LIQUID_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_full_payload", audio::covo_full, "fused_thinker_talker", "code2wav", Some(&COVO_INPUT)),
-    codec("vllm_omni.model_executor.stage_input_processors.breeze_tts_2.talker2code2wav_async_chunk", audio::breeze, "breeze_tts_2", "breeze_tts_2_codec", None),
-    codec("vllm_omni.model_executor.stage_input_processors.audio8_tts.slow_ar_to_codec_decoder_async_chunk", audio::audio8, "audio8_tts_slow_ar", "audio8_tts_codec_decoder", None),
-    codec("vllm_omni.model_executor.stage_input_processors.fish_omni.fish_omni_to_dac_decoder_async_chunk", audio::fish_omni, "fish_omni", "dac_decoder", None),
-    codec("vllm_omni.model_executor.stage_input_processors.fish_speech.slow_ar_to_dac_decoder_async_chunk", audio::fish_speech, "fish_speech_slow_ar", "dac_decoder", None),
-    codec("vllm_omni.model_executor.stage_input_processors.voxtral_tts.generator2tokenizer_async_chunk", audio::voxtral, "audio_generation", "audio_tokenizer", None),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",
+        audio::index,
+        "indextts2_talker",
+        "indextts2_s2mel_decoder",
+        Some(&INDEX_INPUT),
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",
+        audio::index,
+        "indextts2_5_talker",
+        "indextts2_5_s2mel_decoder",
+        Some(&INDEX_INPUT),
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_full_payload",
+        audio::confucius,
+        "confucius4_tts_talker",
+        "confucius4_tts_decoder",
+        Some(&CONFUCIUS_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.higgs_audio_v2.talker2code2wav_async_chunk",
+        audio::higgs_v2,
+        "higgs_audio_v2",
+        "code2wav",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_async_chunk",
+        audio::higgs_v3,
+        "higgs_audio_v3",
+        "code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_full_payload",
+        audio::higgs_full,
+        "higgs_audio_v3",
+        "code2wav",
+        Some(&HIGGS_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk",
+        audio::audex_stream,
+        "audex_omni",
+        "audex_code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload",
+        audio::audex_full,
+        "audex_omni",
+        "audex_code2wav",
+        Some(&AUDEX_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk",
+        audio::audex_stream,
+        "audex_thinker",
+        "audex_code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload",
+        audio::audex_full,
+        "audex_thinker",
+        "audex_code2wav",
+        Some(&AUDEX_INPUT),
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.audex.thinker2xcodec_full_payload",
+        audio::xcodec,
+        "audex_tta_thinker",
+        "audex_xcodec",
+        Some(&AUDEX_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_async_chunk",
+        audio::mimo_stream,
+        "fused_thinker_talker",
+        "code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_full_payload",
+        audio::mimo_full,
+        "fused_thinker_talker",
+        "code2wav",
+        Some(&MIMO_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_async_chunk",
+        audio::persona_stream,
+        "personaplex",
+        "code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_full_payload",
+        audio::persona_full,
+        "personaplex",
+        "code2wav",
+        Some(&PERSONA_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_async_chunk",
+        audio::liquid,
+        "lfm3_temporal",
+        "lfm3_code2wav",
+        None,
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_full_payload",
+        audio::liquid_full,
+        "lfm3_temporal",
+        "lfm3_code2wav",
+        Some(&LIQUID_INPUT),
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_full_payload",
+        audio::covo_full,
+        "fused_thinker_talker",
+        "code2wav",
+        Some(&COVO_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.breeze_tts_2.talker2code2wav_async_chunk",
+        audio::breeze,
+        "breeze_tts_2",
+        "breeze_tts_2_codec",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.audio8_tts.slow_ar_to_codec_decoder_async_chunk",
+        audio::audio8,
+        "audio8_tts_slow_ar",
+        "audio8_tts_codec_decoder",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.fish_omni.fish_omni_to_dac_decoder_async_chunk",
+        audio::fish_omni,
+        "fish_omni",
+        "dac_decoder",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.fish_speech.slow_ar_to_dac_decoder_async_chunk",
+        audio::fish_speech,
+        "fish_speech_slow_ar",
+        "dac_decoder",
+        None,
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.voxtral_tts.generator2tokenizer_async_chunk",
+        audio::voxtral,
+        "audio_generation",
+        "audio_tokenizer",
+        None,
+    ),
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_async_chunk",
-        construct: tts::stream,
-        streaming: true,
         from: TTS,
         to: CODE2WAV,
-        input: None,
+        mode: Mode::Stream,
         can_start: true,
         can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_async_chunk",
+            construct: tts::stream,
+            input: None,
+        }),
     },
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_full_payload",
-        construct: tts::full,
-        streaming: false,
         from: TTS,
         to: CODE2WAV,
-        input: Some(&TTS_INPUT),
+        mode: Mode::Full,
         can_start: true,
         can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_full_payload",
+            construct: tts::full,
+            input: Some(&TTS_INPUT),
+        }),
     },
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk",
-        construct: omni::construct,
-        streaming: true,
         from: THINKER,
         to: TALKER,
-        input: None,
+        mode: Mode::Stream,
         can_start: true,
         can_end: false,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk",
+            construct: omni::construct,
+            input: None,
+        }),
     },
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_full_payload",
-        construct: omni::construct,
-        streaming: false,
         from: THINKER,
         to: TALKER,
-        input: Some(&OMNI_INPUT),
+        mode: Mode::Full,
         can_start: true,
         can_end: false,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_full_payload",
+            construct: omni::construct,
+            input: Some(&OMNI_INPUT),
+        }),
     },
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_async_chunk",
-        construct: omni::construct,
-        streaming: true,
         from: TALKER,
         to: CODE2WAV,
-        input: None,
+        mode: Mode::Stream,
         can_start: false,
         can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_async_chunk",
+            construct: omni::construct,
+            input: None,
+        }),
     },
     Edge {
-        path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_full_payload",
-        construct: omni::construct,
-        streaming: false,
         from: TALKER,
         to: CODE2WAV,
-        input: None,
+        mode: Mode::Full,
         can_start: false,
         can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_full_payload",
+            construct: omni::construct,
+            input: None,
+        }),
+    },
+    Edge {
+        from: ("higgs_audio_v2", "ar"),
+        to: CODE2WAV,
+        mode: Mode::Full,
+        can_start: true,
+        can_end: true,
+        carrier: Carrier::Engine {
+            input: &HIGGS_V2_INPUT,
+            context: Context::Stateless,
+        },
     },
 ];
 
@@ -220,19 +453,59 @@ const EDGES: &[Edge] = &[
 pub(super) fn policy_hooks() -> HashMap<&'static str, &'static str> {
     let mut hooks = HashMap::new();
     for edge in EDGES {
-        hooks.insert(edge.path, if edge.streaming { "stream" } else { "full" });
-        if let Some(input) = edge.input {
+        if let Some(builder) = edge.worker() {
+            hooks.insert(
+                builder.path,
+                if edge.mode.streaming() {
+                    "stream"
+                } else {
+                    "full"
+                },
+            );
+        }
+        if let Some(input) = edge.input() {
             hooks.insert(input.path, "input");
         }
     }
     hooks
 }
 
-pub(super) fn input(path: &str) -> PyResult<&'static Input> {
+#[pyfunction]
+pub(super) fn input_policy_counts() -> HashMap<&'static str, u64> {
     EDGES
         .iter()
-        .filter_map(|edge| edge.input)
-        .find(|input| input.path == path)
+        .filter_map(Edge::input)
+        .map(|input| (input.path, input.calls.load(Relaxed)))
+        .collect()
+}
+
+/// Process-local counters on the orchestrator that executes input hooks.
+/// Compare deltas for a run. Workers never credit these calls as transfers.
+#[pyfunction]
+pub(super) fn engine_edge_counts() -> HashMap<&'static str, HashMap<&'static str, u64>> {
+    EDGES
+        .iter()
+        .filter_map(|edge| match &edge.carrier {
+            Carrier::Engine { input, .. } => Some((
+                input.path,
+                HashMap::from([
+                    ("attempts", input.calls.load(Relaxed)),
+                    ("succeeded", input.succeeded.load(Relaxed)),
+                    ("errors", input.errors.load(Relaxed)),
+                ]),
+            )),
+            Carrier::Worker(_) => None,
+        })
+        .collect()
+}
+
+pub(super) fn input(path: &str) -> PyResult<(&'static Input, Option<Context>)> {
+    EDGES
+        .iter()
+        .find_map(|edge| {
+            let input = edge.input()?;
+            (input.path == path).then_some((input, edge.context()))
+        })
         .ok_or_else(|| {
             PyValueError::new_err(format!(
                 "Unsupported rust_full stage input processor {path:?}"
@@ -240,50 +513,52 @@ pub(super) fn input(path: &str) -> PyResult<&'static Input> {
         })
 }
 
-/// The direct producer ABI predates model_stage and worker_type. Older
-/// harnesses may omit those, but an engine-created StageRoute always supplies
-/// both names and the complete graph check below also verifies its neighbors.
+/// The direct producer ABI predates model_stage and worker_type. Only a
+/// concrete worker edge may create a producer. Engine-only sources have no
+/// worker builder, even though they have a logical successor.
 pub(super) fn resolve(
     stage: u32,
     model: Option<&str>,
     worker: Option<&str>,
     streaming: bool,
     processor: Option<&str>,
-) -> PyResult<Option<&'static Edge>> {
+) -> PyResult<Option<&'static Builder>> {
     let matches = |role: Role| {
-        model.is_none_or(|name| role.0 == name) && worker.is_none_or(|kind| role.1 == kind)
+        model.is_none_or(|name| name == role.0) && worker.is_none_or(|kind| kind == role.1)
     };
     if let Some(path) = processor {
-        // Several checkpoints reuse one processor under different stage
-        // names. Resolve the exact role before validating its neighbours.
-        let mut candidates = EDGES.iter().filter(|edge| edge.path == path);
-        let first = candidates.next().ok_or_else(|| {
-            PyValueError::new_err(format!("Unsupported rust_full producer processor {path:?}"))
-        })?;
-        let edge = std::iter::once(first)
-            .chain(candidates)
-            .find(|edge| edge.streaming == streaming && matches(edge.from))
-            .unwrap_or(first);
-        if stage == u32::MAX
-            || edge.streaming != streaming
-            || !matches(edge.from)
-            || (stage == 0 && !edge.can_start)
-            || (stage != 0
-                && !EDGES
-                    .iter()
-                    .any(|prior| prior.streaming == streaming && prior.to == edge.from))
-        {
-            return Err(PyValueError::new_err(format!(
-                "Invalid rust_full processor {path:?} for stage {stage} or streaming mode"
-            )));
+        let candidates = EDGES
+            .iter()
+            .filter(|edge| edge.worker().is_some_and(|b| b.path == path));
+        let mut known = false;
+        for edge in candidates {
+            known = true;
+            if stage != u32::MAX
+                && edge.mode.streaming() == streaming
+                && matches(edge.from)
+                && ((stage == 0 && edge.can_start)
+                    || (stage != 0
+                        && EDGES
+                            .iter()
+                            .any(|prior| prior.mode == edge.mode && prior.to == edge.from)))
+            {
+                return Ok(edge.worker());
+            }
         }
-        return Ok(Some(edge));
+        return Err(PyValueError::new_err(if known {
+            format!("Invalid rust_full processor {path:?} for stage {stage} or streaming mode")
+        } else {
+            format!("Unsupported rust_full producer processor {path:?}")
+        }));
     }
     if stage == 0
         || (model.is_none() && worker.is_none() && stage < 2)
-        || !EDGES
-            .iter()
-            .any(|edge| edge.can_end && edge.streaming == streaming && matches(edge.to))
+        || !EDGES.iter().any(|edge| {
+            edge.worker().is_some()
+                && edge.can_end
+                && edge.mode.streaming() == streaming
+                && matches(edge.to)
+        })
     {
         return Err(PyValueError::new_err(format!(
             "Missing rust_full producer for non-terminal stage {stage}"
@@ -302,59 +577,151 @@ pub(super) struct StageRoute {
     worker_type: String,
     #[pyo3(get)]
     async_chunk: bool,
-    edge: Option<&'static Edge>,
+    worker: Option<&'static Builder>,
+    engine_source: bool,
+    engine_target: bool,
+}
+
+impl StageRoute {
+    fn role(&self) -> (&str, &str) {
+        (&self.model_stage, &self.worker_type)
+    }
+
+    fn matches_next(&self, next: &Self, hook: Option<&str>) -> bool {
+        EDGES.iter().any(|edge| {
+            if edge.from != self.role()
+                || edge.to != next.role()
+                || edge.mode.streaming() != self.async_chunk
+                || next.async_chunk != self.async_chunk
+                || (!edge.can_start && self.stage == 0)
+                || (!edge.can_end && next.logical_outbound().is_none())
+                || hook != edge.input().map(|v| v.path)
+            {
+                return false;
+            }
+            match &edge.carrier {
+                Carrier::Engine { .. } => self.engine_source && next.engine_target,
+                Carrier::Worker(builder) => {
+                    !next.engine_target && self.processor() == Some(builder.path)
+                }
+            }
+        })
+    }
 }
 
 #[pymethods]
 impl StageRoute {
     #[new]
-    #[pyo3(signature=(stage, model_stage, worker_type, async_chunk, processor))]
+    #[pyo3(signature=(stage,model_stage,worker_type,async_chunk,processor,*,requires_full_payload_input=None,has_downstream_stages=None))]
     fn new(
         stage: u32,
         model_stage: String,
         worker_type: String,
         async_chunk: bool,
         processor: Option<&str>,
+        requires_full_payload_input: Option<bool>,
+        has_downstream_stages: Option<bool>,
     ) -> PyResult<Self> {
-        let edge = resolve(
-            stage,
-            Some(&model_stage),
-            Some(&worker_type),
-            async_chunk,
-            processor,
-        )?;
+        let role = (model_stage.as_str(), worker_type.as_str());
+        let engine_link = |e: &&Edge| e.context().is_some() && e.mode.streaming() == async_chunk;
+        // A processor-less source is only a candidate. Admission requires
+        // matching the target role, exact transform and logical graph below.
+        let engine_source = processor.is_none()
+            && stage != u32::MAX
+            && has_downstream_stages == Some(true)
+            && requires_full_payload_input == Some(false)
+            && EDGES
+                .iter()
+                .filter(engine_link)
+                .any(|e| e.from == role && (stage > 0 || e.can_start));
+        let engine_target = stage > 0 && requires_full_payload_input == Some(false) && !async_chunk;
+        if engine_target && !EDGES.iter().filter(engine_link).any(|e| e.to == role) {
+            return Err(PyValueError::new_err(format!(
+                "Missing rust_full input processor for stage {stage}"
+            )));
+        }
+        if stage == 0 && !async_chunk && requires_full_payload_input == Some(true) {
+            return Err(PyValueError::new_err(
+                "stage 0 cannot require incoming full payloads",
+            ));
+        }
+        let worker = if engine_source
+            || (engine_target && processor.is_none() && has_downstream_stages == Some(false))
+        {
+            None
+        } else {
+            resolve(
+                stage,
+                Some(&model_stage),
+                Some(&worker_type),
+                async_chunk,
+                processor,
+            )?
+        };
+        if (engine_source || engine_target)
+            && has_downstream_stages != Some(worker.is_some() || engine_source)
+        {
+            return Err(PyValueError::new_err(format!(
+                "Invalid rust_full downstream flag for stage {stage}"
+            )));
+        }
         Ok(Self {
             stage,
             model_stage,
             worker_type,
             async_chunk,
-            edge,
+            worker,
+            engine_source,
+            engine_target,
         })
     }
 
     #[getter]
+    fn logical_inbound(&self) -> Option<(u32, u32)> {
+        self.stage.checked_sub(1).map(|src| (src, self.stage))
+    }
+
+    #[getter]
+    fn logical_outbound(&self) -> Option<(u32, u32)> {
+        (self.worker.is_some() || self.engine_source).then(|| (self.stage, self.stage + 1))
+    }
+
+    #[getter]
     fn inbound(&self) -> Option<(u32, u32)> {
-        self.stage.checked_sub(1).map(|source| (source, self.stage))
+        self.logical_inbound().filter(|_| !self.engine_target)
     }
 
     #[getter]
     fn outbound(&self) -> Option<(u32, u32)> {
-        self.edge.map(|_| (self.stage, self.stage + 1))
+        self.logical_outbound().filter(|_| !self.engine_source)
+    }
+
+    #[getter]
+    fn needs_transport(&self) -> bool {
+        self.inbound().is_some() || self.outbound().is_some()
     }
 
     #[getter]
     fn processor(&self) -> Option<&'static str> {
-        self.edge.map(|edge| edge.path)
+        self.worker.map(|worker| worker.path)
     }
 
     fn owners(&self) -> HashMap<&'static str, &'static str> {
-        let send = if self.edge.is_some() { "rust" } else { "none" };
-        let recv = if self.stage > 0 { "rust" } else { "none" };
+        let send = if self.outbound().is_some() {
+            "rust"
+        } else {
+            "none"
+        };
+        let recv = if self.inbound().is_some() {
+            "rust"
+        } else {
+            "none"
+        };
         HashMap::from([
             (
                 "snapshot",
-                if self.worker_type == "ar" {
-                    send
+                if self.worker_type == "ar" && self.logical_outbound().is_some() {
+                    "rust"
                 } else {
                     "none"
                 },
@@ -365,39 +732,52 @@ impl StageRoute {
             ("receive", recv),
             ("decode", recv),
             ("aggregate", recv),
-            ("output", "rust"),
+            (
+                "output",
+                if self.needs_transport() {
+                    "rust"
+                } else {
+                    "none"
+                },
+            ),
         ])
     }
 }
 
 #[pyfunction]
+#[pyo3(signature=(routes,sources,inputs,*,requires_multimodal_data=None))]
 pub(super) fn check_topology(
     routes: Vec<Py<StageRoute>>,
     sources: Vec<Vec<u32>>,
     inputs: Vec<Option<String>>,
+    requires_multimodal_data: Option<Vec<bool>>,
 ) -> PyResult<()> {
-    if routes.len() < 2 || sources.len() != routes.len() || inputs.len() != routes.len() {
+    if routes.len() < 2
+        || sources.len() != routes.len()
+        || inputs.len() != routes.len()
+        || requires_multimodal_data
+            .as_ref()
+            .is_some_and(|v| v.len() != routes.len())
+    {
         return Err(PyValueError::new_err(
             "rust_full requires complete multi-stage topology",
         ));
     }
     for (index, item) in routes.iter().enumerate() {
         let stage = item.get();
-        let expected_source = stage.inbound().map(|(source, _)| source);
+        let expected_source = stage.logical_inbound().map(|(source, _)| source);
         if stage.stage as usize != index
             || sources[index].iter().copied().ne(expected_source)
-            || (index + 1 < routes.len()) != stage.edge.is_some()
+            || (index + 1 < routes.len()) != stage.logical_outbound().is_some()
         {
             return Err(PyValueError::new_err(format!(
                 "rust_full requires consecutive single-source edges at stage {index}"
             )));
         }
-        let previous = index.checked_sub(1).and_then(|i| routes[i].get().edge);
-        if previous.is_some_and(|edge| {
-            edge.to != (&stage.model_stage, &stage.worker_type)
-                || edge.streaming != stage.async_chunk
-                || (!edge.can_end && stage.edge.is_none())
-        }) || inputs[index].as_deref() != previous.and_then(|edge| edge.input).map(|h| h.path)
+        let input = inputs[index].as_deref();
+        if (index == 0 && input.is_some())
+            || (index > 0 && !routes[index - 1].get().matches_next(stage, input))
+            || (stage.engine_target && requires_multimodal_data.as_ref().is_some_and(|v| v[index]))
         {
             return Err(PyValueError::new_err(format!(
                 "rust_full incompatible incoming processor, mode or role at stage {index}"

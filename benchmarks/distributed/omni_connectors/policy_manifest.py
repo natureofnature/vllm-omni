@@ -54,6 +54,8 @@ def _stages(profile: PipelineConfig, streaming: bool) -> list[dict[str, Any]]:
                 "model_stage": stage.model_stage,
                 "worker_type": stage.execution_type.value.removeprefix("llm_"),
                 "mrv2": stage.supports_native_mrv2_data_plane,
+                "requires_full_payload_input": stage.requires_full_payload_input,
+                "requires_multimodal_data": stage.requires_multimodal_data,
                 "sources": list(stage.input_sources),
                 "targets": [s.stage_id for s in profile.stages if stage.stage_id in s.input_sources],
                 "hooks": {kind: name for kind, name in hooks.items() if name},
@@ -70,11 +72,22 @@ def _topology(stages: list[dict[str, Any]], streaming: bool, native: Any) -> str
     try:
         routes = [
             native.StageRoute(
-                stage["stage"], stage["model_stage"], stage["worker_type"], streaming, stage["hooks"].get("builder")
+                stage["stage"],
+                stage["model_stage"],
+                stage["worker_type"],
+                streaming,
+                stage["hooks"].get("builder"),
+                requires_full_payload_input=stage["requires_full_payload_input"],
+                has_downstream_stages=bool(stage["targets"]),
             )
             for stage in stages
         ]
-        native.check_topology(routes, [s["sources"] for s in stages], [s["hooks"].get("input") for s in stages])
+        native.check_topology(
+            routes,
+            [s["sources"] for s in stages],
+            [s["hooks"].get("input") for s in stages],
+            requires_multimodal_data=[s["requires_multimodal_data"] for s in stages],
+        )
     except ValueError:
         return "unsupported"
     return "compiled"

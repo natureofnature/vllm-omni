@@ -25,6 +25,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(registry::check_topology, module)?)?;
     module.add_function(wrap_pyfunction!(registry::policy_hooks, module)?)?;
     module.add_function(wrap_pyfunction!(registry::input_policy_counts, module)?)?;
+    module.add_function(wrap_pyfunction!(registry::engine_edge_counts, module)?)?;
     Ok(())
 }
 
@@ -310,30 +311,47 @@ struct InputPolicy {
     processor: &'static str,
     policy: Box<dyn InputTransform>,
     hook: &'static registry::Input,
+    context: Option<registry::Context>,
 }
 
 #[pymethods]
 impl InputPolicy {
     #[new]
     fn new(processor: &str) -> PyResult<Self> {
-        let input = registry::input(processor)?;
+        let (input, context) = registry::input(processor)?;
         Ok(Self {
             processor: input.path,
             policy: (input.construct)(),
             hook: input,
+            context,
         })
     }
 
-    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None))]
+    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false))]
     fn transform<'py>(
         &mut self,
         source_outputs: &Bound<'py, PyAny>,
         prompt: Option<&Bound<'py, PyAny>>,
         streaming: bool,
         new_prompt_len_snapshot: Option<usize>,
+        requires_multimodal_data: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         self.hook.count();
-        self.policy
-            .transform(source_outputs, prompt, streaming, new_prompt_len_snapshot)
+        let result = match self.context {
+            Some(registry::Context::Stateless)
+                if streaming || requires_multimodal_data || new_prompt_len_snapshot.is_some() =>
+            {
+                Err(PyValueError::new_err(
+                    "undeclared streaming or multimodal context for stateless engine input",
+                ))
+            }
+            _ => self
+                .policy
+                .transform(source_outputs, prompt, streaming, new_prompt_len_snapshot),
+        };
+        if self.context.is_some() {
+            self.hook.record(result.is_ok());
+        }
+        result
     }
 }

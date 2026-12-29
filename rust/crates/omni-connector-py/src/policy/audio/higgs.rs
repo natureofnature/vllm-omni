@@ -355,3 +355,73 @@ impl InputTransform for Prompt {
         Ok(result)
     }
 }
+
+/// Higgs v2 full carries all codes in the scheduler prompt. There is no
+/// connector packet, placeholder or worker receive for this route.
+struct EnginePrompt;
+
+pub(in crate::policy) fn higgs_v2_input() -> Box<dyn InputTransform> {
+    Box::new(EnginePrompt)
+}
+
+fn v2_prompt(audio: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+    let shape = audio.getattr("shape")?.extract::<Vec<usize>>()?;
+    let (time, width) = match shape.as_slice() {
+        [n] if n % WIDTH == 0 => (n / WIDTH, WIDTH),
+        [n, q] => (*n, *q),
+        _ => {
+            return Err(PyValueError::new_err(
+                "Higgs v2 requires audio rows or complete flat 8-codebook frames",
+            ))
+        }
+    };
+    let matrix = cpu(audio)?
+        .call_method0("long")?
+        .call_method1("reshape", (time, width))?;
+    let values = matrix.call_method0("tolist")?.extract::<Vec<Vec<i64>>>()?;
+    let delayed = time >= width;
+    let frames = if delayed { time - width + 1 } else { time };
+    let trim = usize::from(frames >= 3);
+    let mut ids = Vec::with_capacity(width * (frames - 2 * trim));
+    for q in 0..width {
+        let start = if delayed { q } else { 0 };
+        for row in &values[start + trim..start + frames - trim] {
+            ids.push(row[q].clamp(0, 1023));
+        }
+    }
+    Ok(ids)
+}
+
+impl InputTransform for EnginePrompt {
+    fn transform<'py>(
+        &mut self,
+        sources: &Bound<'py, PyAny>,
+        _: Option<&Bound<'py, PyAny>>,
+        _: bool,
+        _: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let py = sources.py();
+        let module = py.import("torch")?;
+        let torch = Torch(&module);
+        let result = PyList::empty(py);
+        for item in sources.try_iter()? {
+            let source = item?;
+            if !source.getattr("finished")?.is_truthy()? {
+                continue;
+            }
+            let data = source
+                .getattr("outputs")?
+                .get_item(0)?
+                .getattr("multimodal_output")?;
+            let audio = data
+                .call_method1("get", ("codes", PyDict::new(py)))?
+                .call_method1("get", ("audio",))?;
+            let prompt = placeholder(py, 0)?;
+            if torch.is_tensor(&audio)? && numel(&audio)? > 0 {
+                prompt.set_item("prompt_token_ids", v2_prompt(&audio)?)?;
+            }
+            result.append(prompt)?;
+        }
+        Ok(result)
+    }
+}

@@ -44,7 +44,7 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
-    def get_omni_connector_runtime(self) -> tuple[int, str, str, bool] | None:
+    def get_omni_connector_runtime(self) -> tuple[int, str, str | None, bool | None] | None:
         """Report the active runner backend, never the requested environment."""
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
