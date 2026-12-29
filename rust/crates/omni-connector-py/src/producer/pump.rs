@@ -129,28 +129,28 @@ struct Step {
 }
 
 pub(super) struct Worker {
-    policy: Option<Qwen3Policy>,
+    policy: Option<Compiled>,
     torch: Py<PyModule>,
     states: HashMap<u64, State>,
     pub pending: usize,
-    pub deferred: usize,
     pub withheld: usize,
-    pub built: usize,
     pub encoded: usize,
 }
 
 impl Worker {
-    pub fn new(py: Python<'_>, policy: Option<Qwen3Policy>) -> PyResult<Self> {
+    pub fn new(py: Python<'_>, policy: Option<Compiled>) -> PyResult<Self> {
         Ok(Self {
             policy,
             torch: py.import("torch")?.unbind(),
             states: HashMap::new(),
             pending: 0,
-            deferred: 0,
             withheld: 0,
-            built: 0,
             encoded: 0,
         })
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.policy.as_ref().map(|p| p.counts).unwrap_or_default()
     }
 
     fn register(&mut self, role: Role, epoch: &Epoch, request: Request) {
@@ -266,7 +266,6 @@ impl Worker {
                     && !state.request.resumable
                     && policy.defer(&epoch.stream, flat)?
                 {
-                    self.deferred += 1;
                     return Ok(None);
                 }
                 full::unflatten(flat)?.into_any()
@@ -285,7 +284,6 @@ impl Worker {
         let segment_end = segment.unwrap_or(false);
         // A scheduler commit, including the final non-resumable segment,
         // provides the delta separately from the ordinary verifier snapshot.
-        self.built += 1;
         let payload = policy.build(
             &output,
             snapshot.as_any(),
@@ -344,6 +342,9 @@ impl Worker {
         reason: String,
     ) -> PyResult<()> {
         if let Some(state) = self.states.get_mut(&epoch.id) {
+            if state.failed {
+                return Ok(());
+            }
             state.failed = true;
             state.full = Accumulator::default();
         }
@@ -356,6 +357,10 @@ impl Worker {
                 return false;
             };
             event.failure = Some((client, reason));
+            // This is the single admission point for reportable request
+            // failures, including transforms before build and before I/O.
+            shared.request_errors += 1;
+            shared.record_progress(self);
             true
         });
         if notify {

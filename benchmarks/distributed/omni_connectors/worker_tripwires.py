@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in, untimed checks for a dedicated Qwen3-Omni worker process."""
+"""Opt-in, untimed checks for a dedicated native connector worker process."""
 
 import inspect
 import sys
@@ -14,7 +14,7 @@ class WorkerTripwires:
     def __init__(self, strict: bool):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
         from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerde
-        from vllm_omni.model_executor.stage_input_processors import qwen3_omni
+        from vllm_omni.model_executor.stage_input_processors import qwen3_omni, qwen3_tts
         from vllm_omni.worker import omni_ar_model_runner
         from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
@@ -30,6 +30,16 @@ class WorkerTripwires:
                     "talker2code2wav_async_chunk",
                     "thinker2talker_full_payload",
                     "talker2code2wav_full_payload",
+                ),
+            )
+            self._install(
+                qwen3_tts,
+                "python_builder",
+                (
+                    "talker2code2wav_async_chunk",
+                    "talker2code2wav_async_chunk_batch",
+                    "talker2code2wav_full_payload",
+                    "talker2code2wav_token_only",
                 ),
             )
             self._install(OmniSerde, "python_codec", ("serialize", "serialize_into", "deserialize"))

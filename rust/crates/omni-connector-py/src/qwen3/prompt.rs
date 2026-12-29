@@ -32,7 +32,7 @@ pub(super) fn prompt_len(prompt: &[i64], output_len: usize) -> PyResult<usize> {
 }
 
 #[derive(Default)]
-pub(super) struct TokenOnly {
+pub(crate) struct TokenOnly {
     // Streaming orchestrator snapshots are cumulative, including the next
     // segment's prompt tail if the request has already been resumed.
     offsets: HashMap<String, (usize, usize)>,
@@ -43,7 +43,7 @@ impl TokenOnly {
         self.offsets.remove(stream);
     }
 
-    pub(super) fn build<'py>(
+    pub(crate) fn build<'py>(
         &mut self,
         sources: &Bound<'py, PyAny>,
         prompt: Option<&Bound<'py, PyAny>>,

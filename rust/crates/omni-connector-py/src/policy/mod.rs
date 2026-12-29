@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Model-specific transformations. A single producer owns each stage policy.
+//! Policies receive snapshots, never transport handles or scheduler locks.
+
+mod omni;
+mod registry;
+
+use pyo3::exceptions::{PyAttributeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+use std::collections::HashMap;
+
+pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("POLICY_API_VERSION", 1)?;
+    module.add_class::<registry::StageRoute>()?;
+    module.add_class::<Compiled>()?;
+    module.add_class::<InputPolicy>()?;
+    module.add_function(wrap_pyfunction!(registry::check_topology, module)?)?;
+    module.add_function(wrap_pyfunction!(registry::policy_hooks, module)?)?;
+    module.add_function(wrap_pyfunction!(registry::input_policy_counts, module)?)?;
+    Ok(())
+}
+
+type Payload<'py> = Option<Bound<'py, PyDict>>;
+
+struct Config<'a, 'py> {
+    vllm: &'a Bound<'py, PyAny>,
+    model: &'a Bound<'py, PyAny>,
+    extra: &'a Bound<'py, PyDict>,
+}
+
+struct Step<'a, 'py> {
+    output: &'a Bound<'py, PyAny>,
+    request: &'a Bound<'py, PyAny>,
+    finished: bool,
+    chunk_index: usize,
+    new_token_ids: Option<&'a Bound<'py, PyAny>>,
+}
+
+trait StagePolicy: Send + Sync {
+    fn build<'py>(&mut self, step: Step<'_, 'py>) -> PyResult<Payload<'py>>;
+
+    fn defer(&mut self, _stream: &str, _output: &Bound<'_, PyDict>) -> PyResult<bool> {
+        Ok(false)
+    }
+    fn reset_segment(&mut self, _stream: &str) {}
+    fn discard_prefill(&mut self, _stream: &str) {}
+    fn clear(&mut self, _stream: &str) {}
+    fn replace_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+}
+
+trait InputTransform: Send + Sync {
+    fn transform<'py>(
+        &mut self,
+        sources: &Bound<'py, PyAny>,
+        prompt: Option<&Bound<'py, PyAny>>,
+        streaming: bool,
+        new_prompt_len: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>>;
+}
+
+fn attr<'py>(object: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    match object.getattr(key) {
+        Err(error) if error.is_instance_of::<PyAttributeError>(object.py()) => {
+            Ok(object.py().None().into_bound(object.py()))
+        }
+        result => result,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Counts {
+    emitted: usize,
+    buffered: usize,
+    calls: usize,
+    deferred: usize,
+    defer_errors: usize,
+}
+
+impl Counts {
+    pub(crate) fn pairs(self) -> [(&'static str, usize); 6] {
+        [
+            ("built", self.calls),
+            ("emitted", self.emitted),
+            ("buffered", self.buffered),
+            ("build_errors", self.calls - self.emitted - self.buffered),
+            ("defer_errors", self.defer_errors),
+            ("deferred_frames", self.deferred),
+        ]
+    }
+}
+
+/// Shared entry point for the producer and differential tests.
+#[pyclass(name = "StagePolicy", module = "_omni_shm")]
+pub(crate) struct Compiled {
+    #[pyo3(get)]
+    pub(crate) processor: &'static str,
+    policy: Box<dyn StagePolicy>,
+    pub(crate) counts: Counts,
+}
+
+impl Compiled {
+    pub(crate) fn replace_keys(&self) -> &'static [&'static str] {
+        self.policy.replace_keys()
+    }
+
+    pub(crate) fn select(
+        processor: Option<&str>,
+        vllm: &Bound<'_, PyAny>,
+        model: &Bound<'_, PyAny>,
+        extra: &Bound<'_, PyDict>,
+    ) -> PyResult<Option<Self>> {
+        let stage = model.getattr("stage_id")?.extract::<u32>()?;
+        let streaming = attr(model, "async_chunk")?.is_truthy()?;
+        let name = attr(model, "model_stage")?.extract::<Option<String>>()?;
+        let worker = attr(model, "worker_type")?.extract::<Option<String>>()?;
+        let edge = registry::resolve(
+            stage,
+            name.as_deref(),
+            worker.as_deref(),
+            streaming,
+            processor,
+        )?;
+        edge.map(|edge| {
+            let config = Config { vllm, model, extra };
+            Ok(Self {
+                processor: edge.path,
+                policy: (edge.construct)(edge.path, config)?,
+                counts: Counts::default(),
+            })
+        })
+        .transpose()
+    }
+}
+
+#[pymethods]
+impl Compiled {
+    #[new]
+    fn new(
+        processor: &str,
+        vllm_config: &Bound<'_, PyAny>,
+        model_config: &Bound<'_, PyAny>,
+        extra: &Bound<'_, PyDict>,
+    ) -> PyResult<Self> {
+        Self::select(Some(processor), vllm_config, model_config, extra)?
+            .ok_or_else(|| PyValueError::new_err("expected an outbound processor"))
+    }
+
+    #[pyo3(signature = (output, request, is_finished, chunk_index, new_token_ids=None))]
+    pub(crate) fn build<'py>(
+        &mut self,
+        output: &Bound<'py, PyAny>,
+        request: &Bound<'py, PyAny>,
+        is_finished: bool,
+        chunk_index: usize,
+        new_token_ids: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Payload<'py>> {
+        // Count attempts before dispatch so an unwind is visible in the
+        // producer fault report even if no payload result was returned.
+        self.counts.calls += 1;
+        let result = self.policy.build(Step {
+            output,
+            request,
+            finished: is_finished,
+            chunk_index,
+            new_token_ids,
+        });
+        match &result {
+            Ok(Some(_)) => self.counts.emitted += 1,
+            Ok(None) => self.counts.buffered += 1,
+            Err(_) => {}
+        }
+        result
+    }
+
+    pub(crate) fn defer(&mut self, stream: &str, payload: &Bound<'_, PyDict>) -> PyResult<bool> {
+        self.counts.defer_errors += 1;
+        let deferred = self.policy.defer(stream, payload)?;
+        self.counts.defer_errors -= 1;
+        self.counts.deferred += usize::from(deferred);
+        Ok(deferred)
+    }
+
+    pub(crate) fn clear(&mut self, stream: &str) {
+        self.policy.clear(stream);
+    }
+
+    pub(crate) fn reset_segment(&mut self, stream: &str) {
+        self.policy.reset_segment(stream);
+    }
+
+    pub(crate) fn discard_prefill(&mut self, stream: &str) {
+        self.policy.discard_prefill(stream);
+    }
+
+    fn stats(&self) -> HashMap<&'static str, usize> {
+        self.counts.pairs().into()
+    }
+}
+
+#[pyclass(module = "_omni_shm")]
+struct InputPolicy {
+    #[pyo3(get)]
+    processor: &'static str,
+    policy: Box<dyn InputTransform>,
+    hook: &'static registry::Input,
+}
+
+#[pymethods]
+impl InputPolicy {
+    #[new]
+    fn new(processor: &str) -> PyResult<Self> {
+        let input = registry::input(processor)?;
+        Ok(Self {
+            processor: input.path,
+            policy: (input.construct)(),
+            hook: input,
+        })
+    }
+
+    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None))]
+    fn transform<'py>(
+        &mut self,
+        source_outputs: &Bound<'py, PyAny>,
+        prompt: Option<&Bound<'py, PyAny>>,
+        streaming: bool,
+        new_prompt_len_snapshot: Option<usize>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        self.hook.count();
+        self.policy
+            .transform(source_outputs, prompt, streaming, new_prompt_len_snapshot)
+    }
+}

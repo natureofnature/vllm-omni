@@ -690,11 +690,9 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
         _mod, _fn = _ckf_path.rsplit(".", 1)
         cfg_kv_collect_func = getattr(importlib.import_module(_mod), _fn)
 
-    async_chunk_prewarm_payload_func: Callable | None = None
-    _acp_path = _get_attr_or_item(stage_config, "async_chunk_prewarm_payload_func")
-    if _acp_path:
-        _mod, _fn = _acp_path.rsplit(".", 1)
-        async_chunk_prewarm_payload_func = getattr(importlib.import_module(_mod), _fn)
+    async_chunk_prewarm_payload_func = _resolve_prewarm_payload_hook(
+        _get_attr_or_item(stage_config, "async_chunk_prewarm_payload_func")
+    )
 
     model_stage = engine_args.get("model_stage")
     mrv2_unsupported_sampling_params = tuple(_get_attr_or_item(stage_config, "mrv2_unsupported_sampling_params", ()))
@@ -747,16 +745,20 @@ def extract_stage_metadata(stage_config: Any) -> StageMetadata:
     return extract_legacy_stage_metadata(stage_config)
 
 
+def _resolve_prewarm_payload_hook(path: str | None) -> Callable | None:
+    if path and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        raise ValueError(f"Unsupported rust_full prewarm payload processor {path!r}")
+    return _resolve_omni_metadata_hook(path)
+
+
 def _resolve_omni_metadata_hook(path: str | None, *, stage_input: bool = False) -> Callable | None:
     if not path:
         return None
     if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
-        from vllm_omni.worker.rust_full import TOKEN_ONLY, token_only
+        from vllm_omni.worker.rust_full import TOKEN_ONLY, resolve_input_processor
 
-        if path == TOKEN_ONLY:
-            return token_only
-        if stage_input:
-            raise ValueError(f"Unsupported rust_full stage input processor {path!r}")
+        if stage_input or path == TOKEN_ONLY:
+            return resolve_input_processor(path)
     module_path, function_name = path.rsplit(".", 1)
     return getattr(importlib.import_module(module_path), function_name)
 
@@ -825,7 +827,7 @@ def extract_stage_metadata_from_omni_stage_config(
         runtime_cfg=stage_config.runtime_config,
         prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
         prompt_expand_func=_resolve_omni_metadata_hook(stage_config.prompt_expand_func),
-        async_chunk_prewarm_payload_func=_resolve_omni_metadata_hook(stage_config.async_chunk_prewarm_payload_func),
+        async_chunk_prewarm_payload_func=_resolve_prewarm_payload_hook(stage_config.async_chunk_prewarm_payload_func),
         mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
     )
 

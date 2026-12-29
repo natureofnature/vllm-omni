@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""MRv2 boundary for the native Qwen3-Omni SHM data plane."""
+"""MRv2 boundary for the native connector and stage-policy data plane."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ logger = init_logger(__name__)
 _BACKEND = "rust_full"
 _QWEN = "vllm_omni.model_executor.stage_input_processors.qwen3_omni."
 TOKEN_ONLY = _QWEN + "thinker2talker_token_only"
-_STAGE_ROLES = (("thinker", "ar"), ("talker", "ar"), ("code2wav", "generation"))
 _STARTUP_S = 5.0
 _SHUTDOWN_S = 5.0
 
@@ -48,7 +47,12 @@ def _extension() -> Any:
     required = (
         "Endpoint",
         "Producer",
-        "Qwen3Policy",
+        "StageRoute",
+        "StagePolicy",
+        "InputPolicy",
+        "check_topology",
+        "policy_hooks",
+        "input_policy_counts",
         "encode_payload",
         "decode_payload",
         "SnapshotPlan",
@@ -62,6 +66,8 @@ def _extension() -> Any:
     missing = [name for name in required if not callable(getattr(native, name, None))]
     if missing or getattr(native, "SNAPSHOT_API_VERSION", None) != 1:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
+    if getattr(native, "POLICY_API_VERSION", None) != 1:
+        raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
     return native
 
 
@@ -108,24 +114,88 @@ def _validate(vllm_config: Any, model: Any) -> tuple[int, str, dict[str, Any]]:
     if not model.async_chunk and getattr(model, "scheduling_metadata_adapter", None) is not None:
         raise ValueError("rust_full supports only the default scheduling metadata adapter")
     stage, mode = int(model.stage_id), model.worker_type
-    if stage not in range(3) or _STAGE_ROLES[stage] != (model.model_stage, mode):
-        raise ValueError("rust_full requires Qwen3-Omni Thinker, Talker and Code2Wav in that order")
     return stage, mode, _connector_extra(model, stage)
 
 
-def token_only(
-    source_outputs: list[Any], prompt: Any = None, requires_multimodal_data: bool = False, streaming_context: Any = None
-) -> list[Any]:
-    """Allocate full-mode Talker placeholders. The native policy owns offsets."""
-    streaming = bool(getattr(streaming_context, "enabled", False))
-    states = streaming_context.bridge_states if streaming else {}
-    policy = states.get(TOKEN_ONLY)
-    if policy is None:
-        policy = _extension().Qwen3Policy("thinker2talker_token_only", None, {})
-        states[TOKEN_ONLY] = policy
-    return policy.token_only(
-        source_outputs, prompt, streaming, getattr(streaming_context, "new_prompt_len_snapshot", None)
+def _stage_route(native: Any, model: Any) -> Any:
+    return native.StageRoute(
+        int(model.stage_id),
+        model.model_stage,
+        model.worker_type,
+        bool(model.async_chunk),
+        getattr(model, "custom_process_next_stage_input_func", None),
     )
+
+
+@dataclass(frozen=True)
+class NativeInputProcessor:
+    """Persist stream-local native state in the orchestrator's existing context."""
+
+    path: str
+
+    def __call__(
+        self,
+        source_outputs: list[Any],
+        prompt: Any = None,
+        requires_multimodal_data: bool = False,
+        streaming_context: Any = None,
+    ) -> list[Any]:
+        streaming = bool(getattr(streaming_context, "enabled", False))
+        states = streaming_context.bridge_states if streaming else {}
+        policy = states.get(self.path)
+        if policy is None:
+            policy = _extension().InputPolicy(self.path)
+            states[self.path] = policy
+        return policy.transform(
+            source_outputs, prompt, streaming, getattr(streaming_context, "new_prompt_len_snapshot", None)
+        )
+
+
+token_only = NativeInputProcessor(TOKEN_ONLY)
+
+
+def resolve_input_processor(path: str) -> NativeInputProcessor:
+    if _extension().policy_hooks().get(path) != "input":
+        raise ValueError(f"Unsupported rust_full stage input processor {path!r}")
+    return token_only if path == TOKEN_ONLY else NativeInputProcessor(path)
+
+
+def _execution(route: Any, producer: dict[str, int], endpoint: dict[str, int]) -> dict[str, Any]:
+    """Label actual policy calls and native operations by directed edge."""
+    inbound = outbound = None
+    if route.inbound is not None:
+        source, target = route.inbound
+        inbound = {
+            "source": source,
+            "target": target,
+            **{key: endpoint[key] for key in ("authorized", "received", "decoded", "recv_errors")},
+        }
+    if route.outbound is not None:
+        source, target = route.outbound
+        outbound = {
+            "source": source,
+            "target": target,
+            "encoded": producer["encoded"],
+            "request_errors": producer["request_errors"],
+            **{key: endpoint[key] for key in ("submitted", "sent", "send_errors")},
+        }
+    return {
+        "processor": route.processor,
+        "policy": {
+            key: producer[key]
+            for key in (
+                "built",
+                "emitted",
+                "buffered",
+                "build_errors",
+                "defer_errors",
+                "request_errors",
+                "deferred_frames",
+            )
+        },
+        "inbound": inbound,
+        "outbound": outbound,
+    }
 
 
 def _has_signals(output: OmniConnectorOutput) -> bool:
@@ -182,9 +252,9 @@ class RustFullDataPlane:
         native = _extension()
         self._digest = _digest(native)
         self._snapshot_abi = native.SNAPSHOT_API_VERSION
-        self._streaming = bool(model_config.async_chunk)
-        self._processor = getattr(model_config, "custom_process_next_stage_input_func", None)
-        self._can_send = self._processor is not None
+        self._policy_abi = native.POLICY_API_VERSION
+        self._route = _stage_route(native, model_config)
+        self._can_send = self._route.outbound is not None
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
         self._drain_lock = threading.RLock()
         self._closed = False
@@ -242,14 +312,14 @@ class RustFullDataPlane:
             self._endpoint = native.Endpoint(
                 stage,
                 mode,
-                self._streaming,
+                self._route.async_chunk,
                 extra,
                 vllm_config.scheduler_config.max_num_seqs,
                 resumable=uses_native_resumable_speech(model_config),
                 pending_generation=bool(getattr(model_config, "supports_pending_generation", False)),
                 input_wait_timeout_s=DEFAULT_INPUT_WAIT_TIMEOUT_S,
             )
-            self._producer = native.Producer(self._endpoint, vllm_config, model_config, extra, self._processor)
+            self._producer = native.Producer(self._endpoint, vllm_config, model_config, extra, self._route.processor)
             for name, target in (("recv", self._endpoint.run), ("send", self._producer.run)):
                 thread = threading.Thread(
                     target=self._pump, args=(target,), name=f"omni-rust-full-{name}-{stage}", daemon=False
@@ -297,11 +367,13 @@ class RustFullDataPlane:
         }
         return {
             "runtime": runtime,
-            "owners": _owners(runtime[0]),
+            "owners": self._route.owners(),
+            "policy_abi": self._policy_abi,
+            "execution": _execution(self._route, producer, endpoint),
             "extension_sha256": self._digest,
             "snapshot_abi": self._snapshot_abi,
-            "async_chunk": self._streaming,
-            "processor": self._processor,
+            "async_chunk": self._route.async_chunk,
+            "processor": self._producer.processor,
             "sink_bound": self._sink is not None,
             "producer": producer,
             "endpoint": endpoint,
@@ -528,32 +600,30 @@ class RustFullDataPlane:
         self._stop()
 
 
-def _owners(stage: int) -> dict[str, str]:
-    sender = "rust" if stage < 2 else "none"
-    receiver = "rust" if stage > 0 else "none"
-    return {
-        # Code2Wav materializes final audio and never stages AR snapshots.
-        "snapshot": sender,
-        "build": sender,
-        "encode": sender,
-        "publish": sender,
-        "receive": receiver,
-        "decode": receiver,
-        "aggregate": receiver,
-        "output": "rust",
-    }
-
-
 async def verify_rust_full_stages(pools: list[Any]) -> None:
-    """Verify the installed workers and compiled ABI before first admission."""
-    if len(pools) != len(_STAGE_ROLES):
-        raise ValueError("rust_full requires three Qwen3-Omni stages")
-    digest = _digest(_extension())
+    """Validate the resolved model graph and installed workers before admission."""
+    native = _extension()
+    digest = _digest(native)
+    routes = []
+    sources = []
+    inputs = []
+    for pool in pools:
+        if len(pool.live_replica_ids()) != 1 or pool.stage_type == "diffusion":
+            raise ValueError("rust_full requires a dedicated local worker per stage")
+        client = pool.stage_client
+        if getattr(client, "async_chunk_prewarm_payload_func", None) is not None:
+            raise ValueError("Unsupported rust_full prewarm payload processor")
+        processor = client.custom_process_input_func
+        if processor is not None and type(processor) is not NativeInputProcessor:
+            raise ValueError("rust_full requires a native stage input processor")
+        inputs.append(processor.path if processor is not None else None)
+        sources.append(list(client.engine_input_source or ()))
+        routes.append(_stage_route(native, pool.stage_vllm_config.model_config))
+    native.check_topology(routes, sources, inputs)
     expected = None
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
-        if len(replicas) != 1 or pool.stage_type == "diffusion":
-            raise ValueError("rust_full requires a dedicated local worker per stage")
+        route = routes[stage]
         model = pool.stage_vllm_config.model_config
         extra = _connector_extra(model, stage)
         signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
@@ -576,17 +646,30 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
             or report.get("async_chunk") is not signature[2]
             or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
             or report.get("sink_bound") is not True
-            or report.get("owners") != _owners(stage)
+            or report.get("owners") != route.owners()
+            or report.get("policy_abi") != 1
             or not isinstance(producer, dict)
             or producer.get("running") != 1
-            or not {"built", "encoded"}.issubset(producer)
+            or not {
+                "built",
+                "encoded",
+                "emitted",
+                "buffered",
+                "build_errors",
+                "defer_errors",
+                "request_errors",
+                "deferred_frames",
+            }.issubset(producer)
             or not isinstance(endpoint, dict)
             or endpoint.get("quarantined") != 0
-            or not {"submitted", "sent", "authorized", "decoded", "received"}.issubset(endpoint)
+            or not {"submitted", "sent", "authorized", "decoded", "received", "send_errors", "recv_errors"}.issubset(
+                endpoint
+            )
+            or report.get("execution") != _execution(route, producer, endpoint)
             or not isinstance(probe, dict)
             or probe.get("enabled") is not (os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1")
             or not isinstance(probe.get("counts"), dict)
             or any(probe["counts"].values())
         ):
             raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
-    logger.info("Verified three rust_full stages extension=%s", digest)
+    logger.info("Verified %d rust_full stages extension=%s", len(pools), digest)

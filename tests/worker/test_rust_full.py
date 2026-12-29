@@ -215,12 +215,13 @@ def test_strict_binding_and_reentrant_scheduler_wake(native):
 
 
 @pytest.mark.asyncio
-async def test_all_workers_must_report_identical_compiled_extension_and_transport():
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_all_workers_must_report_identical_compiled_extension_and_transport(streaming):
     scope = uuid.uuid4().hex
     pools = []
     with ExitStack() as stack:
         for stage in range(3):
-            config = _config(stage, scope)
+            config = _config(stage, scope, streaming=streaming)
             plane = _plane(config, stack)
             plane.set_omni_connector_output_sink(lambda output: None)
             worker = SimpleNamespace(model_runner=SimpleNamespace(_omni_data_plane=plane))
@@ -231,16 +232,33 @@ async def test_all_workers_must_report_identical_compiled_extension_and_transpor
                 SimpleNamespace(
                     stage_vllm_config=config,
                     stage_type="llm",
+                    stage_client=SimpleNamespace(
+                        engine_input_source=[stage - 1] if stage else [],
+                        custom_process_input_func=token_only if stage == 1 and not streaming else None,
+                    ),
                     live_replica_ids=lambda: [0],
                     collective_rpc=AsyncMock(return_value=[report]),
                 )
             )
         await verify_rust_full_stages(pools)
+        middle = pools[1].stage_client
+        for name, value in (
+            ("engine_input_source", [2]),
+            ("custom_process_input_func", lambda: None),
+            ("async_chunk_prewarm_payload_func", lambda: None),
+        ):
+            prior = getattr(middle, name, None)
+            setattr(middle, name, value)
+            with pytest.raises(ValueError):
+                await verify_rust_full_stages(pools)
+            setattr(middle, name, prior)
         for change in (
             {"extension_sha256": "wrong"},
             {"runtime": (2, "rust", scope, True)},
             {"sink_bound": False},
             {"snapshot_abi": 2},
+            {"policy_abi": 2},
+            {"execution": {"processor": "unsupported"}},
             {"owners": {"codec": "python"}},
             {"endpoint": {"quarantined": 0}},
             {"producer": {"running": 1}},
@@ -271,7 +289,7 @@ def test_unsupported_worker_setup_never_enters_the_python_plane(native, monkeypa
         RustFullDataPlane(config, model)
 
 
-def test_token_only_resolution_binds_native_policy_to_streaming_context(monkeypatch):
+def test_token_only_resolution_binds_native_policy_to_streaming_context(monkeypatch, native):
     from vllm_omni.model_executor.stage_input_processors import qwen3_omni
 
     source = SimpleNamespace(
@@ -283,12 +301,14 @@ def test_token_only_resolution_binds_native_policy_to_streaming_context(monkeypa
     prompt = {"additional_information": {"speaker": ["Ethan"], "language": ["English"]}}
     expected = qwen3_omni.thinker2talker_token_only([source], prompt)
     monkeypatch.setattr(qwen3_omni, "thinker2talker_token_only", lambda *args: pytest.fail("legacy token-only"))
+    before = native.input_policy_counts()[TOKEN_ONLY]
     processor = _resolve_omni_metadata_hook(TOKEN_ONLY)
     assert processor is token_only
     assert processor([source], prompt) == expected
     context = SimpleNamespace(enabled=True, bridge_states={}, new_prompt_len_snapshot=0)
     assert processor([source], prompt, streaming_context=context) == expected
     assert TOKEN_ONLY in context.bridge_states
+    assert native.input_policy_counts()[TOKEN_ONLY] == before + 2
 
 
 def test_only_admitted_wire_streams_enter_worker():
@@ -356,6 +376,16 @@ def test_three_stage_native_path_has_no_python_transport_callbacks(atomic, strea
         for upstream, downstream in ((source, talker), (talker, audio)):
             tx, rx = upstream.coverage(), downstream.coverage()
             assert tx["producer"]["built"] >= 1
+            execution = tx["execution"]
+            assert execution["processor"] == tx["processor"]
+            policy = execution["policy"]
+            assert policy["emitted"] > 0 and policy["build_errors"] == 0
+            assert policy["built"] == policy["emitted"] + policy["buffered"] == tx["producer"]["built"]
+            sent = execution["outbound"]
+            received = rx["execution"]["inbound"]
+            assert sent["source"] == received["source"] == tx["runtime"][0]
+            assert sent["target"] == received["target"] == rx["runtime"][0]
+            assert sent["encoded"] == sent["submitted"] == sent["sent"] == received["received"] == received["decoded"]
             assert tx["producer"]["encoded"] == tx["endpoint"]["submitted"] == tx["endpoint"]["sent"]
             assert tx["endpoint"]["sent"] == rx["endpoint"]["decoded"] == rx["endpoint"]["received"]
         assert not any(guard.snapshot()["counts"].values())
@@ -807,3 +837,39 @@ def test_runner_shutdown_fences_blocked_materialization_and_retries(native, monk
         runner.shutdown()
         runner.model.close.assert_called_once()
         shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("failure", ["prepare", "defer", "encode"])
+def test_request_failure_count_survives_signal_drain(monkeypatch, atomic, failure):
+    config = _config(1, uuid.uuid4().hex, atomic)
+    extra = config.model_config.stage_connector_config["extra"]
+    extra.update(talker_compact_frames=True, codec_chunk_frames=3 if failure != "encode" else 1)
+    with ExitStack() as stack:
+        plane = _plane(config, stack)
+        plane.register_request(_request())
+        output = _output(3)
+        if failure == "prepare":
+            output.inter_stage_outputs[0] = {"hidden_states.layer_invalid": torch.ones(1)}
+        elif failure == "defer":
+            output.inter_stage_outputs[0] = {"meta.owned_frame": True}
+        else:
+
+            def broken(*args, **kwargs):
+                raise ValueError("injected encode failure")
+
+            monkeypatch.setattr(torch.Tensor, "numpy", broken)
+        plane.reserve_output(output)
+        plane.publish_output(output)
+        plane.request_terminal({"r"})
+        plane.drain_outputs()
+        signals = plane.get_omni_connector_output()
+        assert set(signals.permanent_send_failures) == {"r"}
+        assert not plane.get_omni_connector_output().permanent_send_failures
+        report = plane.coverage()
+        execution = report["execution"]
+        assert report["producer"]["request_errors"] == execution["policy"]["request_errors"] == 1
+        assert execution["policy"]["defer_errors"] == (failure == "defer")
+        assert execution["outbound"]["request_errors"] == 1
+        assert execution["outbound"]["submitted"] == execution["outbound"]["send_errors"] == 0
+        assert report["endpoint"]["quarantined"] == 0

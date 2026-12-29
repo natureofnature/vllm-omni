@@ -22,7 +22,7 @@ macro_rules! fields {
 }
 
 mod codec;
-mod prompt;
+pub(crate) mod prompt;
 mod thinker;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

@@ -11,7 +11,7 @@ mod output;
 mod pump;
 
 use crate::endpoint::Endpoint;
-use crate::qwen3::Qwen3Policy;
+use crate::policy::{Compiled, Counts};
 use omni_connector_runtime::producer::{Epoch, Order, Registration, Work};
 use omni_connector_shm::transfer::monotonic;
 use output::{Batch, Commit, Request};
@@ -77,9 +77,9 @@ struct Shared {
     pending_commits: usize,
     materialized: u64,
     last_progress: Instant,
-    deferred: usize,
+    counts: Counts,
+    request_errors: usize,
     withheld: usize,
-    built: usize,
     encoded: usize,
     waiters: usize,
 }
@@ -96,12 +96,19 @@ impl Shared {
             pending_commits: 0,
             materialized: 0,
             last_progress: Instant::now(),
-            deferred: 0,
+            counts: Counts::default(),
+            request_errors: 0,
             withheld: 0,
-            built: 0,
             encoded: 0,
             waiters: 0,
         }
+    }
+
+    fn record_progress(&mut self, worker: &Worker) {
+        self.pending_commits = worker.pending;
+        self.counts = worker.counts();
+        self.withheld = worker.withheld;
+        self.encoded = worker.encoded;
     }
 
     fn check(&self) -> PyResult<()> {
@@ -195,6 +202,8 @@ impl Shared {
 pub(crate) struct Producer {
     endpoint: Py<Endpoint>,
     role: Role,
+    #[pyo3(get)]
+    processor: Option<&'static str>,
     capacity: usize,
     delivery: Duration,
     initial: Mutex<Option<Worker>>,
@@ -347,11 +356,7 @@ impl Producer {
                 let mut shared = self.lock();
                 shared.processing = false;
                 shared.last_progress = Instant::now();
-                shared.pending_commits = worker.pending;
-                shared.deferred = worker.deferred;
-                shared.withheld = worker.withheld;
-                shared.built = worker.built;
-                shared.encoded = worker.encoded;
+                shared.record_progress(worker);
                 self.changed.notify_all();
             });
         }
@@ -390,46 +395,7 @@ impl Producer {
         let resumable = streaming
             && (session.is_none() || session.eq("turn")?)
             && attr(model_config, "supports_resumable_speech")?.is_truthy()?;
-        let policy = if let Some(fqn) = processor {
-            let name = fqn
-                .strip_prefix("vllm_omni.model_executor.stage_input_processors.qwen3_omni.")
-                .ok_or_else(|| PyValueError::new_err("unsupported rust_full producer module"))?;
-            let expected = match (stage, streaming) {
-                (0, true) => "thinker2talker_async_chunk",
-                (0, false) => "thinker2talker_full_payload",
-                (1, true) => "talker2code2wav_async_chunk",
-                (1, false) => "talker2code2wav_full_payload",
-                _ => {
-                    return Err(PyValueError::new_err(
-                        "unexpected Qwen3-Omni producer stage",
-                    ))
-                }
-            };
-            if name != expected {
-                return Err(PyValueError::new_err(format!(
-                    "expected Qwen3-Omni processor {expected}"
-                )));
-            }
-            let spec = attr(vllm_config, "speculative_config")?;
-            let dflash = !spec.is_none() && attr(&spec, "method")?.eq("dflash")?;
-            let static_weights = !vllm_config.is_none()
-                && attr(vllm_config, "weight_transfer_config")?.is_none()
-                && attr(vllm_config, "lora_config")?.is_none();
-            Some(Qwen3Policy::new(
-                name,
-                model_config,
-                extra,
-                dflash,
-                static_weights,
-            )?)
-        } else {
-            if stage < 2 {
-                return Err(PyValueError::new_err(
-                    "rust_full requires an explicit Qwen3-Omni producer",
-                ));
-            }
-            None
-        };
+        let policy = Compiled::select(processor, vllm_config, model_config, extra)?;
         let role = Role {
             stage,
             streaming,
@@ -437,10 +403,12 @@ impl Producer {
             sender: policy.is_some(),
         };
         let delivery = endpoint.get().deadline()?.saturating_sub(monotonic()?);
+        let processor = policy.as_ref().map(|p| p.processor);
         let worker = Worker::new(py, policy)?;
         Ok(Self {
             endpoint,
             role,
+            processor,
             delivery,
             capacity,
             initial: Mutex::new(Some(worker)),
@@ -473,6 +441,7 @@ impl Producer {
         let result = catch_unwind(AssertUnwindSafe(|| self.pump(py, &mut worker)))
             .unwrap_or_else(|_| Err(PyRuntimeError::new_err("rust_full producer panicked")));
         if let Err(error) = &result {
+            py.detach(|| self.lock().record_progress(&worker));
             self.poison(py, error.to_string(), None);
         }
         drop(worker);
@@ -785,16 +754,15 @@ impl Producer {
     fn stats(&self, py: Python<'_>) -> HashMap<&'static str, usize> {
         py.detach(|| {
             let s = self.lock();
-            HashMap::from([
+            let mut stats = HashMap::from([
                 ("active", s.order.active().count()),
                 ("queued", s.order.pending()),
                 ("reserved", s.order.reserved()),
                 ("processing", usize::from(s.processing)),
                 ("pending_commits", s.pending_commits),
-                ("deferred_frames", s.deferred),
                 ("withheld_full_payloads", s.withheld),
-                ("built", s.built),
                 ("encoded", s.encoded),
+                ("request_errors", s.request_errors),
                 ("waiters", s.waiters),
                 ("running", usize::from(s.running)),
                 (
@@ -802,7 +770,9 @@ impl Producer {
                     usize::from(s.closed || self.stopping.load(Ordering::Acquire)),
                 ),
                 ("fault", usize::from(s.fault.is_some())),
-            ])
+            ]);
+            stats.extend(s.counts.pairs());
+            stats
         })
     }
 

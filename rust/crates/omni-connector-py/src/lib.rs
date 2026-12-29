@@ -106,6 +106,7 @@ fn claim_batch(
 
 mod codec;
 mod endpoint;
+mod policy;
 mod producer;
 mod provider;
 mod qwen3;
@@ -121,6 +122,7 @@ fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ShmBackend>()?;
     module.add_class::<runtime::Runtime>()?;
     qwen3::register(module)?;
+    policy::register(module)?;
     module.add_class::<receiver::Receiver>()?;
     module.add_class::<endpoint::Endpoint>()?;
     module.add_class::<producer::Producer>()?;
