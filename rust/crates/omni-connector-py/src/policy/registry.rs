@@ -92,7 +92,34 @@ static COVO_INPUT: Input = Input {
     calls: AtomicU64::new(0),
 };
 
+static AUDEX_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_token_only",
+    construct: audio::audex_input,
+    calls: AtomicU64::new(0),
+};
+
+static MIMO_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_token_only",
+    construct: audio::mimo_input,
+    calls: AtomicU64::new(0),
+};
+
+static PERSONA_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_token_only",
+    construct: audio::persona_input,
+    calls: AtomicU64::new(0),
+};
+
 const EDGES: &[Edge] = &[
+    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_omni", "audex_code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload", audio::audex_full, "audex_omni", "audex_code2wav", Some(&AUDEX_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_thinker", "audex_code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload", audio::audex_full, "audex_thinker", "audex_code2wav", Some(&AUDEX_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2xcodec_full_payload", audio::xcodec, "audex_tta_thinker", "audex_xcodec", Some(&AUDEX_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_async_chunk", audio::mimo_stream, "fused_thinker_talker", "code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.mimo_audio.llm2code2wav_full_payload", audio::mimo_full, "fused_thinker_talker", "code2wav", Some(&MIMO_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_async_chunk", audio::persona_stream, "personaplex", "code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.personaplex.talker2code2wav_full_payload", audio::persona_full, "personaplex", "code2wav", Some(&PERSONA_INPUT)),
     codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_async_chunk", audio::liquid, "lfm3_temporal", "lfm3_code2wav", None),
     codec("vllm_omni.model_executor.stage_input_processors.lfm3_omni.temporal_to_codec_full_payload", audio::liquid_full, "lfm3_temporal", "lfm3_code2wav", Some(&LIQUID_INPUT)),
     codec("vllm_omni.model_executor.stage_input_processors.covo_audio.llm2code2wav_full_payload", audio::covo_full, "fused_thinker_talker", "code2wav", Some(&COVO_INPUT)),
@@ -201,9 +228,16 @@ pub(super) fn resolve(
         model.is_none_or(|name| role.0 == name) && worker.is_none_or(|kind| role.1 == kind)
     };
     if let Some(path) = processor {
-        let edge = EDGES.iter().find(|edge| edge.path == path).ok_or_else(|| {
+        // Several checkpoints reuse one processor under different stage
+        // names. Resolve the exact role before validating its neighbours.
+        let mut candidates = EDGES.iter().filter(|edge| edge.path == path);
+        let first = candidates.next().ok_or_else(|| {
             PyValueError::new_err(format!("Unsupported rust_full producer processor {path:?}"))
         })?;
+        let edge = std::iter::once(first)
+            .chain(candidates)
+            .find(|edge| edge.streaming == streaming && matches(edge.from))
+            .unwrap_or(first);
         if stage == u32::MAX
             || edge.streaming != streaming
             || !matches(edge.from)

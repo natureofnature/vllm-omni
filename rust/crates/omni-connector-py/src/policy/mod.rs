@@ -34,6 +34,13 @@ struct Config<'a, 'py> {
     extra: &'a Bound<'py, PyDict>,
 }
 
+/// The production pump can lend its token prefix directly. Replays read
+/// the supplied request and optionally inject a deterministic timestamp.
+pub(crate) enum Origin<'a> {
+    Live(&'a [i64]),
+    Replay(Option<f64>),
+}
+
 struct Step<'a, 'py> {
     output: &'a Bound<'py, PyAny>,
     request: &'a Bound<'py, PyAny>,
@@ -41,6 +48,7 @@ struct Step<'a, 'py> {
     chunk_index: usize,
     new_token_ids: Option<&'a Bound<'py, PyAny>>,
     observed_at: Option<f64>,
+    history: Option<&'a [i64]>,
     counts: &'a mut Counts,
 }
 
@@ -54,6 +62,12 @@ trait StagePolicy: Send + Sync {
 
     fn build<'py>(&mut self, step: Step<'_, 'py>) -> PyResult<Payload<'py>>;
 
+    fn consumes_tokens(&self) -> bool {
+        false
+    }
+    fn allows_segments(&self) -> bool {
+        true
+    }
     fn defer(&mut self, _stream: &str, _output: &Bound<'_, PyDict>) -> PyResult<bool> {
         Ok(false)
     }
@@ -93,10 +107,11 @@ pub(crate) struct Counts {
     defer_errors: usize,
     placeholder_frames: usize,
     skipped_references: usize,
+    rejected_audio: usize,
 }
 
 impl Counts {
-    pub(crate) fn pairs(self) -> [(&'static str, usize); 8] {
+    pub(crate) fn pairs(self) -> [(&'static str, usize); 9] {
         [
             ("built", self.calls),
             ("emitted", self.emitted),
@@ -106,6 +121,7 @@ impl Counts {
             ("deferred_frames", self.deferred),
             ("placeholder_frames", self.placeholder_frames),
             ("skipped_references", self.skipped_references),
+            ("rejected_audio", self.rejected_audio),
         ]
     }
 }
@@ -120,6 +136,51 @@ pub(crate) struct Compiled {
 }
 
 impl Compiled {
+    pub(crate) fn consumes_tokens(&self) -> bool {
+        self.policy.consumes_tokens()
+    }
+
+    pub(crate) fn allows_segments(&self) -> bool {
+        self.policy.allows_segments()
+    }
+
+    pub(crate) fn process<'py>(
+        &mut self,
+        output: &Bound<'py, PyAny>,
+        request: &Bound<'py, PyAny>,
+        is_finished: bool,
+        chunk_index: usize,
+        new_token_ids: Option<&Bound<'py, PyAny>>,
+        origin: Origin<'_>,
+    ) -> PyResult<Payload<'py>> {
+        let (history, observed_at) = match origin {
+            Origin::Live(history) => (Some(history), None),
+            Origin::Replay(stamp) => (None, stamp),
+        };
+        if observed_at.is_some_and(|now| !now.is_finite() || now < 0.0) {
+            return Err(PyValueError::new_err("invalid policy replay timestamp"));
+        }
+        // Count attempts before dispatch so an unwind is visible in the
+        // producer fault report even if no payload result was returned.
+        self.counts.calls += 1;
+        let result = self.policy.build(Step {
+            output,
+            request,
+            finished: is_finished,
+            chunk_index,
+            new_token_ids,
+            observed_at,
+            history,
+            counts: &mut self.counts,
+        });
+        match &result {
+            Ok(Some(_)) => self.counts.emitted += 1,
+            Ok(None) => self.counts.buffered += 1,
+            Err(_) => {}
+        }
+        result
+    }
+
     pub(crate) fn begin_cohort(&mut self, inputs: &mut Cohort<'_, '_>) {
         self.policy.begin_cohort(inputs);
     }
@@ -186,27 +247,14 @@ impl Compiled {
         new_token_ids: Option<&Bound<'py, PyAny>>,
         observed_at: Option<f64>,
     ) -> PyResult<Payload<'py>> {
-        if observed_at.is_some_and(|now| !now.is_finite() || now < 0.0) {
-            return Err(PyValueError::new_err("invalid policy replay timestamp"));
-        }
-        // Count attempts before dispatch so an unwind is visible in the
-        // producer fault report even if no payload result was returned.
-        self.counts.calls += 1;
-        let result = self.policy.build(Step {
+        self.process(
             output,
             request,
-            finished: is_finished,
+            is_finished,
             chunk_index,
             new_token_ids,
-            observed_at,
-            counts: &mut self.counts,
-        });
-        match &result {
-            Ok(Some(_)) => self.counts.emitted += 1,
-            Ok(None) => self.counts.buffered += 1,
-            Err(_) => {}
-        }
-        result
+            Origin::Replay(observed_at),
+        )
     }
 
     pub(crate) fn defer(&mut self, stream: &str, payload: &Bound<'_, PyDict>) -> PyResult<bool> {

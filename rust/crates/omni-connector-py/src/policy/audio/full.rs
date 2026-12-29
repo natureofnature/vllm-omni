@@ -41,10 +41,9 @@ pub(in crate::policy) fn covo_input() -> Box<dyn InputTransform> {
     Box::new(Full::Covo)
 }
 
-fn covo_codes(ids: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+fn covo_codes(ids: &[i64]) -> Vec<i64> {
     let mut codes = Vec::new();
-    for value in ids.try_iter()? {
-        let token = value?.extract::<i64>()?;
+    for &token in ids {
         if token >= COVO_AUDIO_TOKEN_INDEX {
             codes.push(token - COVO_AUDIO_TOKEN_INDEX);
         }
@@ -52,10 +51,14 @@ fn covo_codes(ids: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
     if codes.is_empty() {
         codes.push(-1);
     }
-    Ok(codes)
+    codes
 }
 
 impl StagePolicy for Utterance {
+    fn consumes_tokens(&self) -> bool {
+        matches!(self.0, Full::Covo)
+    }
+
     fn build<'py>(&mut self, step: Step<'_, 'py>) -> PyResult<Payload<'py>> {
         let py = step.output.py();
         let torch = Torch(self.1.bind(py));
@@ -72,13 +75,13 @@ impl StagePolicy for Utterance {
                 Ok(Some(packet(audio, &info)?))
             }
             Full::Covo => {
-                let ids = attr(step.request, "output_token_ids")?;
-                if ids.is_none() || ids.is_empty()? {
+                let ids = token_prefix(&step)?;
+                if ids.is_empty() {
                     // The producer warns, records a withheld payload and
                     // still settles the consumer's wait with a terminal.
                     return Ok(None);
                 }
-                let audio = PyList::new(py, covo_codes(&ids)?)?.into_any();
+                let audio = PyList::new(py, covo_codes(&ids))?.into_any();
                 Ok(Some(packet(audio, &meta(torch, true)?)?))
             }
         }
@@ -97,28 +100,20 @@ impl InputTransform for Full {
         let output = PyList::empty(py);
         for source in sources.try_iter()? {
             let source = source?;
-            let item = PyDict::new(py);
-            let length = match self {
-                Full::Liquid => 1,
+            let item = match self {
+                Full::Liquid => {
+                    let item = PyDict::new(py);
+                    item.set_item("prompt_token_ids", [0])?;
+                    item
+                }
                 Full::Covo => {
                     let ids = source
                         .getattr("outputs")?
                         .get_item(0)?
                         .getattr("token_ids")?;
-                    for key in [
-                        "additional_information",
-                        "multi_modal_data",
-                        "mm_processor_kwargs",
-                    ] {
-                        item.set_item(key, py.None())?;
-                    }
-                    covo_codes(&ids)?.len()
+                    placeholder(py, covo_codes(&tokens(&ids)?).len())?
                 }
             };
-            item.set_item(
-                "prompt_token_ids",
-                PyList::new(py, [0])?.call_method1("__mul__", (length,))?,
-            )?;
             output.append(item)?;
         }
         Ok(output)

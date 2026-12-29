@@ -44,13 +44,25 @@ impl Window {
         count: usize,
         time_major: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        self.stack_range(
+            torch,
+            self.retained - left..self.retained + count,
+            time_major,
+        )
+    }
+
+    pub fn tail<'py>(&self, torch: Torch<'_, 'py>, count: usize) -> PyResult<Bound<'py, PyAny>> {
+        self.stack_range(torch, self.frames.len() - count..self.frames.len(), true)
+    }
+
+    fn stack_range<'py>(
+        &self,
+        torch: Torch<'_, 'py>,
+        range: std::ops::Range<usize>,
+        time_major: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let py = torch.0.py();
-        let rows = PyList::new(
-            py,
-            self.frames
-                .range(self.retained - left..self.retained + count)
-                .map(|frame| frame.bind(py)),
-        )?;
+        let rows = PyList::new(py, self.frames.range(range).map(|frame| frame.bind(py)))?;
         torch
             .0
             .call_method1("stack", (rows, usize::from(!time_major)))

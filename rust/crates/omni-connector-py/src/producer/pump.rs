@@ -284,25 +284,29 @@ impl Worker {
             } else {
                 data.clone()
             }
-        } else if finished || segment.is_some() {
+        } else if finished || segment.is_some() || policy.consumes_tokens() {
             py.None().into_bound(py)
         } else {
             return Ok(None);
         };
-        let history =
-            !role.streaming || state.request.resumable || state.index == 0 || segment.is_some();
+        // Token-derived policies borrow the pump's prefix directly.
+        let history = !policy.consumes_tokens()
+            && (!role.streaming
+                || state.request.resumable
+                || state.index == 0
+                || segment.is_some());
         let sampled = PyList::new(py, frame.sampled)?;
         let snapshot = Bound::new(py, state.snapshot(py, epoch, history, finished, &sampled))?;
         let segment_end = segment.unwrap_or(false);
         // A scheduler commit, including the final non-resumable segment,
         // provides the delta separately from the ordinary verifier snapshot.
-        let payload = policy.build(
+        let payload = policy.process(
             &output,
             snapshot.as_any(),
             finished || segment_end,
             state.index,
             segment.map(|_| sampled.as_any()),
-            None,
+            crate::policy::Origin::Live(&state.history.ids),
         )?;
         let packet = match payload {
             Some(packet) => packet,

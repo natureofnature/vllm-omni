@@ -45,6 +45,7 @@ struct Role {
     streaming: bool,
     resumable: bool,
     sender: bool,
+    allows_segments: bool,
 }
 
 struct Terminal {
@@ -401,6 +402,7 @@ impl Producer {
             streaming,
             resumable,
             sender: policy.is_some(),
+            allows_segments: policy.as_ref().is_none_or(Compiled::allows_segments),
         };
         let delivery = endpoint.get().deadline()?.saturating_sub(monotonic()?);
         let processor = policy.as_ref().map(|p| p.processor);
@@ -457,6 +459,12 @@ impl Producer {
             req.clone()
         };
         let request = Request::read(request_data, self.role.stage)?;
+        if request.resumable && !self.role.allows_segments {
+            return Err(PyValueError::new_err(format!(
+                "resumable requests are unsupported by {}",
+                self.processor.unwrap_or("this policy")
+            )));
+        }
         self.edit(py, move |shared| {
             let epoch = shared.activate(self.endpoint.get(), req, stream)?;
             match shared.order.register_segment(
