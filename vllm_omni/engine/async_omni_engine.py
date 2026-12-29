@@ -292,6 +292,17 @@ class AsyncOmniEngine(OmniEngineBase):
         requested_replica_id: int | None = None,
     ) -> StageSubmissionMessage:
         """Build an add_request message after stage-0 preprocessing."""
+        # Stage receipts can name backend objects belonging to other
+        # requests. Only the internal stage channel can introduce one.
+        from vllm_omni.distributed.omni_connectors.native_kv import native_kv_requested
+
+        if native_kv_requested():
+            for item in prompt if isinstance(prompt, (list, tuple)) else [prompt]:
+                if item is None or isinstance(item, (str, bytes, int, float)):
+                    continue
+                names = item if isinstance(item, Mapping) else dir(item)
+                if any(isinstance(key, str) and key.startswith("_") and key.endswith("_transfer") for key in names):
+                    raise ValueError("Transfer fields are reserved for internal stage handoffs")
         trace_headers = capture_trace_headers(trace_headers)
         request_timestamp = float(arrival_time) if arrival_time is not None else time.time()
         effective_sampling_params_list: list[OmniSamplingParams] = (

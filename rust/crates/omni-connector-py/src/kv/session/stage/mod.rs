@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Synchronous diffusion payload policy. The KV owner and this handle share
+//! a stage lifetime, but a successful receipt on one path never replaces the
+//! verdict on the other path.
+use super::*;
+use crate::codec;
+use collective::Group;
+use pyo3::types::PyString;
+use sha2::{Digest, Sha256};
+
+mod groups;
+mod ownership;
+mod receipt;
+mod receive;
+mod route;
+mod send;
+
+pub(super) use ownership::Ownership;
+use ownership::Reservation;
+
+const HANDLE: &str = "_stage_payload_transfer";
+const MARKER: &str = "_stage_receipt_transfer";
+
+fn interrupt(py: Python<'_>, reason: &PyErr) -> bool {
+    !reason.is_instance_of::<pyo3::exceptions::PyException>(py)
+        || reason.is_instance_of::<pyo3::exceptions::PyMemoryError>(py)
+        || reason
+            .get_type(py)
+            .name()
+            .is_ok_and(|n| n.to_string_lossy().ends_with("OutOfMemoryError"))
+}
+
+fn permanent(py: Python<'_>, reason: PyErr) -> PyErr {
+    if interrupt(py, &reason) {
+        return reason;
+    }
+    match py
+        .import("vllm_omni.distributed.omni_connectors.connectors.base")
+        .and_then(|m| m.getattr("PermanentTransferError"))
+        .and_then(|t| t.call1((reason.to_string(),)))
+    {
+        Ok(value) => {
+            let out = PyErr::from_value(value);
+            out.set_cause(py, Some(reason));
+            out
+        }
+        Err(e) => e,
+    }
+}
+
+fn names(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if value.is_instance_of::<PyString>() {
+        return Err(invalid("expected a sequence of stage fields"));
+    }
+    let fields = value.extract::<Vec<String>>()?;
+    let mut seen = HashSet::new();
+    for field in &fields {
+        if field.is_empty()
+            || matches!(field.as_str(), HANDLE | MARKER | "additional_information")
+            || !seen.insert(field)
+        {
+            return Err(invalid("empty, duplicate or reserved stage field"));
+        }
+    }
+    Ok(fields)
+}
+
+fn fields(config: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<String>> {
+    attr(config, name)?
+        .map(|v| names(&v))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+fn request_id(req: &Bound<'_, PyAny>) -> PyResult<String> {
+    request::id(req)?
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("missing diffusion request ID"))
+}
+
+fn wire_id(req: &Bound<'_, PyAny>, id: &str) -> PyResult<String> {
+    let name = attr(req, "external_req_id")?
+        .map(|v| v.extract::<String>())
+        .transpose()?;
+    Ok(name
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| id.to_owned()))
+}
+
+fn key(req: &Bound<'_, PyAny>, id: &str, from: u32) -> PyResult<String> {
+    let name = wire_id(req, id)?;
+    route::opaque(format!("{name}_{from}_0"))
+}
+
+#[derive(Default)]
+struct Tally {
+    committed: u64,
+    rejected: u64,
+    uncertain: u64,
+    claimed: u64,
+    applied: u64,
+    inline: u64,
+    errors: u64,
+}
+
+struct Change<'py> {
+    owner: Bound<'py, PyDict>,
+    values: Bound<'py, PyDict>,
+}
+
+#[pyclass(frozen, module = "_omni_shm")]
+pub(in crate::kv) struct StageTransfer {
+    owner: Arc<Session>,
+    stage: u32,
+    source: Option<u32>,
+    target: Option<u32>,
+    inputs: Vec<String>,
+    optional: HashSet<String>,
+    outputs: Vec<String>,
+    peer: Option<Address>,
+    supported: bool,
+    tally: Mutex<Tally>,
+}
+
+impl StageTransfer {
+    /// Apply prebuilt changes to raw request/output attributes without
+    /// user setters. A fault after the vote must fence the whole session.
+    fn install<'py>(&self, changes: impl IntoIterator<Item = Change<'py>>) -> PyResult<()> {
+        for change in changes {
+            if let Err(e) = change.owner.update(change.values.as_mapping()) {
+                self.owner.state.lock().unwrap().closed = true;
+                self.owner.changed.notify_all();
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn open(
+        owner: Arc<Session>,
+        config: &Bound<'_, PyAny>,
+        groups: &Bound<'_, PyDict>,
+    ) -> PyResult<Self> {
+        owner.check()?;
+        let inputs = fields(config, "stage_input_payload_keys")?;
+        let outputs = fields(config, "stage_output_payload_keys")?;
+        let optional = fields(config, "stage_input_optional_payload_keys")?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        if optional.iter().any(|n| !inputs.contains(n)) {
+            return Err(invalid("optional stage fields must be declared inputs"));
+        }
+        let local = attr(config, "stage_id")?
+            .map(|v| settings::integer(&v))
+            .transpose()?;
+        if local.zip(owner.cfg.stage).is_some_and(|(a, b)| a != b) {
+            return Err(invalid("diffusion stage and native endpoint disagree"));
+        }
+        let stage = local.or(owner.cfg.stage).unwrap_or_default();
+        let mut source = owner.cfg.source.filter(|id| *id != stage);
+        if let Some(raw) = attr(config, "omni_kv_config")? {
+            if let Some(sources) = raw
+                .cast::<PyDict>()?
+                .get_item("engine_input_source")?
+                .filter(|v| !v.is_none())
+            {
+                if !sources.is_empty()? {
+                    source = Some(settings::integer(&sources.get_item(0)?)?)
+                }
+            }
+        }
+        let target = owner.cfg.target.filter(|id| *id != stage);
+        if !inputs.is_empty() || !outputs.is_empty() {
+            if owner.cfg.connector.is_none() {
+                return Err(invalid("native diffusion stage requires a connector"));
+            }
+            if local.is_none() && owner.cfg.stage.is_none() {
+                return Err(invalid("missing diffusion stage ID"));
+            }
+        }
+        if !outputs.is_empty() && (target.is_none() || owner.cfg.source != Some(stage)) {
+            return Err(invalid("missing outgoing diffusion edge"));
+        }
+        // A KV-only CFG stage does not participate in payload fanout.
+        // An unexpected explicit handle still fails at its boundary.
+        let layout = groups::layout(&owner, config, groups);
+        let supported = layout.is_ok() && owner.cfg.connector.is_some();
+        if !inputs.is_empty() || !outputs.is_empty() {
+            layout?;
+        }
+        let peer = if inputs.is_empty() && outputs.is_empty() {
+            None
+        } else {
+            route::configured_peer(config)?
+        };
+        Ok(Self {
+            owner,
+            stage,
+            source,
+            target,
+            inputs,
+            optional,
+            outputs,
+            peer,
+            supported,
+            tally: Mutex::default(),
+        })
+    }
+}
+
+fn digest(data: &Bound<'_, PyAny>) -> PyResult<String> {
+    let encoded = codec::encode(data.py(), data)?;
+    Ok(format!("{:x}", Sha256::digest(encoded)))
+}
+
+#[pymethods]
+impl StageTransfer {
+    /// Called only by the internal stage message constructors. This tag
+    /// detects a changed descriptor across the worker handoff. Admission
+    /// depends on the trusted request field, never on prompt contents.
+    #[staticmethod]
+    fn _bind(request_id: &str, handle: &Bound<'_, PyAny>) -> PyResult<String> {
+        Ok(format!("{}:{}", request_id, digest(handle)?))
+    }
+
+    #[getter]
+    fn leader(&self) -> bool {
+        self.owner.groups.world.rank == 0
+    }
+
+    #[pyo3(signature=(request,device=None,*,retry_seconds=2.0))]
+    fn receive(
+        &self,
+        request: &Bound<'_, PyAny>,
+        device: Option<&Bound<'_, PyAny>>,
+        retry_seconds: f64,
+    ) -> PyResult<()> {
+        if request::id(request)
+            .ok()
+            .flatten()
+            .is_some_and(|id| request::dummy(&id))
+        {
+            return Ok(());
+        }
+        if !self.supported {
+            let explicit = attr(request, "prompt")?
+                .and_then(|p| p.cast_into::<PyDict>().ok())
+                .is_some_and(|d| {
+                    d.contains(HANDLE).unwrap_or(false) || d.contains(MARKER).unwrap_or(false)
+                });
+            if explicit
+                || attr(request, "stage_payload_receipt")?.is_some()
+                || attr(request, "_stage_payload_tag")?.is_some()
+            {
+                return Err(permanent(
+                    request.py(),
+                    invalid("explicit diffusion handle without a supported route"),
+                ));
+            }
+            return Ok(());
+        }
+        let _turn = self.owner.collective(request.py());
+        self.receive_one(request, device, retry_seconds)
+            .map_err(|e| {
+                self.tally.lock().unwrap().errors += 1;
+                permanent(request.py(), e)
+            })
+    }
+
+    fn send(
+        &self,
+        py: Python<'_>,
+        requests: &Bound<'_, PyList>,
+        outputs: &Bound<'_, PyList>,
+    ) -> PyResult<()> {
+        if self.outputs.is_empty()
+            || (!requests.is_empty()
+                && requests.len() == outputs.len()
+                && requests.iter().all(|r| {
+                    request::id(&r)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|id| request::dummy(&id))
+                }))
+        {
+            return Ok(());
+        }
+        let _turn = self.owner.collective(py);
+        self.publish(py, requests, outputs).map_err(|e| {
+            self.tally.lock().unwrap().errors += 1;
+            permanent(py, e)
+        })
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let counts = {
+            let t = self.tally.lock().unwrap();
+            [
+                ("committed", t.committed),
+                ("rejected", t.rejected),
+                ("uncertain", t.uncertain),
+                ("claimed", t.claimed),
+                ("applied", t.applied),
+                ("inline", t.inline),
+                ("errors", t.errors),
+            ]
+        };
+        let (active, failed, fenced) = {
+            let state = self.owner.state.lock().unwrap();
+            (
+                state.stage.active.len(),
+                state.stage.failed.len(),
+                state.stage.uncertain.len(),
+            )
+        };
+        let out = PyDict::new(py);
+        out.set_item("active", active)?;
+        out.set_item("failed", failed)?;
+        out.set_item("fenced", fenced)?;
+        for (name, value) in counts {
+            out.set_item(name, value)?;
+        }
+        out.set_item(
+            "rejection_reason",
+            (counts[1].1 != 0).then_some("provider rejected publication"),
+        )?;
+        Ok(out)
+    }
+}
+
+fn validate_handle(
+    raw: &Bound<'_, PyDict>,
+    key: &str,
+    from: u32,
+    to: u32,
+) -> PyResult<Vec<String>> {
+    if required(raw, "key")?.extract::<String>()? != key
+        || settings::integer(&required(raw, "from_stage")?)? != from
+        || settings::integer(&required(raw, "to_stage")?)? != to
+    {
+        return Err(invalid(
+            "diffusion handle does not match request and stage route",
+        ));
+    }
+    let size = required(raw, "size_bytes")?;
+    if size.is_instance_of::<pyo3::types::PyBool>()
+        || !(1..=codec::MAX_FRAME_BYTES).contains(&size.extract::<usize>()?)
+    {
+        return Err(invalid("invalid diffusion handle size"));
+    }
+    let fields = names(&required(raw, "payload_keys")?)?;
+    if fields.is_empty() {
+        return Err(invalid("empty diffusion handle field list"));
+    }
+    if let Some(value) = raw.get_item("metadata")?.filter(|v| !v.is_none()) {
+        value.cast::<PyDict>()?;
+    }
+    Ok(fields)
+}

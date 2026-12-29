@@ -183,22 +183,25 @@ class StageDiffusionProc:
         on_request_started: Callable[[OmniRequestOutput], Awaitable[None]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> OmniRequestOutput:
         """Build a diffusion request and consume DiffusionEngine.step_streaming() to completion."""
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
-        request = OmniDiffusionRequest(
+        request = OmniDiffusionRequest._from_stage_message(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=request_id,
             kv_sender_info=kv_sender_info,
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
+            stage_payload_receipt=stage_payload_receipt,
         )
 
         # Non-streaming callers share the streaming engine path but only
         # return the final output.
         result = None
+        assert self._engine is not None
         async for results in self._engine.step_streaming(request):
             output = results[0]
             if is_diffusion_request_started_output(output) and on_request_started is not None:
@@ -221,20 +224,23 @@ class StageDiffusionProc:
         kv_sender_info: dict[str, Any] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Process a streaming diffusion request and yield the results from DiffusionEngine.step_streaming()."""
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
-        request = OmniDiffusionRequest(
+        request = OmniDiffusionRequest._from_stage_message(
             prompt=prompt,
             sampling_params=sampling_params,
             request_id=request_id,
             kv_sender_info=kv_sender_info,
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
+            stage_payload_receipt=stage_payload_receipt,
         )
 
-        async for results in self._engine.step_streaming(request):  # pyright: ignore[reportOptionalMemberAccess]
+        assert self._engine is not None
+        async for results in self._engine.step_streaming(request):
             result = results[0]
             if not result.request_id:
                 result.request_id = request_id
@@ -290,8 +296,8 @@ class StageDiffusionProc:
                     pass
                 raise
 
+        assert self._engine is not None
         if method == "profile":
-            assert self._engine is not None
             is_start = args[0] if args else True
             profile_prefix = args[1] if len(args) > 1 else None
             return await run_executor(partial(self._engine.profile, is_start, profile_prefix, **(kwargs or {})))
@@ -454,6 +460,7 @@ class StageDiffusionProc:
             kv_sender_info: dict[str, Any] | None = None,
             kv_transfer_params: dict[str, Any] | None = None,
             payload_sender_info: dict[str, Any] | None = None,
+            stage_payload_receipt: bytes | None = None,
         ) -> None:
             """Process a single diffusion request and send the response."""
             try:
@@ -470,6 +477,7 @@ class StageDiffusionProc:
                         on_request_started=_send_request_started,
                         kv_transfer_params=kv_transfer_params,
                         payload_sender_info=payload_sender_info,
+                        stage_payload_receipt=stage_payload_receipt,
                     )
                     await response_socket.send(encoder.encode({"type": "result", "output": result}))
                 else:
@@ -480,6 +488,7 @@ class StageDiffusionProc:
                         kv_sender_info=kv_sender_info,
                         kv_transfer_params=kv_transfer_params,
                         payload_sender_info=payload_sender_info,
+                        stage_payload_receipt=stage_payload_receipt,
                     ):
                         await response_socket.send(encoder.encode({"type": "result", "output": result}))
             except DiffusionRequestAbortedError as e:
@@ -608,11 +617,13 @@ class StageDiffusionProc:
                             msg.get("kv_sender_info"),
                             kv_transfer_params=msg.get("kv_transfer_params"),
                             payload_sender_info=msg.get("payload_sender_info"),
+                            stage_payload_receipt=msg.get("stage_payload_receipt"),
                         )
                     )
                     tasks[request_id] = task
 
                 elif msg_type == "abort":
+                    assert self._engine is not None
                     for rid in msg.get("request_ids", []):
                         # Let the request task consume the terminal abort
                         # output so it can publish the scheduler snapshot.

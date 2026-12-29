@@ -118,6 +118,7 @@ class DiffusionSubmitKwargs(TypedDict, total=False):
     kv_sender_info: dict[int, dict[str, Any]] | None
     kv_transfer_params: dict[str, Any] | None
     payload_sender_info: PayloadSenderInfo | None
+    stage_payload_receipt: bytes
 
 
 class StagePoolDiffusionClient(StagePoolClient, Protocol):
@@ -131,6 +132,7 @@ class StagePoolDiffusionClient(StagePoolClient, Protocol):
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> None: ...
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None: ...

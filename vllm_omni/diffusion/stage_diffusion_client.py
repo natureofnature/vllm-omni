@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 _MISSING_RPC_RESULT = object()
+# A remote worker has no local subprocess sentinel on an abrupt exit.
+_REMOTE_RPC_TIMEOUT_S = 300.0
 
 
 def create_diffusion_client(
@@ -191,6 +193,8 @@ class StageDiffusionClient(StageClientBase):
         # Background thread to detect silent process death (SIGKILL, segfault)
         # where the subprocess cannot send the ZMQ death sentinel.
         # Mirrors MPClient.start_engine_core_monitor() in vLLM.
+        if self._proc_manager is None:
+            return
         proc = self._proc_manager.proc
         self_ref = weakref.ref(self)
 
@@ -354,6 +358,7 @@ class StageDiffusionClient(StageClientBase):
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> None:
         if self._engine_dead:
             raise EngineDeadError()
@@ -373,21 +378,32 @@ class StageDiffusionClient(StageClientBase):
                     "kv_sender_info": kv_sender_info,
                     "kv_transfer_params": kv_transfer_params,
                     "payload_sender_info": payload_sender_info,
+                    **({"stage_payload_receipt": stage_payload_receipt} if stage_payload_receipt is not None else {}),
                 }
             )
         )
 
-    def _send_request(self, data: bytes) -> None:
+    def _send_request(self, data: bytes, *, deadline: float | None = None) -> None:
         # The subprocess can die before _engine_dead is set, and a blocking send to it never returns.
         while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Timed out sending diffusion control RPC")
             try:
                 self._request_socket.send(data, flags=zmq.NOBLOCK)
                 return
             except zmq.Again:
-                if self._proc_manager is not None and not self._proc_manager.proc.is_alive():
+                if deadline is not None and self._proc_manager is None:
+                    self._drain_responses()
+                if self._engine_dead or (self._proc_manager is not None and not self._proc_manager.proc.is_alive()):
                     self._engine_dead = True
                     raise EngineDeadError() from None
-                self._request_socket.poll(100, zmq.POLLOUT)
+                poll_ms = 100
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out sending diffusion control RPC") from None
+                    poll_ms = min(poll_ms, max(1, int(remaining * 1000)))
+                self._request_socket.poll(poll_ms, zmq.POLLOUT)
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
         self._drain_responses()
@@ -537,6 +553,9 @@ class StageDiffusionClient(StageClientBase):
 
         kwargs = kwargs or {}
         rpc_id = uuid.uuid4().hex
+        if self._proc_manager is None and not timeout:
+            timeout = _REMOTE_RPC_TIMEOUT_S
+        deadline = time.monotonic() + timeout if timeout else None
         self._send_request(
             self._encoder.encode(
                 {
@@ -547,11 +566,11 @@ class StageDiffusionClient(StageClientBase):
                     "args": list(args),
                     "kwargs": kwargs,
                 }
-            )
+            ),
+            deadline=deadline,
         )
         self._pending_rpcs.add(rpc_id)
 
-        deadline = time.monotonic() + timeout if timeout else None
         # Wait for the matching RPC response, buffering result messages.
         try:
             while True:
@@ -559,12 +578,13 @@ class StageDiffusionClient(StageClientBase):
                 result = self._rpc_results.pop(rpc_id, _MISSING_RPC_RESULT)
                 if result is not _MISSING_RPC_RESULT:
                     return result
-                proc = self._proc_manager.proc
-                if self._engine_dead or not proc.is_alive():
+                # A remote diffusion worker has no local process sentinel.
+                proc = self._proc_manager.proc if self._proc_manager is not None else None
+                if self._engine_dead or (proc is not None and not proc.is_alive()):
                     self._engine_dead = True
                     raise EngineDeadError(
                         f"StageDiffusionProc died while waiting for "
-                        f"collective_rpc '{method}' (exit code {proc.exitcode})"
+                        f"collective_rpc '{method}' (exit code {proc.exitcode if proc is not None else None})"
                     )
                 if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError(f"collective_rpc_async '{method}' timed out after {timeout}s")

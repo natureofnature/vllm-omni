@@ -306,7 +306,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Initialize KV cache manager for connector management.
         payload_transfer_manager = OmniKVTransferManager.from_od_config(od_config)
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
-        self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
+        self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)
         connector_config = payload_transfer_manager.config.connector_config or {}
         if connector_config.get("type") == "SharedMemoryConnector" and self.is_data_transfer_rank():
             connector = payload_transfer_manager.connector
@@ -1445,6 +1445,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             # Preserve request errors before the worker RPC serializes them.
             return DiffusionOutput.from_exception(exc)
         finally:
+            self._release_connector_requests([req.request_id])
             if installed_request:
                 self.remove_diffusion_kv_requests([req.request_id])
 
@@ -1548,6 +1549,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         except OmniClientError as exc:
             return self._runner_output_from_outputs(reqs, [DiffusionOutput.from_exception(exc) for _ in reqs])
         finally:
+            self._release_connector_requests([req.request_id for req in reqs])
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
 
@@ -1564,6 +1566,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if callable(release):
             release(state)
 
+    def _release_connector_requests(self, request_ids: Sequence[str]) -> None:
+        manager = getattr(self, "kv_transfer_manager", None)
+        if manager is None:
+            manager = getattr(self, "_kv_transfer_manager", None)
+        if request_ids and owns_native_kv(manager):
+            manager.abort_requests(list(request_ids))
+
     def release_step_requests(self, request_ids: Sequence[str]) -> None:
         """Drop request-owned state after execution/output preparation has returned.
 
@@ -1571,9 +1580,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         ``extra``. Invalidate it when its composition contains a retired request;
         surviving requests retain their own state and are repacked on the next step.
         """
-        manager = getattr(self, "kv_transfer_manager", None)
-        if request_ids and owns_native_kv(manager):
-            manager.abort_requests(list(request_ids))
+        self._release_connector_requests(request_ids)
         for request_id in request_ids:
             state = self.state_cache.pop(request_id, None)
             if state is not None:

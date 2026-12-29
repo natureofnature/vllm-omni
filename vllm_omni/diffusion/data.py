@@ -2437,6 +2437,8 @@ class DiffusionOutput:
     num_cached_steps: int | None = None
     execution_facts: dict[str, Any] | None = None
     execution_runtime: dict[str, Any] | None = None
+    # Internal native control record. It never enters the model payload.
+    stage_payload_receipt: bytes | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)

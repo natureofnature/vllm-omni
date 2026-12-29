@@ -10,6 +10,13 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.distributed.omni_connectors.native_kv import (
+    KVTransfer,
+    NativeStageTransfer,
+    native_kv_requested,
+    open_native_stage,
+    owns_native_kv,
+)
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 logger = init_logger(__name__)
@@ -31,6 +38,36 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
 
     od_config: OmniDiffusionConfig
     device: torch.device
+    _native_stage_transfer: NativeStageTransfer | None = None
+
+    def init_omni_connectors(
+        self,
+        model_config: Any,
+        kv_transfer_manager: KVTransfer | None = None,
+        *,
+        synchronous: bool = False,
+    ) -> None:
+        if owns_native_kv(kv_transfer_manager):
+            try:
+                if not synchronous:
+                    raise ValueError("native diffusion stage transfer requires synchronous model calls")
+                self._native_stage_transfer = open_native_stage(kv_transfer_manager, model_config)
+            except BaseException:
+                kv_transfer_manager.close()
+                raise
+            # The external diffusion KV pipeline can set kv_transfer_manager
+            # to None. This separate payload owner lives until worker shutdown.
+            self._kv_transfer_manager = kv_transfer_manager
+            self._synchronous_payload_transport = True
+            return
+        if synchronous and native_kv_requested():
+            raise RuntimeError("rust_full requires a native diffusion stage owner")
+        super().init_omni_connectors(model_config, kv_transfer_manager, synchronous=synchronous)
+
+    def is_data_transfer_rank(self) -> bool:
+        if self._native_stage_transfer is not None:
+            return self._native_stage_transfer.leader
+        return super().is_data_transfer_rank()
 
     @property
     def _target_device(self) -> torch.device | None:
@@ -65,6 +102,9 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         return tuple(groups)
 
     def _maybe_recv_stage_payload(self, req: OmniDiffusionRequest) -> None:
+        if self._native_stage_transfer is not None:
+            self._native_stage_transfer.receive(req, self._target_device or self.device)
+            return
         if OmniDiffusionRequest.is_dummy_run_request_id(req.request_id):
             return
         prompt = getattr(req, "prompt", None)
@@ -111,6 +151,9 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         Pipelines must gather sharded outputs before calling this adapter.
         Every rank publishes the same handle and drops only transferred keys.
         """
+        if self._native_stage_transfer is not None:
+            self._native_stage_transfer.send(reqs, outputs)
+            return
         if all(OmniDiffusionRequest.is_dummy_run_request_id(req.request_id) for req in reqs):
             return
         payload_keys = tuple(getattr(self.od_config, "stage_output_payload_keys", ()) or ())

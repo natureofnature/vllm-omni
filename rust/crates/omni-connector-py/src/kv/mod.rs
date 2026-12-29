@@ -26,7 +26,9 @@ fn shape(item: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("KV_TRANSFER_API_VERSION", 1)?;
+    module.add("STAGE_TRANSFER_API_VERSION", 1)?;
     module.add_class::<KVPlan>()?;
+    module.add_class::<session::StageTransfer>()?;
     module.add_class::<session::KVTransfer>()
 }
 

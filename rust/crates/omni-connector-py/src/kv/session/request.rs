@@ -366,6 +366,7 @@ impl Session {
             return Ok(false);
         }
         let py = req.py();
+        let _turn = distributed.then(|| self.collective(py));
         let identity = id(req);
         let request = identity
             .as_ref()

@@ -13,7 +13,7 @@ pub(super) struct Group {
 }
 
 impl Group {
-    fn read(raw: &Bound<'_, PyDict>, name: &str) -> PyResult<Self> {
+    pub(super) fn read(raw: &Bound<'_, PyDict>, name: &str) -> PyResult<Self> {
         let Some(group) = raw.get_item(name)?.filter(|g| !g.is_none()) else {
             return Ok(Self {
                 size: 1,
@@ -41,7 +41,7 @@ impl Group {
 
     /// Never include another DP replica in TP agreement. After a claim,
     /// asymmetric success is terminal for every member, including misses.
-    fn agree(&self, py: Python<'_>, signature: &Signature) -> PyResult<bool> {
+    pub(super) fn agree(&self, py: Python<'_>, signature: &Signature) -> PyResult<bool> {
         if self.size <= 1 {
             return Ok(signature.1 >= 0);
         }
@@ -65,9 +65,9 @@ impl Group {
 
 pub(super) struct Groups {
     pub tp: Group,
-    world: Group,
-    cfg: Group,
-    sp: Group,
+    pub world: Group,
+    pub cfg: Group,
+    pub sp: Group,
 }
 
 type ResultBatch<'py> = PyResult<Option<Batch<'py>>>;
@@ -436,5 +436,28 @@ impl Groups {
                 false
             }
         })
+    }
+}
+
+/// KV and diffusion share coordinators. The model thread enters one
+/// synchronous operation at a time. A background KV job never enters.
+/// Keep only a reservation across Python calls, never a mutex guard.
+pub(super) struct Turn<'a>(&'a Session);
+
+impl Session {
+    pub(super) fn collective(&self, py: Python<'_>) -> Turn<'_> {
+        py.detach(|| {
+            let guard = self.state.lock().unwrap();
+            let mut state = self.changed.wait_while(guard, |s| s.collective).unwrap();
+            state.collective = true;
+        });
+        Turn(self)
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().collective = false;
+        self.0.changed.notify_all();
     }
 }

@@ -39,6 +39,7 @@ impl Session {
     pub(super) fn abort(&self, ids: &HashSet<String>) {
         let stale = {
             let mut s = self.state.lock().unwrap();
+            s.stage.abort(ids);
             s.failed_sends
                 .retain(|_, local| local.as_ref().is_none_or(|id| !ids.contains(id)));
             for id in ids {

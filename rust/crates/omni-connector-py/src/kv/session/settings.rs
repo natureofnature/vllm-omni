@@ -25,7 +25,7 @@ pub(super) fn bagel(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
     Ok(true)
 }
 
-fn flag(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {
+pub(super) fn flag(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {
     dict.get_item(key)?.map_or(Ok(false), |v| v.extract())
 }
 

@@ -20,6 +20,9 @@ mod prefetch;
 mod request;
 mod send;
 mod settings;
+mod stage;
+
+pub(super) use stage::StageTransfer;
 
 use collective::Groups;
 use lease::Flight;
@@ -76,6 +79,8 @@ fn attr<'py>(object: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'p
 
 #[derive(Default)]
 struct State {
+    stage: stage::Ownership,
+    collective: bool,
     closed: bool,
     stopped: bool,
     active: HashSet<String>,
@@ -131,6 +136,15 @@ pub(super) struct KVTransfer(Arc<Session>);
 
 #[pymethods]
 impl KVTransfer {
+    /// Payload-only followers use the leader's broadcast. In particular
+    /// they must not try to bind the leader's publication port.
+    #[staticmethod]
+    fn needs_endpoint(config: &Bound<'_, PyDict>, groups: &Bound<'_, PyDict>) -> PyResult<bool> {
+        Ok(settings::flag(config, "need_send_cache")?
+            || settings::flag(config, "need_recv_cache")?
+            || collective::Group::read(groups, "world")?.rank == 0)
+    }
+
     #[new]
     #[pyo3(signature=(config, connector, groups, collector=None))]
     fn new(
@@ -147,7 +161,9 @@ impl KVTransfer {
             groups.tp.rank,
             groups.tp.size,
         )?;
-        if cfg.connector.is_some() != connector.is_some() {
+        if cfg.connector.is_some() != connector.is_some()
+            && (connector.is_some() || cfg.send || cfg.recv || groups.world.rank == 0)
+        {
             return Err(invalid("KV connector and endpoint configuration disagree"));
         }
         if cfg.send || cfg.recv {
@@ -160,7 +176,7 @@ impl KVTransfer {
             }
         }
         if let Some(endpoint) = &connector {
-            if endpoint.get().supports_raw_data() {
+            if (cfg.send || cfg.recv) && endpoint.get().supports_raw_data() {
                 return Err(invalid("raw KV endpoint requires device leases"));
             }
         }
@@ -176,6 +192,14 @@ impl KVTransfer {
     #[getter]
     fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.cfg.snapshot(py)
+    }
+
+    fn stage_transfer(
+        &self,
+        config: &Bound<'_, PyAny>,
+        groups: &Bound<'_, PyDict>,
+    ) -> PyResult<StageTransfer> {
+        StageTransfer::open(self.0.clone(), config, groups)
     }
 
     #[getter]

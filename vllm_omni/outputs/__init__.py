@@ -161,6 +161,7 @@ _OMNI_CONTENT_ATTRS = (
     "trajectory_decoded",
     "_multimodal_output",
     "_custom_output",
+    "stage_payload_receipt",
 )
 
 
@@ -228,6 +229,7 @@ class OmniRequestOutput(RequestOutput):
     trajectory_decoded: list | None = None
     _multimodal_output: dict[str, Any] = field(default_factory=dict)
     _custom_output: dict[str, Any] = field(default_factory=dict)
+    stage_payload_receipt: bytes | None = field(default=None, repr=False, compare=False, kw_only=True)
 
     # profiling data
     stage_durations: dict[str, float] = field(default_factory=dict)

@@ -4286,7 +4286,13 @@ class OrchestratorBase:
     ) -> DiffusionSubmitKwargs:
         source_stage_ids = list(next_metadata.engine_input_source or [source_stage_id])
         if req_state.native_kv_transfer_id is None:
-            return {"kv_sender_info": self._build_kv_sender_info(source_stage_ids, request_id=request_id)}
+            submit: DiffusionSubmitKwargs = {
+                "kv_sender_info": self._build_kv_sender_info(source_stage_ids, request_id=request_id)
+            }
+            receipt = getattr(output, "stage_payload_receipt", None)
+            if isinstance(receipt, bytes):
+                submit["stage_payload_receipt"] = receipt
+            return submit
         if output is None:
             raise NativeKVHandoffError("Native KV handoff requires one completed AR source")
         from vllm_omni.diffusion.diffusion_kv.kv_connector import (

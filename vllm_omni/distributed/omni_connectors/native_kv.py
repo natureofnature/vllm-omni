@@ -81,7 +81,20 @@ def native_kv_requested() -> bool:
     return os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
 
 
+class NativeStageTransfer(Protocol):
+    @property
+    def leader(self) -> bool: ...
+
+    def receive(self, request: Any, device: Any = None, *, retry_seconds: float = 2.0) -> None: ...
+
+    def send(self, requests: list[Any], outputs: list[Any]) -> None: ...
+
+    def stats(self) -> dict[str, Any]: ...
+
+
 class NativeKVTransfer(KVTransfer, Protocol):
+    def stage_transfer(self, config: Any, groups: dict[str, Any]) -> NativeStageTransfer: ...
+
     def send_outcomes(
         self,
         finished_reqs: dict[str, dict[str, Any]],
@@ -98,6 +111,33 @@ class NativeKVTransfer(KVTransfer, Protocol):
 def owns_native_kv(manager: object) -> TypeGuard[NativeKVTransfer]:
     """Use the selected session's ABI until teardown, including during shutdown."""
     return type(manager) is getattr(sys.modules.get("_omni_shm"), "KVTransfer", None)
+
+
+def open_native_stage(manager: NativeKVTransfer, config: Any) -> NativeStageTransfer:
+    """Supply coordinator handles to the existing KV owner once at startup."""
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_dp_group,
+        get_fs_group,
+        get_hsdp_replicate_group,
+        get_pp_group,
+    )
+
+    if getattr(sys.modules.get("_omni_shm"), "STAGE_TRANSFER_API_VERSION", None) != 1:
+        raise RuntimeError("rust_full requires native stage transfer API version 1")
+    groups = {}
+    for name, lookup in (
+        ("dp", get_dp_group),
+        ("pp", get_pp_group),
+        ("fs", get_fs_group),
+        ("replicate", get_hsdp_replicate_group),
+    ):
+        try:
+            groups[name] = lookup()
+        except AssertionError:
+            # Rust validates the configured dimensions against the complete
+            # world. Uninitialized optional size-one groups need no handles.
+            pass
+    return manager.stage_transfer(config, groups)
 
 
 def _groups() -> dict[str, Any]:
@@ -138,7 +178,7 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
         raise RuntimeError("rust_full requires native KV transfer API version 1")
     groups = _groups() if connector is not None else {}
     endpoint = None
-    if connector is not None:
+    if connector is not None and module.KVTransfer.needs_endpoint(cfg, groups):
         extra = {k: v for k, v in connector.items() if k != "type"}
         if cfg.get("stage_id") is not None and extra.get("stage_id") is None:
             extra["stage_id"] = cfg["stage_id"]

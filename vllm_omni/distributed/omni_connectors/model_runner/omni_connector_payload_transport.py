@@ -343,6 +343,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 return self._kv_transfer_manager.connector
             return self._omni_connector
         except Exception as exc:
+            if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+                raise
             logger.warning("Stage payload connector unavailable: %s", exc)
             return None
 

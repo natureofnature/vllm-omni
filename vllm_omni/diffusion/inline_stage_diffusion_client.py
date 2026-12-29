@@ -115,6 +115,7 @@ class InlineStageDiffusionClient(StageClientBase):
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> None:
         # Each request mutates its sampling state while it is normalized and
         # executed. Callers commonly reuse one params object for concurrent
@@ -133,6 +134,7 @@ class InlineStageDiffusionClient(StageClientBase):
             kv_sender_info,
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
+            stage_payload_receipt=stage_payload_receipt,
         )
         try:
             task = asyncio.create_task(dispatch)
@@ -158,18 +160,20 @@ class InlineStageDiffusionClient(StageClientBase):
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
+        stage_payload_receipt: bytes | None = None,
     ) -> None:
         task = asyncio.current_task()
         assert task is not None
         self._started_tasks.add(task)
         try:
-            request = OmniDiffusionRequest(
+            request = OmniDiffusionRequest._from_stage_message(
                 prompt=prompt,
                 sampling_params=sampling_params,
                 request_id=request_id,
                 kv_sender_info=kv_sender_info,
                 kv_transfer_params=kv_transfer_params,
                 payload_sender_info=payload_sender_info,
+                stage_payload_receipt=stage_payload_receipt,
             )
 
             if self.od_config.streaming_output:

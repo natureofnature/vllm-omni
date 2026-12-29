@@ -679,6 +679,21 @@ class DiffusionEngine:
         output: DiffusionOutput,
     ) -> list[OmniRequestOutput]:
         """Convert a DiffusionOutput to a list of OmniRequestOutput."""
+        results = self._format_output(request, output)
+        if output.stage_payload_receipt is not None:
+            # One model request owns exactly one stage publication, even
+            # when it also produced media or an ordinary tensor output.
+            if output.request_started or len(results) != 1:
+                raise RuntimeError("A stage payload receipt requires one diffusion result")
+            results[0].custom_output = output.custom_output
+            results[0].stage_payload_receipt = output.stage_payload_receipt
+        return results
+
+    def _format_output(
+        self,
+        request: OmniDiffusionRequest,
+        output: DiffusionOutput,
+    ) -> list[OmniRequestOutput]:
         if output.aborted:
             raise DiffusionRequestAbortedError(output.abort_message or "Diffusion request aborted.")
         if output.error:
