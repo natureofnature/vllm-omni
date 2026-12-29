@@ -31,6 +31,40 @@ pub trait PendingClaim: Send + 'static {
     fn abandon(&mut self);
 }
 
+/// A driver may have spent time preparing descriptors since its request
+/// was dequeued. Consult the runtime directly at final READ submission,
+/// even if the receive worker has not yet called PendingClaim::abandon.
+#[cfg(feature = "control-zmq")]
+pub struct ReceivePermit {
+    owner: Weak<Shared>,
+    op: Id,
+}
+
+#[cfg(feature = "control-zmq")]
+impl super::Shutdown {
+    pub fn receive_permit(&self, op: Id) -> ReceivePermit {
+        ReceivePermit {
+            owner: self.0.clone(),
+            op,
+        }
+    }
+}
+
+#[cfg(feature = "control-zmq")]
+impl ReceivePermit {
+    pub fn withdrawn(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return true;
+        };
+        let state = owner.lock();
+        state.stopped
+            || state.closing
+            || !state.receives.iter().any(|r| {
+                r.req.op == self.op && r.running && r.outcome.is_none() && now() < r.req.deadline
+            })
+    }
+}
+
 /// A single dispatch of a deferred SDK write. Only the synchronous sender
 /// selects FIFO heads, so the operation can remain Ready while its permit
 /// is reserved. The control mutex orders grant, revocation and timeout.
@@ -72,6 +106,24 @@ impl SendPermit {
             .and_then(|send| send.decision.start(time));
         self.grant.set(attempt).expect("permit already resolved");
         attempt.map(|_| ()).ok_or(Error::Expired)
+    }
+
+    /// A multi-step producer rechecks the original grant at the point
+    /// it makes a registered buffer visible. No second attempt is granted.
+    #[cfg(feature = "control-zmq")]
+    pub fn publishable(&self) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        let state = owner.lock();
+        self.grant.get().is_some_and(Option::is_some)
+            && !self.returned.load(Ordering::Acquire)
+            && !state.closing
+            && !state.stopped
+            && now() < self.deadline
+            && state.sends.iter().any(|send| {
+                send.req.op == self.op && send.outcome.is_none() && !send.decision.is_withdrawn()
+            })
     }
 
     /// Notify after storing the SDK result. The shared condvar also

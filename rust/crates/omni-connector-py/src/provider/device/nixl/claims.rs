@@ -10,6 +10,7 @@ use super::config::Config;
 use super::regions::field;
 use crate::codec;
 use omni_connector_runtime::control::{Channel, Discovery, Query, ACK, NOT_FOUND};
+use omni_connector_runtime::transport::ReceivePermit;
 use pyo3::exceptions::{PyBlockingIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -60,21 +61,31 @@ struct Table {
 }
 
 pub(super) struct Claims {
-    channel: Channel,
+    pub channel: Channel,
+    pub handshake: Option<Arc<super::ordered::Handshake>>,
     config: Config,
     table: Mutex<Table>,
     cv: Condvar,
 }
 
 pub(super) struct Claim {
+    handshake: Option<Arc<super::ordered::Handshake>>,
+    // One cancellation token follows this exact logical claim into
+    // the SDK driver, never a later reader of the same physical key.
+    permit: Option<ReceivePermit>,
     claims: Arc<Claims>,
     request: Option<Request>,
 }
 
 impl Claims {
-    pub fn new(channel: Channel, config: Config) -> Arc<Self> {
+    pub fn new(
+        channel: Channel,
+        config: Config,
+        handshake: Option<Arc<super::ordered::Handshake>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             channel,
+            handshake,
             config,
             table: Mutex::default(),
             cv: Condvar::new(),
@@ -93,13 +104,30 @@ impl Claims {
         self.table().agents.counts()
     }
 
-    pub fn open(self: &Arc<Self>, key: &str, peer: Option<Peer>) -> PyResult<Claim> {
+    pub fn open(
+        self: &Arc<Self>,
+        key: &str,
+        peer: Option<Peer>,
+        permit: Option<ReceivePermit>,
+        handshake: Option<Arc<super::ordered::Handshake>>,
+    ) -> PyResult<Claim> {
         let mut table = self.table();
         if table.closing {
             return Err(PyRuntimeError::new_err("NIXL endpoint closed"));
         }
         let request = if let Some(slot) = table.slots.get_mut(key) {
-            if slot.cancelled
+            if permit.is_some()
+                && !slot
+                    .idle
+                    .as_ref()
+                    .is_some_and(|r| r.phase == Phase::InFlight)
+            {
+                // A prior owner can be waiting for its terminal ACK. This
+                // credit has not sent a GET and may wait for that repair.
+                return Err(PyBlockingIOError::new_err("NIXL key is busy before claim"));
+            }
+            if handshake.is_some()
+                || slot.cancelled
                 || !slot
                     .idle
                     .as_ref()
@@ -122,6 +150,15 @@ impl Claims {
             retry
         } else {
             if table.slots.len() >= self.config.max_entries {
+                if permit.is_some()
+                    && table.slots.values().all(|slot| {
+                        slot.idle
+                            .as_ref()
+                            .is_some_and(|r| r.phase == Phase::InFlight)
+                    })
+                {
+                    return Err(PyRuntimeError::new_err("NIXL claim slots quarantined"));
+                }
                 return Err(PyBlockingIOError::new_err(
                     "NIXL receive capacity exhausted before claim",
                 ));
@@ -138,6 +175,8 @@ impl Claims {
             }
         };
         Ok(Claim {
+            handshake,
+            permit,
             claims: self.clone(),
             request: Some(request),
         })
@@ -256,6 +295,8 @@ impl Claims {
                             .address
                             .clone();
                         let mut claim = Claim {
+                            handshake: None,
+                            permit: None,
                             claims: claims.clone(),
                             request: Some(request),
                         };
@@ -351,6 +392,10 @@ impl Drop for Claim {
 }
 
 impl Claim {
+    pub fn issued(&self) -> bool {
+        self.current().phase != Phase::Clear
+    }
+
     fn current(&self) -> &Request {
         self.request.as_ref().expect("live request")
     }
@@ -360,11 +405,13 @@ impl Claim {
     }
 
     pub fn cancelled(&self) -> bool {
-        self.claims
-            .table()
-            .slots
-            .get(&self.current().query.key)
-            .is_none_or(|s| s.cancelled)
+        self.permit.as_ref().is_some_and(ReceivePermit::withdrawn)
+            || self
+                .claims
+                .table()
+                .slots
+                .get(&self.current().query.key)
+                .is_none_or(|s| s.cancelled)
     }
 
     pub fn discover(
@@ -383,11 +430,22 @@ impl Claim {
         let (host, port) = &self.current().peer.as_ref().expect("managed probe").address;
         let channel = &self.claims.channel;
         let query = |data: Vec<u8>| py.detach(|| channel.request(host, *port, &data, deadline));
-        let Ok(answer) = query(Discovery::sized_request(key)?) else {
+        let handshake = self.handshake.as_ref();
+        let probe = match handshake {
+            Some(version) => version.request(key),
+            None => Discovery::sized_request(key)?,
+        };
+        let Ok(answer) = query(probe) else {
             return Ok(false);
         };
-        let (mut result, bytes) = Discovery::decode_sized(&answer)?;
-        if result == Discovery::Legacy && self.current().query.generation.is_none() {
+        let (mut result, bytes) = match handshake {
+            Some(version) => version.decode(&answer)?,
+            None => Discovery::decode_sized(&answer)?,
+        };
+        if handshake.is_none()
+            && result == Discovery::Legacy
+            && self.current().query.generation.is_none()
+        {
             // Do not cache capabilities across REQ sockets. A process may
             // restart with a different implementation at the same address.
             let Ok(legacy) = query(Discovery::request(key)?) else {
@@ -410,6 +468,11 @@ impl Claim {
                 *size = bytes;
             }
             Discovery::Absent => return Ok(false),
+            Discovery::Legacy if self.handshake.is_some() => {
+                return Err(PyValueError::new_err(
+                    "ordered NIXL requires generation discovery",
+                ));
+            }
             Discovery::Legacy => {}
         }
         Ok(true)
@@ -441,7 +504,13 @@ impl Claim {
             .map(|peer| peer.address.clone());
         let key = &self.current().query.key;
         let shared = &self.claims;
+        let permit = &self.permit;
         let result = py.detach(|| {
+            // Consult the runtime before locking the admission table.
+            // Ordered grants never wait here and fetch rechecks before GET.
+            if permit.as_ref().is_some_and(ReceivePermit::withdrawn) {
+                return Ok(None);
+            }
             let mut table = shared.table();
             table.agents.queue(key.clone(), peer, size);
             let result = loop {
@@ -450,6 +519,9 @@ impl Claim {
                     break Ok(None);
                 }
                 match table.agents.grant(key, &shared.config, pool) {
+                    // Ordered work returns contention to the fair runtime
+                    // scan. Never park the one inbound host on this CV.
+                    Ok(None) if permit.is_some() => break Ok(None),
                     Ok(None) => {
                         table = shared
                             .cv
@@ -465,9 +537,18 @@ impl Claim {
             result
         });
         let Some((id, budget)) = result.map_err(|()| {
-            PyBlockingIOError::new_err("NIXL receiver capacity exhausted before claim")
+            if permit.is_some() {
+                PyRuntimeError::new_err("NIXL receiver capacity quarantined before claim")
+            } else {
+                PyBlockingIOError::new_err("NIXL receiver capacity exhausted before claim")
+            }
         })?
         else {
+            if permit.is_some() && !self.cancelled() && Instant::now() < end {
+                return Err(PyBlockingIOError::new_err(
+                    "NIXL capacity busy before claim",
+                ));
+            }
             return Ok(false);
         };
         self.active().budget = Some(budget);
@@ -535,8 +616,21 @@ impl Claim {
     }
 
     pub fn fetch(&mut self, py: Python<'_>, end: Instant) -> PyResult<Option<Py<PyDict>>> {
-        let deadline = end.min(Instant::now() + self.claims.config.query);
+        // Ordered discovery proved the generation exists. A lost reply
+        // to the following GET is not another miss. Return the claim by
+        // its exact generation and ID without retrying the destructive GET.
+        let ordered = self.handshake.is_some();
+        let budget = if ordered {
+            self.claims.config.handshake
+        } else {
+            self.claims.config.query
+        };
+        let deadline = end.min(Instant::now() + budget);
         let Some(answer) = py.detach(|| self.get_reply(deadline, false))? else {
+            if ordered && self.current().phase == Phase::Retry {
+                self.active().phase = Phase::Release;
+                return Err(PyRuntimeError::new_err("ordered NIXL claim reply lost"));
+            }
             return Ok(None);
         };
         let metadata = codec::decode_metadata(py, &answer)?;

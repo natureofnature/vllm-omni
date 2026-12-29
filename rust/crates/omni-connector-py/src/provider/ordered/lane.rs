@@ -5,14 +5,18 @@
 //! tickets here. No vendor or interpreter work runs under the lane lock.
 
 use super::lock;
+#[cfg(feature = "control-zmq")]
+use crate::provider::device::nixl::{Frame, Nixl};
 use omni_connector_runtime::transport::{
     monotonic, Claim, Error, PendingClaim, SendPermit, Transport,
 };
 use omni_connector_runtime::{Request, SendBytes};
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Relaxed, Release},
+};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -29,11 +33,21 @@ pub(super) struct Ticket {
     pub deadline: Duration,
     pub data: RequestData,
     withdrawn: AtomicBool,
+    #[cfg(feature = "control-zmq")]
+    pub op: omni_connector_runtime::Id,
+    #[cfg(feature = "control-zmq")]
+    pub frame: Mutex<Option<Frame>>,
+    completed: AtomicBool,
     result: Mutex<Option<ResultBytes>>,
 }
 
 impl Ticket {
-    fn complete(&self, result: ResultBytes) {
+    pub fn complete(&self, result: ResultBytes) {
+        // A byte publication records delivery at visibility, before
+        // SDK housekeeping. Physical slot retirement follows separately.
+        if self.completed.swap(true, Relaxed) {
+            return;
+        }
         *lock(&self.result) = Some(result);
         if let RequestData::Put(_, permit) = &self.data {
             permit.returned();
@@ -58,6 +72,8 @@ struct State {
 }
 
 pub(super) struct Lane {
+    #[cfg(feature = "control-zmq")]
+    pub device: std::sync::OnceLock<Arc<Nixl>>,
     capacity: usize,
     state: Mutex<State>,
     changed: Condvar,
@@ -72,6 +88,8 @@ pub(super) enum Next {
 impl Lane {
     pub fn new(capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "control-zmq")]
+            device: std::sync::OnceLock::new(),
             capacity,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -225,7 +243,7 @@ impl Lane {
     fn abandon(&self, ticket: &Arc<Ticket>) {
         let removed = {
             let mut state = lock(&self.state);
-            ticket.withdrawn.store(true, Relaxed);
+            ticket.withdrawn.store(true, Release);
             state.abandoned += 1;
             let index = state.queue.iter().position(|t| Arc::ptr_eq(t, ticket));
             index.and_then(|i| state.queue.remove(i))
@@ -250,6 +268,10 @@ impl Lane {
             std::mem::take(&mut state.queue)
         };
         self.changed.notify_all();
+        #[cfg(feature = "control-zmq")]
+        if let Some(client) = self.device.get() {
+            client.stop();
+        }
         for ticket in queued {
             ticket.complete(Err(Error::Permanent(io::Error::other(
                 failure
@@ -270,29 +292,36 @@ pub(super) struct Adapter {
     pub source: u32,
     pub target: u32,
     pub sending: bool,
-    pub separator: char,
+    pub name: String,
     pub scope: String,
 }
 
 impl Adapter {
     fn ticket(&self, req: &Request, data: RequestData) -> Result<Arc<Ticket>, Error> {
-        // Store reads are non-destructive. Namespace by deployment and
-        // physical edge, and keep vendor keys bounded and ASCII-only.
-        let mut hash = Sha256::new();
-        hash.update((self.scope.len() as u64).to_le_bytes());
-        hash.update(self.scope.as_bytes());
-        hash.update(req.key.as_bytes());
-        let key = format!(
-            "omni_{:x}{}{}_{}",
-            hash.finalize(),
-            self.separator,
+        let key = crate::provider::physical_key(
+            &self.name,
+            &self.scope,
+            &req.key,
             self.source,
-            self.target
-        );
+            self.target,
+        )
+        .map_err(|message| Error::Permanent(io::Error::other(message)))?;
+        #[cfg(feature = "control-zmq")]
+        let frame = match (&data, self.lane.device.get()) {
+            (RequestData::Put(bytes, _), Some(device)) => {
+                Some(device.reserve_frame(&key, bytes.as_ref().len(), &req.stream, req.op.0)?)
+            }
+            _ => None,
+        };
         let ticket = Arc::new(Ticket {
             key,
             data,
             withdrawn: AtomicBool::default(),
+            #[cfg(feature = "control-zmq")]
+            op: req.op,
+            #[cfg(feature = "control-zmq")]
+            frame: Mutex::new(frame),
+            completed: AtomicBool::default(),
             deadline: req.deadline,
             result: Mutex::default(),
         });
@@ -366,7 +395,12 @@ impl Transport for Adapter {
         })))
     }
 
-    fn cleanup_generation(&self, _: &str, _: u64) -> io::Result<usize> {
+    fn cleanup_generation(&self, stream: &str, generation: u64) -> io::Result<usize> {
+        #[cfg(feature = "control-zmq")]
+        if let Some(device) = self.lane.device.get() {
+            return Ok(device.retire_stream(stream, generation));
+        }
+        let _ = (stream, generation);
         // Both services manage retention. A runtime generation never
         // deletes a visible item out from under its downstream reader.
         Ok(0)

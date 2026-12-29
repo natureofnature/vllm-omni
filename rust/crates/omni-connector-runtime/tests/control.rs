@@ -46,6 +46,85 @@ fn reader(charge: &Charge) -> Query {
 }
 
 #[test]
+fn ordered_book_budget_is_retryable_until_charge_retires() {
+    let table = Book::new(Limits {
+        bytes: 64,
+        entries: 1,
+    });
+    let first = table.reserve_for("k", 16, Some(("old".into(), 1))).unwrap();
+    // Model a pool slot already available while a book reference is
+    // still live, e.g. a retiring publication retained by its driver.
+    let error = table
+        .reserve_for("other", 16, Some(("new".into(), 2)))
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    drop(first);
+    let mut next = table
+        .reserve_for("other", 16, Some(("new".into(), 2)))
+        .unwrap();
+    commit(&table, &mut next).unwrap();
+    assert_eq!(table.cleanup_generation("new", 2), 1);
+}
+#[test]
+fn ordered_cleanup_is_exact_and_preserves_active_claims() {
+    let table = book();
+    let mut first = table
+        .reserve_for("k", 16, Some(("stream".into(), 7)))
+        .unwrap();
+    commit(&table, &mut first).unwrap();
+    assert_eq!(
+        table
+            .reserve_for("k", 16, Some(("stream".into(), 8)))
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::Other
+    );
+    assert_eq!(table.cleanup_generation("stream", 7), 1);
+    let mut next = table
+        .reserve_for("k", 16, Some(("stream".into(), 8)))
+        .unwrap();
+    assert_eq!(table.cleanup_generation("stream", 7), 0);
+    assert_eq!(table.take_retired(), vec![first.generation()]);
+    drop(first);
+    commit(&table, &mut next).unwrap();
+    assert_eq!(table.cleanup_generation("stream", 7), 0);
+    assert_eq!(table.cleanup_generation("other", 8), 0);
+    let claim = reader(&next);
+    assert_ne!(table.respond(&claim.encode(false).unwrap()), NOT_FOUND);
+    assert_eq!(table.cleanup_generation("stream", 8), 0);
+    assert!(table.take_retired().is_empty());
+    assert_eq!(
+        table.respond(&reader(&next).encode(false).unwrap()),
+        NOT_FOUND
+    );
+    assert_eq!(table.respond(&claim.encode(true).unwrap()), ACK);
+    assert_eq!(table.take_retired(), vec![next.generation()]);
+    let mut pending = table
+        .reserve_for("other", 16, Some(("stream".into(), 9)))
+        .unwrap();
+    assert_eq!(
+        table
+            .reserve_for("other", 16, Some(("stream".into(), 10)))
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        table
+            .reserve_for("too-big", 33, Some(("stream".into(), 11)))
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(table.cleanup_generation("stream", 9), 0);
+    assert!(commit(&table, &mut pending).is_err());
+}
+
+#[test]
 fn discovery_discloses_no_addresses_and_does_not_grow_legacy_history() {
     let table = book();
     let probe = Discovery::request("k").unwrap();

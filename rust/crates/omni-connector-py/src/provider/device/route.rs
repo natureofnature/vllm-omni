@@ -25,7 +25,7 @@ fn integer(value: &Bound<'_, PyAny>) -> PyResult<u32> {
     ))
 }
 
-fn base(extra: &Bound<'_, PyDict>) -> PyResult<u32> {
+pub(in crate::provider) fn base(extra: &Bound<'_, PyDict>) -> PyResult<u32> {
     let Some(port) = extra.get_item("zmq_port")? else {
         return Ok(50051);
     };

@@ -77,8 +77,8 @@ struct Handle {
 
 struct Registered {
     sdk: Py<PyAny>,
-    buffers: Buffers,
     charge: Option<Charge>,
+    buffers: Buffers,
     registrations: Vec<Py<PyAny>>,
     lists: Vec<Py<PyAny>>,
     handles: Vec<Handle>,

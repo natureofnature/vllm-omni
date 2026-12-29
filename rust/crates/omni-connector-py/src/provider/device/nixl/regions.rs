@@ -34,8 +34,8 @@ impl Group {
 }
 
 pub(super) struct Outgoing {
-    pub buffers: Buffers,
     pub charge: Charge,
+    pub buffers: Buffers,
     pub metadata: Py<PyDict>,
     pub groups: Vec<Group>,
 }
@@ -174,23 +174,41 @@ fn checked_size(shape: &[usize], dtype: &str) -> PyResult<usize> {
     Ok(if shape.contains(&0) { 0 } else { n })
 }
 
+pub(super) enum Source<'a, 'py> {
+    Direct(&'a Bound<'py, PyAny>),
+    Frame(&'a [u8], super::Frame),
+}
+
 pub(super) fn outgoing(
     py: Python<'_>,
     config: &Config,
     pool: &Arc<Pool>,
     book: &Book,
     key: &str,
-    data: &Bound<'_, PyAny>,
+    data: Source<'_, '_>,
     bind: &(String, u16),
 ) -> PyResult<Outgoing> {
-    let (format, originals) = payload::split(py, data)?;
+    let ((format, originals), frame) = match data {
+        Source::Direct(data) => (payload::split(py, data)?, None),
+        Source::Frame(raw, frame) => {
+            if raw.len() != frame.charge.size() {
+                return Err(invalid());
+            }
+            (
+                (Format::Object, vec![payload::header(py, raw)?]),
+                Some(frame),
+            )
+        }
+    };
     let total = originals.iter().try_fold(0usize, |n, t| {
         n.checked_add(tensor_size(t.bind(py))?)
             .filter(|n| *n <= config.max_payload)
             .ok_or_else(invalid)
     })?;
-    let reservation = pool.reserve(total)?;
-    let charge = book.reserve(key, total)?;
+    let (reservation, charge) = match frame {
+        Some(frame) => (frame.reservation, frame.charge),
+        None => (pool.reserve(total)?, book.reserve(key, total)?),
+    };
     let mut tensors = Vec::with_capacity(originals.len());
     let mut groups: Vec<Group> = Vec::new();
     let py_specs = PyList::empty(py);

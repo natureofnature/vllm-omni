@@ -10,6 +10,7 @@ from .config import OmniTransferConfig
 
 SHM = "SharedMemoryConnector"
 STORES = frozenset({"MooncakeStoreConnector", "YuanrongConnector"})
+SDK_PROVIDERS = STORES | {"NixlConnector"}
 
 
 def project_stage_links(transfer: OmniTransferConfig | None, stage: int) -> dict[str, Any] | None:
@@ -26,7 +27,7 @@ def project_stage_links(transfer: OmniTransferConfig | None, stage: int) -> dict
         side = "outbound" if source == stage else "inbound"
         if side in links or target != source + 1:
             raise ValueError(f"Ambiguous or non-adjacent rust_full {side} edge at stage {stage}")
-        if spec.name != SHM and spec.name not in STORES:
+        if spec.name != SHM and spec.name not in SDK_PROVIDERS:
             raise ValueError(f"Unsupported rust_full provider {spec.name!r}")
         options = dict(spec.extra)
         if "runtime_links" in options:
@@ -68,6 +69,9 @@ def describe_links(native: Any, route: Any, stage: int, extra: dict[str, Any]) -
     links = extra["runtime_links"]
     if not isinstance(links, dict) or set(links) != {side for side, edge in expected.items() if edge is not None}:
         raise ValueError(f"rust_full provider directions do not match stage {stage}")
+    if any(isinstance(link, dict) and link.get("name") == "NixlConnector" for link in links.values()):
+        if getattr(native, "NATIVE_NIXL_ORDERED_API_VERSION", None) != 1:
+            raise ValueError("ordered NIXL requires control-zmq and native ordered API version 1")
     resolved = native.describe_runtime_links(stage, extra["wakeup_scope"], links)
     for side, binding in resolved.items():
         if (binding["source"], binding["target"]) != expected[side]:
@@ -98,7 +102,7 @@ def check_provider_report(expected: dict[str, Any], report: dict[str, Any], stag
             type(live.get(k)) is not type(v) or live[k] != v for k, v in identity.items()
         ):
             raise RuntimeError(f"Unexpected rust_full {side} provider at stage {stage}")
-        if identity["name"] in STORES and (
+        if identity["name"] in SDK_PROVIDERS and (
             live.get("failed") != 0
             or live.get("stopped") != 0
             or live.get("joined") != 0
@@ -106,3 +110,24 @@ def check_provider_report(expected: dict[str, Any], report: dict[str, Any], stag
             or not {"in_flight", "queued", "sdk_calls", "successes", "misses"}.issubset(live)
         ):
             raise RuntimeError(f"Unavailable rust_full {side} SDK host at stage {stage}")
+
+
+async def authorize_ordered_peers(pools: list[Any], providers: list[dict[str, Any]]) -> None:
+    """Pass the actual producer binding to its verified worker peer before serving."""
+    for source, links in enumerate(providers):
+        sender = links.get("outbound")
+        if not sender or sender["name"] != "NixlConnector":
+            continue
+        bound = sender.get("bound")
+        target = sender["target"]
+        if (
+            not isinstance(bound, dict)
+            or list(pools[source].live_replica_ids()) != [0]
+            or list(pools[target].live_replica_ids()) != [0]
+        ):
+            raise RuntimeError(f"Ordered NIXL edge {source}->{target} requires a bound replica zero")
+        confirmed = await pools[target].collective_rpc(
+            replica_id=0, method="authorize_omni_connector_peer", args=(bound,), timeout=15.0
+        )
+        if not isinstance(confirmed, list) or len(confirmed) != 1 or confirmed[0] is not True:
+            raise RuntimeError(f"Ordered NIXL peer handshake failed for {source}->{target}")

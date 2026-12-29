@@ -188,3 +188,79 @@ feature-enabled extension on the Python path. The suite uses real ZeroMQ,
 a CPU SDK double, both Python and Rust peers, fault injection and
 subprocess teardown. Verify the actual deployed SDK and device transport
 separately.
+
+
+## Ordered NIXL worker links
+
+Build the extension with `--features control-zmq` and check
+`NATIVE_NIXL_ORDERED_API_VERSION == 1`. The `rust_full` deployment selects
+`NixlConnector` per edge. Keep one worker replica at index zero and
+TP=PP=1. Define a nonzero `zmq_port` base on each edge. For example,
+the adjacent source stages 0 and 1 can share this declaration.
+
+```yaml
+name: NixlConnector
+extra:
+  implementation: rust
+  host: auto
+  zmq_port: 50091
+  backends: [UCX]
+```
+
+Each source listens on the request-forwarding base plus the source stage.
+In this example the two ports are 50091 and 50092. The corresponding KV
+bases would project to 50191 and 50192. Startup checks for overlapping
+ports across both links of an intermediate worker. The engine supplies
+one deployment scope for all stages.
+
+### Startup and peer identity
+
+The workers can start in either order. The engine collects the actual
+outbound binding from the producer and authorizes it on the receiving
+worker before admitting requests. A bounded, non-claiming control probe
+verifies the edge identity, protocol version and producer incarnation.
+The receiver pins the contact for the lifetime of the endpoint. Repeating
+the same authorization is safe. A conflicting contact or a restarted
+producer requires a new binding and a fresh endpoint.
+
+Use `host: auto` to advertise the actual worker-selected interface.
+For an explicit peer pair, `sender_zmq_port` must equal the projected
+forwarding port. Wildcards are invalid destinations. A successful probe
+is required even for a local address. Only engine startup can invoke
+the authorization methods. Metadata from a request cannot redirect a
+worker link. These checks assume a trusted cluster network.
+
+### Delivery and shutdown
+
+The Rust producer writes one encoded frame into a registered DRAM region.
+The destination copies the verified frame into independent bytes before
+ACK. The worker endpoint decodes the payload once. The registration
+protocol carries typed metadata separately. Device-native tensor delivery
+remains available on the direct KV path.
+
+A lane reserves the byte budget and slot before dispatch. The SDK driver
+takes the runtime grant before registration and rechecks the original
+deadline and cancellation state at publication. A failed frame fences
+later frames of that request. Other streams can continue after a
+definitive pre-publication failure. An uncertain publication quarantines
+the stage. An unanswered destructive GET enters exact-generation release
+without a second data claim. An outstanding READ retains the local and
+remote allocations until physical completion.
+
+The engine assigns a fresh stream UUID to each admission. Standalone
+callers that reuse a physical key must release and retire the old stream
+first. Retirement alone deliberately preserves a publication for its
+reader. A duplicate live ordered key is an error. After explicit cleanup
+seals a claimed publication, its successor waits for the exact DONE
+without spending retries or extending its original deadline.
+
+Each ordered direction has a registered dispatch host and a registered
+SDK driver. A separate direct KV endpoint owns its own registration
+budget and agent. Closing a worker waits within the caller's budget for
+both hosts to drain. A blocked or unconfirmed SDK operation can outlive
+the logical request and prevent a clean shutdown. Never reclaim those
+buffers by elapsed time alone.
+
+See `tests/distributed/omni_connectors/test_ordered_nixl.py` for the
+three-stage startup checks, deterministic cancellation races, lost
+responses, real control sockets and the copying SDK test double.

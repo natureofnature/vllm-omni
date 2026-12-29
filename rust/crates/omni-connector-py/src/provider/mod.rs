@@ -17,6 +17,7 @@ use omni_connector_shm::ShmBackend;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
+use sha2::{Digest, Sha256};
 pub(crate) use spec::resolve_native_spec;
 use spec::{Kind, Spec};
 use std::sync::{
@@ -28,9 +29,35 @@ use std::time::{Duration, Instant};
 pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
 pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 
+/// Name a frame on a validated ordered edge, including the handoff to
+/// non-worker consumers. SHM already namespaces keys by deployment.
+pub(crate) fn physical_key(
+    name: &str,
+    scope: &str,
+    wire: &str,
+    from: u32,
+    to: u32,
+) -> Result<String, &'static str> {
+    let separator = match name {
+        "SharedMemoryConnector" => return Ok(wire.to_owned()),
+        "YuanrongConnector" => ':',
+        "MooncakeStoreConnector" => '@',
+        #[cfg(feature = "control-zmq")]
+        "NixlConnector" => '@',
+        _ => return Err("unsupported ordered provider key format"),
+    };
+    let mut hash = Sha256::new();
+    hash.update((scope.len() as u64).to_le_bytes());
+    hash.update(scope.as_bytes());
+    hash.update(wire.as_bytes());
+    Ok(format!("omni_{:x}{separator}{from}_{to}", hash.finalize()))
+}
+
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "control-zmq")]
     module.add("NATIVE_NIXL_API_VERSION", 1)?;
+    #[cfg(feature = "control-zmq")]
+    module.add("NATIVE_NIXL_ORDERED_API_VERSION", 1)?;
     module.add("NATIVE_ENDPOINT_API_VERSION", 1)?;
     module.add("RUNTIME_PROVIDER_API_VERSION", 1)?;
     module.add_class::<NativeEndpoint>()?;
@@ -308,6 +335,22 @@ impl NativeEndpoint {
             Provider::Nixl(endpoint) => endpoint.info(py),
             _ => Ok(PyDict::new(py)),
         }
+    }
+
+    pub(crate) fn verify_ordered_source(
+        &self,
+        py: Python<'_>,
+        receipt: &Bound<'_, PyDict>,
+        identity: &str,
+    ) -> PyResult<()> {
+        #[cfg(feature = "control-zmq")]
+        if let Provider::Nixl(endpoint) = &*self.lease(py)? {
+            return endpoint.verify_source(py, receipt, identity);
+        }
+        let _ = (py, receipt, identity);
+        Err(PyValueError::new_err(
+            "ordered source verification requires a NIXL endpoint",
+        ))
     }
 
     #[cfg(feature = "control-zmq")]

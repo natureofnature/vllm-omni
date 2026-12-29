@@ -44,7 +44,7 @@ fn invalid(reason: &'static str) -> PyErr {
     PyValueError::new_err(reason)
 }
 
-type Leaves = Vec<Py<PyAny>>;
+pub(super) type Leaves = Vec<Py<PyAny>>;
 
 struct Extract<'py> {
     tensor: Bound<'py, PyAny>,
@@ -207,6 +207,20 @@ fn restore<'py>(
     Ok(node.clone())
 }
 
+pub(super) fn header_bytes<'py>(
+    py: Python<'py>,
+    tensor: Py<PyAny>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    Ok(tensor
+        .into_bound(py)
+        .call_method0("detach")?
+        .call_method0("cpu")?
+        .call_method0("contiguous")?
+        .call_method0("numpy")?
+        .call_method0("tobytes")?
+        .cast_into::<PyBytes>()?)
+}
+
 pub(super) fn join(py: Python<'_>, kind: Format, mut tensors: Leaves) -> PyResult<Py<PyAny>> {
     if tensors.is_empty() {
         return Err(invalid("missing NIXL payload"));
@@ -218,15 +232,7 @@ pub(super) fn join(py: Python<'_>, kind: Format, mut tensors: Leaves) -> PyResul
             PyList::new(py, tensors)?.into_any().unbind()
         });
     }
-    let raw = tensors
-        .remove(0)
-        .into_bound(py)
-        .call_method0("detach")?
-        .call_method0("cpu")?
-        .call_method0("contiguous")?
-        .call_method0("numpy")?
-        .call_method0("tobytes")?
-        .cast_into::<PyBytes>()?;
+    let raw = header_bytes(py, tensors.remove(0))?;
     let header = codec::decode(py, raw.as_bytes())?;
     if kind == Format::Object {
         return Ok(header);

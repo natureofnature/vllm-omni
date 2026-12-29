@@ -148,6 +148,15 @@ impl Endpoint {
         Ok(())
     }
 
+    fn check_admission(&self) -> PyResult<()> {
+        self.check_hosts()?;
+        #[cfg(feature = "control-zmq")]
+        if let Some(providers) = &self.providers {
+            providers.require_peers()?;
+        }
+        Ok(())
+    }
+
     fn fence(&self, py: Python<'_>, reason: &str) -> bool {
         {
             let mut rx = self.rx(py);
@@ -310,6 +319,16 @@ impl Endpoint {
             Some(providers) => providers.report(py),
             None => self.direct_shm.report(py),
         }
+    }
+
+    #[cfg(feature = "control-zmq")]
+    fn authorize_peer(&self, py: Python<'_>, receipt: &Bound<'_, PyDict>) -> PyResult<()> {
+        self.check()?;
+        self.providers
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("missing ordered provider"))?
+            .authorize(py, receipt)?;
+        self.check()
     }
 
     fn set_sink(&self, py: Python<'_>, callback: Option<Py<PyAny>>) -> PyResult<()> {

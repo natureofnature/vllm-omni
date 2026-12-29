@@ -23,8 +23,9 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane, uses_native_resumable_speech
 from vllm_omni.distributed.omni_connectors.utils.ordered import (
+    SDK_PROVIDERS,
     SHM,
-    STORES,
+    authorize_ordered_peers,
     check_peer_links,
     check_provider_report,
     describe_links,
@@ -111,7 +112,7 @@ def _connector_extra(config: Any, stage: int, route: Any) -> dict[str, Any]:
         if not isinstance(links, dict):
             raise ValueError("Invalid rust_full runtime_links")
         primary = links.get("inbound", links.get("outbound"))
-        if not isinstance(primary, dict) or primary.get("name") != name or (name not in STORES and name != SHM):
+        if not isinstance(primary, dict) or primary.get("name") != name or (name not in SDK_PROVIDERS and name != SHM):
             raise ValueError("rust_full primary provider does not match its worker edge")
         if name != SHM and extra.get("atomic_chunk_shm"):
             raise ValueError("atomic_chunk_shm applies only to SHM links")
@@ -646,7 +647,7 @@ class RustFullDataPlane:
         return bool(
             self._ordered
             and endpoint is not None
-            and any(p.get("joined") != 1 for p in endpoint.providers().values() if p["name"] in STORES)
+            and any(p.get("joined") != 1 for p in endpoint.providers().values() if p["name"] in SDK_PROVIDERS)
         )
 
     def _join_materializer(self, worker: NativeOutputWorker) -> None:
@@ -824,6 +825,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         routes.append(_stage_route(native, pool.stage_vllm_config.model_config, graph))
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     descriptions = []
+    live_providers = []
     edges: dict[tuple[int, int], tuple[str, bool | None, bool]] = {}
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
@@ -850,6 +852,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
             raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
         report = reports[0]
         check_provider_report(providers, report, stage)
+        live_providers.append(report["providers"])
         runtime = report.get("runtime")
         producer, endpoint = report.get("producer"), report.get("endpoint")
         probe = report.get("tripwires")
@@ -870,4 +873,5 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         ):
             raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
     check_peer_links(descriptions)
+    await authorize_ordered_peers(pools, live_providers)
     logger.info("Verified %d rust_full stages extension=%s", len(pools), digest)

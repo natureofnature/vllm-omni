@@ -7,7 +7,9 @@
 use super::lane::{Lane, Next, RequestData, ResultBytes, Ticket};
 use super::{lock, Group};
 use crate::codec::MAX_FRAME_BYTES;
-use crate::provider::store::sdk::{Client, Config};
+#[cfg(feature = "control-zmq")]
+use crate::provider::device::nixl;
+use crate::provider::store::sdk::{Client, Config as StoreConfig};
 use omni_connector_runtime::transport::Error;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -17,6 +19,102 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub(super) enum Config {
+    Store(StoreConfig),
+    #[cfg(feature = "control-zmq")]
+    Nixl(nixl::Config, String),
+}
+
+enum Session {
+    Store(Client),
+    #[cfg(feature = "control-zmq")]
+    Nixl(Arc<nixl::Nixl>),
+}
+
+impl Session {
+    fn open(py: Python<'_>, config: Config, lane: &Lane) -> PyResult<Self> {
+        let _ = lane;
+        match config {
+            Config::Store(spec) => Client::open(py, spec).map(Self::Store),
+            #[cfg(feature = "control-zmq")]
+            Config::Nixl(spec, identity) => {
+                let device = nixl::Nixl::start(py, spec, Some(&identity))?;
+                lane.device
+                    .set(device.clone())
+                    .map_err(|_| PyRuntimeError::new_err("duplicate NIXL host"))?;
+                if lane.sealed() || device.unavailable() {
+                    device.stop();
+                    return Err(PyRuntimeError::new_err("NIXL host stopped during startup"));
+                }
+                Ok(Self::Nixl(device))
+            }
+        }
+    }
+
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        match self {
+            Self::Store(client) => client.close(py),
+            #[cfg(feature = "control-zmq")]
+            Self::Nixl(client) => {
+                client.stop();
+                Ok(())
+            }
+        }
+    }
+
+    fn invoke(
+        &self,
+        py: Python<'_>,
+        worker: &Worker,
+        ticket: &Arc<Ticket>,
+    ) -> PyResult<ResultBytes> {
+        let lane = &worker.lane;
+        // Device writes take their one-shot grant in the SDK driver,
+        // immediately before registration and never while waiting for it.
+        #[cfg(feature = "control-zmq")]
+        if let (Self::Nixl(client), RequestData::Put(bytes, permit)) = (self, &ticket.data) {
+            let owner = Arc::downgrade(lane);
+            let first = Arc::clone(ticket);
+            let completed = Arc::clone(ticket);
+            let dispatch = nixl::Dispatch {
+                permit: Arc::clone(permit),
+                begin: Box::new(move || owner.upgrade().ok_or(Error::Expired)?.begin(&first)),
+                committed: Box::new(move || completed.complete(Ok(Vec::new()))),
+            };
+            let frame = lock(&ticket.frame)
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("missing frame reservation"))?;
+            return Ok(client.send_frame(
+                py,
+                &ticket.key,
+                bytes.as_ref(),
+                frame,
+                ticket.deadline,
+                dispatch,
+            ));
+        }
+        if let Err(error) = lane.begin(ticket) {
+            return Ok(Err(error));
+        }
+        match self {
+            Self::Store(client) => invoke(py, client, ticket),
+            #[cfg(feature = "control-zmq")]
+            Self::Nixl(client) => {
+                let RequestData::Get(size) = ticket.data else {
+                    unreachable!()
+                };
+                Ok(client.receive_frame(
+                    py,
+                    &ticket.key,
+                    size,
+                    ticket.deadline,
+                    worker.group.shutdown.receive_permit(ticket.op),
+                ))
+            }
+        }
+    }
+}
 
 fn validate_size(actual: usize, expected: Option<usize>) -> PyResult<()> {
     if actual == 0 || actual > MAX_FRAME_BYTES || expected.is_some_and(|n| n != actual) {
@@ -78,7 +176,7 @@ impl Worker {
         if self.lane.sealed() {
             return Ok(());
         }
-        let mut client = Client::open(py, config)?;
+        let mut client = Session::open(py, config, &self.lane)?;
         self.lane.ready();
         let mut batch = 0;
         loop {
@@ -92,6 +190,11 @@ impl Worker {
             if matches!(next, Next::Stop) {
                 break;
             }
+            #[cfg(feature = "control-zmq")]
+            if self.lane.device.get().is_some_and(|d| d.unavailable()) && !self.lane.sealed() {
+                self.fail(py, "NIXL SDK host stopped");
+                break;
+            }
             // CPython stops its main thread before joining non-daemon
             // workers. An ordinary atexit callback would run too late.
             if !self.main.bind(py).call_method0("is_alive")?.is_truthy()? {
@@ -103,11 +206,7 @@ impl Worker {
                 continue;
             };
             batch = (batch + 1) % 8;
-            if let Err(error) = self.lane.begin(&ticket) {
-                self.lane.finish(Err(error));
-                continue;
-            }
-            match catch_unwind(AssertUnwindSafe(|| invoke(py, &client, &ticket))) {
+            match catch_unwind(AssertUnwindSafe(|| client.invoke(py, self, &ticket))) {
                 Ok(Ok(result)) => self.lane.finish(result),
                 Ok(Err(error)) => {
                     self.fail(py, &format!("store SDK call failed: {error}"));
@@ -217,6 +316,12 @@ impl Host {
                 .min(Duration::from_secs(1));
             thread.call_method1("join", (remaining.as_secs_f64(),))?;
             if !thread.call_method0("is_alive")?.is_truthy()? {
+                #[cfg(feature = "control-zmq")]
+                if let Some(device) = self.lane.device.get() {
+                    if !device.drain(py, budget.saturating_sub(start.elapsed()))? {
+                        return Ok(false);
+                    }
+                }
                 let stopped = self.lane.is_stopped();
                 if stopped {
                     self.lane.joined();

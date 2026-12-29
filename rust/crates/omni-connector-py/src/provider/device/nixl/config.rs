@@ -14,6 +14,7 @@ pub(crate) struct Config {
     pub agent_name: Option<String>,
     pub bind: Option<(String, u16)>,
     pub sender: Option<(String, u16)>,
+    pub ordered_port: Option<u16>,
     pub device: Option<String>,
     pub memory: Option<String>,
     pub lease: Duration,
@@ -170,6 +171,7 @@ impl Config {
             bind,
             memory,
             sender: configured_sender(extra)?,
+            ordered_port: None,
             agent_name: string("agent_name")?,
             threads: number(extra, "num_threads", 4, i32::MAX as usize)? as u32,
             device: extra

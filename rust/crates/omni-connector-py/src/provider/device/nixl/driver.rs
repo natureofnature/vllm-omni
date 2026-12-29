@@ -10,6 +10,7 @@ use super::host::{Command, Lane, ReadAnswer, Receive};
 use super::regions::Outgoing;
 use crate::codec;
 use omni_connector_runtime::control::Listener;
+use omni_connector_runtime::transport::Error;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -69,7 +70,13 @@ impl Driver {
         }
     }
 
-    fn publish(&mut self, py: Python<'_>, output: Outgoing, end: Instant) -> PyResult<Py<PyDict>> {
+    fn publish(
+        &mut self,
+        py: Python<'_>,
+        output: Outgoing,
+        end: Instant,
+        dispatch: Option<&super::Dispatch>,
+    ) -> PyResult<Py<PyDict>> {
         if self.lane.sender_fault.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err("NIXL source agent quarantined"));
         }
@@ -96,7 +103,15 @@ impl Driver {
                 return Err(invalid());
             }
             let book = &self.lane.book;
-            py.detach(|| book.publish(owner.charge(), wire, self.lane.cfg.lease))?;
+            py.detach(|| {
+                book.publish_if(owner.charge(), wire, self.lane.cfg.lease, || {
+                    Instant::now() < end && dispatch.is_none_or(|d| d.permit.publishable())
+                })?;
+                if let Some(order) = dispatch {
+                    (order.committed)();
+                }
+                Ok::<_, std::io::Error>(())
+            })?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -229,7 +244,21 @@ impl Driver {
             if let Some(command) = command {
                 match command {
                     Command::Publish(output, end, tx) => {
-                        let _ = tx.try_send(self.publish(py, output, end));
+                        let _ = tx.try_send(self.publish(py, output, end, None));
+                    }
+                    Command::Ordered(job) => {
+                        let super::ordered::Job {
+                            output,
+                            end,
+                            dispatch,
+                            answer,
+                        } = *job;
+                        let result = (dispatch.begin)().and_then(|()| {
+                            self.publish(py, output, end, Some(&dispatch))
+                                .map(|_| ())
+                                .map_err(|e| Error::Permanent(std::io::Error::other(e.to_string())))
+                        });
+                        let _ = answer.try_send(result);
                     }
                     Command::Read(input) => self.receive(py, input),
                 }

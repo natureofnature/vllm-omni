@@ -1253,6 +1253,15 @@ class OrchestratorBase:
                 or (method == "pause_scheduler" and kwargs.get("clear_cache", args[1] if len(args) > 1 else True))
             )
             for replica_id in pool.live_replica_ids():
+                # Only the engine's startup verifier may authorize a peer.
+                # It talks directly to the pool before request admission.
+                if (
+                    method in ("authorize_omni_connector_peer", "authorize_ordered_stage_source")
+                    and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
+                ):
+                    stage_ids.append(pool.stage_id)
+                    results.append({"supported": False, "error": "connector authorization is engine-only"})
+                    continue
                 try:
                     if clear_sender:
                         processor = self._stage_input_processors.get(pool.stage_id)

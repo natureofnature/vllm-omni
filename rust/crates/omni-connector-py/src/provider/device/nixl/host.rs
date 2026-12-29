@@ -33,6 +33,7 @@ pub(super) struct Receive {
 
 pub(super) enum Command {
     Publish(Outgoing, Instant, Answer<Py<PyDict>>),
+    Ordered(Box<super::ordered::Job>),
     Read(Receive),
 }
 
@@ -73,7 +74,7 @@ impl Lane {
         self.cv.notify_all();
     }
 
-    fn submit(&self, cmd: Command) -> PyResult<()> {
+    pub fn submit(&self, cmd: Command) -> PyResult<()> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         if self.closing() {
             return Err(PyRuntimeError::new_err("NIXL SDK host is closing"));
@@ -196,10 +197,11 @@ impl Host {
         channel: Channel,
         book: Arc<Book>,
         listener: Option<Listener>,
+        handshake: Option<Arc<super::ordered::Handshake>>,
     ) -> PyResult<Self> {
         let lane = Arc::new(Lane {
             pool: Pool::new(config.pool_bytes, config.max_entries),
-            claims: Claims::new(channel, config.clone()),
+            claims: Claims::new(channel, config.clone(), handshake),
             cfg: config,
             book,
             queue: Mutex::default(),

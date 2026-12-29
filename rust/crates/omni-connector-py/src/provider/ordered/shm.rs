@@ -23,6 +23,8 @@ impl DirectShm {
                     Some(Route {
                         source,
                         target,
+                        #[cfg(feature = "control-zmq")]
+                        scope: scope.to_owned(),
                         direction,
                         identity: Identity::shared_memory(source, target, scope, atomic, true),
                         name: "SharedMemoryConnector".to_owned(),

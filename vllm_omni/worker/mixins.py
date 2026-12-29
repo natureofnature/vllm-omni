@@ -76,6 +76,14 @@ class OmniWorkerMixin:
             connector._wire_mode == b"atomic-v1",
         )
 
+    def authorize_omni_connector_peer(self, receipt: dict[str, Any]) -> bool:
+        """Verify the engine's upstream receipt on the receiving worker."""
+        plane = getattr(self.model_runner, "_omni_data_plane", None)
+        if plane is None or getattr(plane, "backend", None) != "rust_full" or plane._endpoint is None:
+            raise RuntimeError("Missing native peer endpoint")
+        plane._endpoint.authorize_peer(receipt)
+        return True
+
     def get_omni_connector_coverage(self) -> dict[str, Any] | None:
         """Observe the active transport and outstanding work outside timed phases."""
         plane = getattr(self.model_runner, "_omni_data_plane", None)

@@ -153,6 +153,20 @@ def test_store_keys_are_bounded_and_deployment_scoped(setup, name):
     assert all(k.isascii() and len(k) < 100 for k in keys)
 
 
+@pytest.mark.parametrize(
+    "name,stage,key,expected",
+    [
+        (MC, 0, "r", "omni_70b6e8316418bd12466de3496b54afb04fad73dfd5438b19f371881edb0454f6@0_1"),
+        (YR, 1, "branch", "omni_e6108c69f7241a37da0d9ec9b5a49465f761d257fac6511ec2b35b860403a5ba:1_2"),
+    ],
+)
+def test_ordered_store_key_matches_original_wire(setup, name, stage, key, expected):
+    start, mc, yr = setup
+    endpoint, _ = start(stage, tx=_edge(stage, name), scope="0123456789abcdef0123456789abcdef")
+    assert _send(endpoint, key=key, stage=stage) == [("delivered", None)]
+    assert list((mc if name == MC else yr).data) == [expected]
+
+
 def test_legacy_key_probe_has_zero_sdk_wait(setup, monkeypatch):
     start, _, _ = setup
     legacy = _SDK()

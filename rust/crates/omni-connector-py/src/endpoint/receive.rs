@@ -118,7 +118,7 @@ impl Endpoint {
         client: i64,
         inline: Option<&[u8]>,
     ) -> PyResult<u64> {
-        self.check_hosts()?;
+        self.check_admission()?;
         if self.config.stage == 0 {
             return Ok(0);
         }

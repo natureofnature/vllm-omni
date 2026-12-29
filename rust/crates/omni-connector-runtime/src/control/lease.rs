@@ -83,6 +83,16 @@ pub struct Charge {
 struct Held {
     bytes: usize,
     budget: Arc<Budget>,
+    // Ordered runtime owner, independent of the wire lease generation.
+    owner: Option<(String, u64)>,
+}
+
+impl Held {
+    fn belongs_to(&self, stream: &str, generation: u64) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|(s, g)| s == stream && *g == generation)
+    }
 }
 
 impl Charge {
@@ -197,6 +207,15 @@ impl Book {
     }
 
     pub fn reserve(&self, key: &str, bytes: usize) -> io::Result<Charge> {
+        self.reserve_for(key, bytes, None)
+    }
+
+    pub fn reserve_for(
+        &self,
+        key: &str,
+        bytes: usize,
+        owner: Option<(String, u64)>,
+    ) -> io::Result<Charge> {
         if !valid_key(key) {
             return Err(io::Error::other("invalid transfer key"));
         }
@@ -204,6 +223,39 @@ impl Book {
         let mut state = self.lock();
         if state.closing {
             return Err(io::Error::other("producer closing"));
+        }
+        if bytes > self.limits.bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "transfer exceeds registered memory limit",
+            ));
+        }
+        if owner.is_some() {
+            // A still readable ordered frame is never replaceable, even
+            // before its GET. Explicit cleanup seals a pinned publication.
+            // Only the delayed DONE now prevents reuse of that key.
+            if let Some(previous) = state.published.get(key) {
+                return Err(if previous.sealed && !previous.claims.is_empty() {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "ordered claim still pinned after cleanup",
+                    )
+                } else {
+                    io::Error::other("duplicate live ordered frame")
+                });
+            }
+            // Revocation can precede physical release of an unpublished
+            // reservation. Await that capacity without a new SDK attempt.
+            if state
+                .preparing
+                .get(key)
+                .is_some_and(|pending| pending.strong_count() != 0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "ordered frame still being prepared",
+                ));
+            }
         }
         if self.budget.entries.load(Relaxed) >= self.limits.entries
             || self
@@ -213,7 +265,10 @@ impl Book {
                 .checked_add(bytes)
                 .is_none_or(|n| n > self.limits.bytes)
         {
-            return Err(io::Error::other("registered memory budget exhausted"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "registered memory budget exhausted",
+            ));
         }
         if state
             .published
@@ -239,6 +294,7 @@ impl Book {
         let held = Arc::new(Held {
             bytes,
             budget: self.budget.clone(),
+            owner,
         });
         state
             .preparing
@@ -258,6 +314,18 @@ impl Book {
         charge: &mut Charge,
         metadata: Vec<u8>,
         lease: Duration,
+    ) -> io::Result<()> {
+        self.publish_if(charge, metadata, lease, || true)
+    }
+
+    /// The final check runs under the publication lock and must never
+    /// perform I/O, reenter the book or acquire the interpreter.
+    pub fn publish_if(
+        &self,
+        charge: &mut Charge,
+        metadata: Vec<u8>,
+        lease: Duration,
+        live: impl FnOnce() -> bool,
     ) -> io::Result<()> {
         if charge.published || !Arc::ptr_eq(&charge.held.budget, &self.budget) {
             return Err(io::Error::other("invalid or reused publication"));
@@ -286,6 +354,7 @@ impl Book {
                 .published
                 .get(&charge.key)
                 .is_some_and(|p| !p.claims.is_empty())
+            || !live()
         {
             return Err(io::Error::other("publication fenced by close or claim"));
         }
@@ -300,6 +369,24 @@ impl Book {
         let mut state = self.lock();
         state.preparing.remove(key);
         state.retire(key)
+    }
+
+    /// Fence exactly one runtime owner. A live claim stays pinned until
+    /// an ACK naming the independently generated wire lease arrives.
+    pub fn cleanup_generation(&self, stream: &str, generation: u64) -> usize {
+        let mut state = self.lock();
+        state.preparing.retain(|_, pending| {
+            pending
+                .upgrade()
+                .is_some_and(|p| !p.belongs_to(stream, generation))
+        });
+        let keys: Vec<_> = state
+            .published
+            .iter()
+            .filter(|(_, entry)| entry.held.belongs_to(stream, generation))
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter().filter(|k| state.retire(k)).count()
     }
 
     pub fn cleanup_prefix(&self, prefix: &str) -> usize {

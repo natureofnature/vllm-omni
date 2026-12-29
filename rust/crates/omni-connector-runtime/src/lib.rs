@@ -637,9 +637,14 @@ impl Runtime {
     pub fn cleanup(&self, stream: &str, generation: u64) -> io::Result<usize> {
         // A racing commit can still be waiting on the publication lock.
         // Its worker repeats this exact-generation cleanup after recording.
-        for t in &mut self.shared.lock().sends {
-            if t.req.matches(stream, generation) && t.outcome.is_none() {
-                t.cleanup_after_publish = true;
+        {
+            // Publication can recheck its grant while holding a provider
+            // lock. Drop the runtime lock before entering the provider.
+            let mut state = self.shared.lock();
+            for t in &mut state.sends {
+                if t.req.matches(stream, generation) && t.outcome.is_none() {
+                    t.cleanup_after_publish = true;
+                }
             }
         }
         self.shared

@@ -10,16 +10,18 @@ mod claims;
 mod config;
 mod driver;
 mod host;
+mod ordered;
 mod payload;
 mod regions;
 
 pub(crate) use config::Config;
+pub(in crate::provider) use ordered::{Dispatch, Frame};
 
 use super::super::{permanent, Get, Put};
 use claims::Peer;
 use host::Host;
 use omni_connector_runtime::control::{address, Book, Channel};
-use omni_connector_runtime::transport::monotonic;
+use omni_connector_runtime::transport::{monotonic, ReceivePermit};
 use omni_connector_shm::transfer::Deadline;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -47,7 +49,15 @@ pub(crate) struct Nixl {
 
 impl Nixl {
     pub fn open(py: Python<'_>, config: Config) -> PyResult<Arc<Self>> {
+        Self::start(py, config, None)
+    }
+
+    pub fn start(py: Python<'_>, config: Config, identity: Option<&str>) -> PyResult<Arc<Self>> {
         regions::validate_device(py, &config)?;
+        let handshake = identity
+            .map(ordered::Handshake::new)
+            .transpose()?
+            .map(Arc::new);
         let sender = Mutex::new(config.sender.clone());
         let book = Arc::new(Book::new(config.limits()));
         let channel = Channel::default();
@@ -58,13 +68,18 @@ impl Nixl {
                 name.clone()
             };
             let router = book.clone();
-            let listener =
-                py.detach(|| channel.listen(&name, *port, move |bytes| router.respond(bytes)))?;
+            let frame = handshake.clone();
+            let listener = py.detach(|| {
+                channel.listen(&name, *port, move |bytes| match &frame {
+                    Some(version) => version.respond(&router, bytes),
+                    None => router.respond(bytes),
+                })
+            })?;
             (Some((name, listener.port)), Some(listener))
         } else {
             (None, None)
         };
-        let host = Host::start(py, config, channel, book, listener)?;
+        let host = Host::start(py, config, channel, book, listener, handshake)?;
         Ok(Arc::new(Self {
             host,
             local,
@@ -115,7 +130,15 @@ impl Nixl {
         if lane.sender_fault.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err("NIXL source agent quarantined"));
         }
-        let output = regions::outgoing(py, &lane.cfg, &lane.pool, &lane.book, key, data, bind)?;
+        let output = regions::outgoing(
+            py,
+            &lane.cfg,
+            &lane.pool,
+            &lane.book,
+            key,
+            regions::Source::Direct(data),
+            bind,
+        )?;
         let size = output.buffers.size();
         let metadata = lane.publish(py, output)?;
         Ok((true, size, Some(metadata)))
@@ -163,6 +186,20 @@ impl Nixl {
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Deadline,
     ) -> PyResult<Get> {
+        self.receive(py, key, metadata, deadline, None, |kind, leaves| {
+            payload::join(py, kind, leaves)
+        })
+    }
+
+    fn receive<T>(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Deadline,
+        ordered_read: Option<(ReceivePermit, &mut bool)>,
+        unpack: impl FnOnce(payload::Format, payload::Leaves) -> PyResult<T>,
+    ) -> PyResult<Option<(T, usize)>> {
         self.check()?;
         let lane = &self.host.lane;
         let start = Instant::now();
@@ -176,7 +213,16 @@ impl Nixl {
         let end = start + limit;
         let peer = self.peer(metadata).map_err(|e| permanent(py, e))?;
         let managed = peer.is_some();
-        let mut claim = lane.claims.open(key, peer)?;
+        let handshake = match metadata {
+            Some(data) => ordered::Handshake::from_metadata(data)?,
+            None => lane.claims.handshake.clone(),
+        };
+        let ordered = handshake.is_some();
+        let (permit, consumed) = ordered_read.unzip();
+        let mut claim = lane.claims.open(key, peer, permit, handshake)?;
+        if claim.cancelled() {
+            return Ok(None);
+        }
         let mut bytes = if managed {
             metadata
                 .map(|m| m.get_item("size"))
@@ -195,7 +241,11 @@ impl Nixl {
         }
         let received;
         let details = if managed {
-            let Some(reply) = claim.fetch(py, end).map_err(|e| permanent(py, e))? else {
+            let fetched = claim.fetch(py, end);
+            if let Some(consumed) = consumed {
+                *consumed = claim.issued();
+            }
+            let Some(reply) = fetched.map_err(|e| permanent(py, e))? else {
                 return Ok(None);
             };
             received = reply;
@@ -206,15 +256,23 @@ impl Nixl {
         };
         // From this point the claim may be destructive. Never turn a
         // post-claim error into a polling miss or invoke a fallback codec.
-        let consume = || -> PyResult<Get> {
+        let consume = || -> PyResult<Option<(T, usize)>> {
             if Instant::now() >= end || claim.cancelled() {
                 return Err(PyRuntimeError::new_err("NIXL claim expired or abandoned"));
+            }
+            if ordered
+                && (!regions::field(details, "kind")?.eq(payload::Format::Object.name())?
+                    || Some(regions::field(details, "size")?.extract::<usize>()?) != bytes)
+            {
+                return Err(PyValueError::new_err(
+                    "ordered NIXL frame does not match discovery",
+                ));
             }
             let incoming = regions::incoming(py, &lane.cfg, claim.budget(), details)?;
             let format = incoming.format;
             let (buffers, mut claim) = lane.read(py, incoming, claim, end)?;
             let size = buffers.size();
-            let object = payload::join(py, format, buffers.tensors)?;
+            let object = unpack(format, buffers.tensors)?;
             if Instant::now() >= end || claim.cancelled() {
                 return Err(PyRuntimeError::new_err("NIXL READ expired or abandoned"));
             }

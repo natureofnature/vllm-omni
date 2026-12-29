@@ -77,7 +77,7 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     match kind {
         Kind::Shm => false,
         #[cfg(feature = "control-zmq")]
-        Kind::Nixl(_) => false,
+        Kind::Nixl(cfg) => key == "zmq_port" || (key == "sender_zmq_port" && cfg.sender.is_some()),
         Kind::Store(Config::Mooncake { .. }) => matches!(
             key,
             "host" | "master" | "metadata_server" | "segment" | "localbuf" | "proto" | "rdma"
@@ -96,6 +96,16 @@ pub(super) fn claim(
     extra: &Bound<'_, PyDict>,
     sending: bool,
 ) -> PyResult<Spec> {
+    #[cfg(feature = "control-zmq")]
+    let normalized;
+    #[cfg(feature = "control-zmq")]
+    let extra = if name == "NixlConnector" && extra.contains("zmq_port")? {
+        normalized = extra.copy()?;
+        normalized.set_item("zmq_port", crate::provider::device::route::base(extra)?)?;
+        &normalized
+    } else {
+        extra
+    };
     let config = resolve_native_spec(
         name,
         extra,
@@ -305,7 +315,31 @@ impl Identity {
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
             #[cfg(feature = "control-zmq")]
-            Kind::Nixl(_) => return Err(PyValueError::new_err("NIXL requires a direct endpoint")),
+            Kind::Nixl(cfg) => (
+                digest((
+                    edge,
+                    "ordered-nixl-v1",
+                    cfg.ordered_port,
+                    &cfg.sender,
+                    &cfg.backends,
+                    cfg.max_payload,
+                )),
+                digest((
+                    edge,
+                    &cfg.bind,
+                    &cfg.agent_name,
+                    cfg.threads,
+                    cfg.device.as_deref(),
+                    cfg.lease,
+                    cfg.transfer,
+                    cfg.poll,
+                    cfg.query,
+                    cfg.handshake,
+                    cfg.pool_bytes,
+                    cfg.max_entries,
+                    cfg.read_agents,
+                )),
+            ),
             Kind::Shm => {
                 let identity =
                     Self::shared_memory(source, target, scope, spec.atomic, spec.wakeups);

@@ -83,6 +83,8 @@ impl Transport for Absent {
 struct Route {
     source: u32,
     target: u32,
+    #[cfg(feature = "control-zmq")]
+    scope: String,
     direction: &'static str,
     name: String,
     atomic: bool,
@@ -142,6 +144,14 @@ fn parse_routes(
         }
         let extra = required(route, "extra")?.cast_into::<PyDict>()?;
         let spec = identity::claim(source, target, &name, &extra, sending)?;
+        #[cfg(feature = "control-zmq")]
+        let spec = {
+            let mut spec = spec;
+            if let Kind::Nixl(device) = &mut spec.kind {
+                device.project_ordered(&extra, source, sending)?;
+            }
+            spec
+        };
         if spec
             .scope
             .as_deref()
@@ -152,6 +162,8 @@ fn parse_routes(
         let link = Route {
             source,
             target,
+            #[cfg(feature = "control-zmq")]
+            scope: scope.to_owned(),
             direction,
             identity: Identity::new(&name, source, target, scope, &spec, &extra)?,
             name,
@@ -159,6 +171,12 @@ fn parse_routes(
             lane: None,
         };
         routes.push((link, spec));
+    }
+    #[cfg(feature = "control-zmq")]
+    if let [(_, left), (_, right)] = routes.as_slice() {
+        if let (Kind::Nixl(a), Kind::Nixl(b)) = (&left.kind, &right.kind) {
+            a.check_disjoint(b)?;
+        }
     }
     Ok(routes)
 }
@@ -193,6 +211,21 @@ fn report<'py>(py: Python<'py>, routes: &[Route]) -> PyResult<Bound<'py, PyDict>
                 edge.set_item(key, value)?;
             }
             edge.set_item("failure", lane.failure())?;
+            #[cfg(feature = "control-zmq")]
+            if let Some((host, port, epoch)) = lane.device.get().and_then(|device| device.bound()) {
+                let bound = PyDict::new(py);
+                bound.set_item("host", host)?;
+                bound.set_item("zmq_port", port)?;
+                bound.set_item("source", route.source)?;
+                bound.set_item("target", route.target)?;
+                bound.set_item("purpose", "request_forwarding")?;
+                bound.set_item("replica_id", 0)?;
+                bound.set_item("rank", 0)?;
+                bound.set_item("scope", &route.scope)?;
+                bound.set_item("provider", &route.name)?;
+                bound.set_item("incarnation", epoch)?;
+                edge.set_item("bound", bound)?;
+            }
         }
         report.set_item(route.direction, edge)?;
     }
@@ -255,11 +288,27 @@ impl Bindings {
             let sending = direction == "outbound";
             let source = link.source;
             let target = link.target;
+            let mut sdk = |config| -> Arc<dyn Transport> {
+                let lane = Lane::new(if sending { slots.0 } else { slots.1 });
+                link.lane = Some(Arc::clone(&lane));
+                lanes.push(Arc::clone(&lane));
+                clients.push((
+                    Arc::clone(&lane),
+                    config,
+                    format!("omni-sdk-{local}-{direction}"),
+                ));
+                Arc::new(Adapter {
+                    lane,
+                    source,
+                    target,
+                    sending,
+                    name: link.name.clone(),
+                    scope: scope.to_owned(),
+                })
+            };
             let adapter: Arc<dyn Transport> = match spec.kind {
                 #[cfg(feature = "control-zmq")]
-                Kind::Nixl(_) => {
-                    return Err(PyValueError::new_err("NIXL requires a direct endpoint"))
-                }
+                Kind::Nixl(config) => sdk(host::Config::Nixl(config, link.identity.shared.clone())),
                 Kind::Shm => match &shm {
                     Some((mode, wake, owner)) if (*mode, *wake) == (spec.atomic, spec.wakeups) => {
                         Arc::clone(owner)
@@ -278,28 +327,7 @@ impl Bindings {
                         owner
                     }
                 },
-                Kind::Store(config) => {
-                    let separator = match config {
-                        Config::Mooncake { .. } => '@',
-                        Config::Yuanrong { .. } => ':',
-                    };
-                    let lane = Lane::new(if sending { slots.0 } else { slots.1 });
-                    link.lane = Some(Arc::clone(&lane));
-                    lanes.push(Arc::clone(&lane));
-                    clients.push((
-                        Arc::clone(&lane),
-                        config,
-                        format!("omni-sdk-{local}-{direction}"),
-                    ));
-                    Arc::new(Adapter {
-                        lane,
-                        source,
-                        target,
-                        sending,
-                        separator,
-                        scope: scope.to_owned(),
-                    })
-                }
+                Kind::Store(config) => sdk(host::Config::Store(config)),
             };
             if sending {
                 links.send = adapter;
@@ -377,6 +405,50 @@ impl Bindings {
 
     pub fn report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         report(py, &self.routes)
+    }
+
+    #[cfg(feature = "control-zmq")]
+    pub fn authorize(&self, py: Python<'_>, receipt: &Bound<'_, PyDict>) -> PyResult<()> {
+        let mismatch = || PyValueError::new_err("unexpected NIXL source receipt");
+        let link = self
+            .routes
+            .iter()
+            .find(|r| r.direction == "inbound")
+            .ok_or_else(mismatch)?;
+        if stage(receipt, "source")? != link.source
+            || stage(receipt, "target")? != link.target
+            || stage(receipt, "replica_id")? != 0
+            || stage(receipt, "rank")? != 0
+            || required(receipt, "scope")?.extract::<&str>()? != link.scope
+            || required(receipt, "provider")?.extract::<&str>()? != link.name
+            || required(receipt, "purpose")?.extract::<&str>()? != "request_forwarding"
+        {
+            return Err(mismatch());
+        }
+        let lane = link.lane.as_ref().ok_or_else(mismatch)?;
+        let client = lane.device.get().ok_or_else(mismatch)?;
+        client.authorize(
+            py,
+            required(receipt, "host")?.extract()?,
+            stage(receipt, "zmq_port")?
+                .try_into()
+                .map_err(|_| mismatch())?,
+            required(receipt, "incarnation")?.extract()?,
+        )
+    }
+
+    #[cfg(feature = "control-zmq")]
+    pub fn require_peers(&self) -> PyResult<()> {
+        for lane in &self.group.lanes {
+            if let Some(device) = lane.device.get() {
+                if !device.ready() || device.unavailable() {
+                    return Err(PyRuntimeError::new_err(
+                        "NIXL peer not authorized or unavailable",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn outbound_name(&self) -> &str {
