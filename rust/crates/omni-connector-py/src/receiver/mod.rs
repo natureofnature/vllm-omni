@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::{Arc, OnceLock};
 
+pub(crate) use metadata::prompt_ids;
 use payload::Schema;
 
 pub(crate) const CREDIT_LIMIT: &str =

@@ -11,10 +11,12 @@ use std::collections::VecDeque;
 
 mod ace;
 mod chatter;
+mod cosy;
 mod step_audio;
 
 pub(in crate::policy) use ace::{ace_input, ace_stream};
 pub(in crate::policy) use chatter::{chatter_input, chatter_stream};
+pub(in crate::policy) use cosy::{cosy_full, cosy_input, cosy_stream};
 pub(in crate::policy) use step_audio::{step_input, step_stream};
 
 fn finished(step: &Step<'_, '_>) -> PyResult<bool> {

@@ -206,7 +206,28 @@ static ACE_INPUT: Input = Input::new(
     audio::samples::ace_input,
 );
 
+static COSY_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.cosyvoice3.text2flow_token_only",
+    audio::samples::cosy_input,
+);
+
 const EDGES: &[Edge] = &[
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.cosyvoice3.text2flow_full_payload",
+        audio::samples::cosy_full,
+        "cosyvoice3_talker",
+        "cosyvoice3_code2wav",
+        Some(&COSY_INPUT),
+    ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.cosyvoice3.talker2code2wav_async_chunk",
+        audio::samples::cosy_stream,
+        "cosyvoice3_talker",
+        "cosyvoice3_code2wav",
+        None,
+    ),
     engine_prompt("step_audio2_thinker", "token2wav", &STEP_INPUT),
     codec(
         Mode::Stream,

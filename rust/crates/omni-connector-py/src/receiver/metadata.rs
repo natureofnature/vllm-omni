@@ -113,6 +113,15 @@ fn flatten(
     Ok(())
 }
 
+/// Scheduler metadata and engine transforms share the same limits when
+/// flattening arbitrary nested request token IDs.
+pub(crate) fn prompt_ids(value: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
+    let mut values = Vec::new();
+    let mut remaining = MAX_PROMPT_NODES;
+    flatten(value, &mut values, 0, &mut remaining)?;
+    Ok(values)
+}
+
 fn perf_chunk(meta: &Bound<'_, PyDict>) -> PyResult<Option<(i64, i64)>> {
     let Some(v) = meta.get_item("duplex_perf_chunk")? else {
         return Ok(None);
@@ -175,10 +184,7 @@ impl Schema {
                 _ => audio(data)?,
             };
             if let Some(ids) = ids {
-                let mut values = Vec::new();
-                let mut remaining = MAX_PROMPT_NODES;
-                flatten(&ids, &mut values, 0, &mut remaining)?;
-                prompt = Some(PyTuple::new(py, values)?);
+                prompt = Some(PyTuple::new(py, prompt_ids(&ids)?)?);
             }
             if self.resumable && !consumable && (boundary.finished || boundary.segment) {
                 prompt = Some(PyTuple::empty(py));
