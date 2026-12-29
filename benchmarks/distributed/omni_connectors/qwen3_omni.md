@@ -11,7 +11,120 @@ Thinker runs on logical GPU 0. Talker and Code2Wav share logical GPU 1.
 The benchmark derives its deployment from the CUDA Qwen3-Omni profile,
 turns off MPS and writes the resulting YAML for every launch.
 
-## Run one arm
+## Native data-plane campaign
+
+Choose `--campaign full` to compare the corrected Python path (A,
+`python`), Rust transport (D, `rust`) and the Rust producer, codec,
+transport and receiver (E, `rust_full`). The separate `--full-payload`
+flag changes how stages exchange data. The formal campaign uses streaming.
+Keep the four-arm historical measurements in their own directory.
+
+### Pin the build
+
+Use one clean revision, model snapshot and release extension for all
+launches. The following commands assume a Linux checkout with
+`CARGO_TARGET_DIR` set to an absolute path and the release build complete.
+Run the manifest command in the build job immediately after installing
+the extension at the source root.
+
+```bash
+bin=benchmarks/distributed/omni_connectors
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+cp "$CARGO_TARGET_DIR/release/lib_omni_shm.so" _omni_shm.so
+python "$bin/qwen3_campaign.py" --record-build "$CARGO_TARGET_DIR/release/lib_omni_shm.so"
+python "$bin/summarize_qwen3_omni.py" --campaign full --plan 6 --order-seed 42 > "$CAMPAIGN/plan.json"
+```
+
+Keep the build log and archive hash with `_omni_shm.build.json`. The
+manifest compares the installed bytes with Cargo's output and records
+the revision, tree, Rust sources, lockfile and compiler. Trust in that
+binding depends on the build job and source archive manifest. The
+driver also hashes the Python controls, runner, fallback instrumentation
+and benchmark protocol. The streaming report compares 14 Python modules,
+including the runners, with `c9a28ab3`. It also flags any change to the
+Rust crate sources, manifests and lockfile of the shared extension.
+That flag covers additions for E as well as changes that affect D.
+Review the differences before interpreting performance.
+
+### Exercise fallback detection separately
+
+Use the model, revision and device settings below. The example uses
+Bash and a pinned local checkout. Change each output directory for
+every launch.
+
+```bash
+driver="$bin/benchmark_qwen3_omni.py"
+common=(--campaign full --model "$MODEL" --model-revision "$MODEL_REVISION"
+        --vllm-revision "$VLLM_REVISION" --revision "$(git rev-parse HEAD)"
+        --tree "$(git rev-parse 'HEAD^{tree}')" --mode atomic)
+for arm in python rust_full; do
+    python "$driver" "${common[@]}" --backend "$arm" --tripwires \
+        --warmup 1 --c1 1 --c8 8 --output-dir "$CAMPAIGN/probe-$arm"
+done
+```
+
+The positive control exercises the Python hooks in each phase. The I/O
+loops can start before the first report, so only their cumulative counts
+are required. Stages 0 and 1 own the outgoing snapshots. Stage 2
+materializes audio for the client and has no outgoing connector snapshot.
+E must report policy ABI 1, complete execution records, zero errors and
+fallback calls, and advancing native counters on both edges. At each
+settled boundary every receive authorization must match
+one claim and one decode. Discarded claims fail the check. An optional
+`--smoke` check runs only one measured request and
+cannot replace the two concurrency probes. Keep smoke runs outside
+`$CAMPAIGN` so the analyzer sees exactly two probes. Run the same probes under
+locked SHM and with full payloads in separate directories for functional
+validation.
+
+### Measure the streaming arms
+
+1. Run A with `--label AA` before block 1 and again after block 6.
+   Each D release must report accepted operations and zero discarded
+   claims at every stage before traffic and after every phase. Stage 1
+   admits both a receive and a send per request at minimum.
+2. In each planned position use `--release --block N --position P` and
+   the exact `--backend` listed in the plan. The six blocks contain each
+   permutation once. Each arm appears twice in each position.
+3. Run A with `--label injected` and `--inject-ms` near 10 percent of
+   the baseline c1 gap p99 in milliseconds. The sensitivity check covers
+   consumer timing. It cannot establish server-side sensitivity.
+
+For all timed launches use the same `--warmup 2 --c1 36 --c8 24` or a
+larger, fixed c8 count. The c8 driver uses a closed loop capped at eight
+requests. Omit `--rate`. The analyzer reconstructs peak and time-weighted
+mean concurrency and the fraction of wall time spent at that cap,
+including ramp-up and drain. A brief peak can coexist with a low mean.
+Each phase ends with the same three-stage worker RPC outside the timed
+interval. A bounded wait lets terminal acknowledgements settle. The
+next phase clock and all requests must begin after that barrier.
+
+```bash
+python "$bin/summarize_qwen3_omni.py" --campaign full "$CAMPAIGN" --order-seed 42 > "$CAMPAIGN/report.json"
+```
+
+The primary comparison is E/A for c1 audio-gap p99. D/A and E/D
+describe the two implementation changes. Each interval uses six
+paired log ratios. The report checks a 0.90 upper bound on the primary
+ratio and a 5 percent secondary margin for latency, throughput and
+memory. It records CPU per successful request, sampled unread bytes,
+the gap distribution by position and output differences separately.
+Inspect the raw timings even when a control fails. Eligibility for this
+comparison does not decide deployment or change the default backend.
+
+For a separate descriptive full-payload study, add `--full-payload`
+and omit `--release`. Use two warmups, eight sequential requests and
+one burst of eight. One audio event yields zero gaps and a null
+`gap_p99` with `gap_reason=not_applicable`. The same analyzer groups
+these records under `atomic/full` or `locked/full`, describes each
+launch and its validation issues, and leaves out paired comparisons.
+
+## Historical four-arm measurements
+
+Omit `--campaign` or choose `--campaign legacy` to reproduce the
+historical launch plan and analysis.
+
+### Run one arm
 
 Run from the repository root. Set `MODEL` to a pinned local
 `snapshots/<revision>` checkpoint directory and `MODEL_REVISION` to that

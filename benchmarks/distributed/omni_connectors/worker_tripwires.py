@@ -70,6 +70,13 @@ class WorkerTripwires:
                     "partition_flat_payload",
                 ),
             )
+            # Full outputs can bypass all three module helpers. Guard the
+            # two runner branches corresponding to native.partition_output.
+            self._install(
+                omni_ar_model_runner.OmniARModelRunner,
+                "python_snapshot",
+                ("_build_pooler_output_from_cpu", "_build_async_chunk_outputs_from_mm"),
+            )
         except BaseException:
             self.close()
             raise
@@ -89,11 +96,14 @@ class WorkerTripwires:
         return guarded
 
     def _install(self, owner: Any, label: str, names: tuple[str, ...]) -> None:
-        self._counts[label] = 0
+        self._counts.setdefault(label, 0)
         for name in names:
             original = inspect.getattr_static(owner, name)
             self._hooks.append((owner, name, original, name in vars(owner)))
-            setattr(owner, name, self._hook(original, label))
+            if isinstance(original, staticmethod):
+                setattr(owner, name, staticmethod(self._hook(original.__func__, label)))
+            else:
+                setattr(owner, name, self._hook(original, label))
 
     def snapshot(self) -> dict[str, Any]:
         return {"enabled": True, "counts": self._counts.copy()}

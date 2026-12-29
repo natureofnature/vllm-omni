@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import importlib.metadata
 import json
+import math
 import multiprocessing as mp
 import os
 import platform
@@ -21,6 +22,11 @@ import psutil
 import soundfile as sf
 import yaml
 
+if __package__:
+    from . import qwen3_campaign as campaign
+else:
+    import qwen3_campaign as campaign
+
 QUESTION = (
     "Please say exactly this sentence out loud: The little fox crossed the bridge to meet a friend, "
     "and they spent the afternoon walking through a sunny garden."
@@ -31,15 +37,17 @@ now = time.monotonic
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", default="Qwen/Qwen3-Omni-30B-A3B-Instruct")
-    p.add_argument("--backend", choices=["python", "python_batch", "rust_helper", "rust"], required=True)
+    p.add_argument("--campaign", choices=["legacy", "full"], default="legacy")
+    p.add_argument("--backend", choices=["python", "python_batch", "rust_helper", "rust", "rust_full"], required=True)
+    p.add_argument("--tripwires", action="store_true", help="Untimed A/E fallback probe, excluded from timing")
     p.add_argument("--deploy-config", type=Path, help="Base Qwen3-Omni configuration before benchmark overrides")
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--mode", choices=["atomic", "locked"], default="atomic")
     p.add_argument("--full-payload", action="store_true")
     p.add_argument("--warmup", type=int, default=2)
-    p.add_argument("--c1", type=int, default=20)
-    p.add_argument("--c8", type=int, default=32)
-    p.add_argument("--rate", type=float, default=2.0, help="Open-loop offered requests/s at concurrency 8")
+    p.add_argument("--c1", type=int)
+    p.add_argument("--c8", type=int)
+    p.add_argument("--rate", type=float, help="Legacy open-loop offered requests/s at concurrency 8")
     p.add_argument("--inject-ms", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--request-timeout", type=float, default=240)
@@ -51,11 +59,34 @@ def parse_args():
     for name in ("revision", "tree", "vllm-revision", "model-revision"):
         p.add_argument("--" + name, help="Identifier for archival runs")
     args = p.parse_args()
+    full = args.campaign == "full"
+    if (full and args.backend not in campaign.ARMS) or (not full and args.backend == "rust_full"):
+        p.error("Select python, rust or rust_full for the full campaign; rust_full requires --campaign full")
+    if full and (args.rate is not None or args.label == "A0"):
+        p.error("Full campaigns use a verified closed loop; omit --rate and --label A0")
+    if args.c1 is None:
+        args.c1 = 36 if full else 20
+    if args.c8 is None:
+        args.c8 = 24 if full else 32
+    if args.rate is None and not full:
+        args.rate = 2.0
+    if args.tripwires:
+        if not full or args.backend not in ("python", "rust_full") or args.release or args.label != "main":
+            p.error("Use --tripwires only for separate A/E probes without --release or a control label")
+        args.label = "proof"
+    if full and args.label in ("AA", "injected") and args.backend != "python":
+        p.error("Full campaign controls must use --backend python")
+    if full and args.full_payload and (args.release or args.label == "injected"):
+        p.error("Full-payload delivery has no streaming primary metric; collect descriptive runs without --release")
+    if full and args.release:
+        if args.smoke or args.c1 != 36 or args.c8 < 24:
+            p.error("Full campaign measurements require --c1 36 and --c8 >=24")
+        if args.label == "main" and (args.block not in range(1, 7) or args.position not in range(1, 4)):
+            p.error("Full campaign main launches require --block 1..6 and --position 1..3")
     if args.label == "A0" and (args.backend != "python" or args.release):
         p.error("A0 is an unverified Python diagnostic only")
     if args.release and (
-        args.block is None
-        or args.position is None
+        ((not full or args.label == "main") and (args.block is None or args.position is None))
         or not args.vllm_revision
         or any(
             not value or len(value) != 40 or any(c not in "0123456789abcdef" for c in value)
@@ -68,8 +99,10 @@ def parse_args():
     if args.smoke:
         args.warmup, args.c1, args.c8 = 1, 1, 0
     if (
-        min(args.c1, args.c8, args.inject_ms) < 0
-        or min(args.warmup, args.rate, args.request_timeout) <= 0
+        not all(math.isfinite(v) for v in (args.inject_ms, args.request_timeout))
+        or min(args.c1, args.c8, args.inject_ms) < 0
+        or min(args.warmup, args.request_timeout) <= 0
+        or (args.rate is not None and (not math.isfinite(args.rate) or args.rate <= 0))
         or not (args.c1 or args.c8)
     ):
         p.error("Require warm-up, positive rate and timeout, and at least one measured request")
@@ -120,7 +153,10 @@ def verify_sources(args, root, version):
     if (root / ".git").exists():
         git = ["git", "-C", str(root)]
         revision, tree = subprocess.check_output([*git, "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
-        subprocess.run([*git, "diff", "--quiet", "HEAD", "--", "vllm_omni", "rust"], check=True)
+        paths = ["vllm_omni", "rust"]
+        if args.campaign == "full":
+            paths.append("benchmarks/distributed/omni_connectors")
+        subprocess.run([*git, "diff", "--quiet", "HEAD", "--", *paths], check=True)
         origin = "checkout"
     else:
         revision, tree = ((root / name).read_text().strip() for name in ("REV", "TREE"))
@@ -134,9 +170,10 @@ def metadata(args, scope, deployment_sha256):
     import vllm_omni
 
     versions = {name: importlib.metadata.version(name) for name in ("vllm", "torch", "transformers")}
-    source = verify_sources(args, Path(vllm_omni.__file__).resolve().parents[1], versions["vllm"])
+    root = Path(vllm_omni.__file__).resolve().parents[1]
+    source = verify_sources(args, root, versions["vllm"])
     ext = None
-    if args.backend in ("rust", "rust_helper"):
+    if args.backend in ("rust", "rust_helper", "rust_full"):
         import _omni_shm
 
         ext = hashlib.sha256(Path(_omni_shm.__file__).read_bytes()).hexdigest()
@@ -157,6 +194,7 @@ def metadata(args, scope, deployment_sha256):
         deployment_sha256=deployment_sha256,
         extension_sha256=ext,
         question=QUESTION,
+        **(campaign.provenance(root, ext) if args.campaign == "full" else {}),
     )
 
 
@@ -277,6 +315,40 @@ def p99(data):
     return float(np.percentile(data, 99)) if data else None
 
 
+async def attest(engine, args, start, phase, previous, log):
+    """Wait for the final terminal and its acknowledgement outside the meter."""
+    if not campaign.need_coverage(vars(args)):
+        return None
+    deadline = now() + 15
+    polls = 0
+    reports, issues = [], []
+    while True:
+        polls += 1
+        try:
+            raw = await engine.collective_rpc(
+                "get_omni_connector_coverage", timeout=max(0.1, deadline - now()), stage_ids=[0, 1, 2]
+            )
+        except (TimeoutError, asyncio.TimeoutError):
+            log("coverage", phase=phase, reports=reports, polls=polls, issues=[*issues, "coverage RPC timed out"])
+            raise
+        if (
+            not isinstance(raw, (list, tuple))
+            or len(raw) != 3
+            or any(not isinstance(stage, (tuple, list)) or len(stage) != 1 for stage in raw)
+        ):
+            raise RuntimeError("Expected coverage for a single rank on all three stages")
+        reports = [stage[0] for stage in raw]
+        issues = campaign.coverage_errors(
+            vars(args), start["scope"], start["extension_sha256"], reports, previous, getattr(args, phase, 0)
+        )
+        if not issues or now() >= deadline:
+            log("coverage", phase=phase, reports=reports, polls=polls, issues=issues)
+            if issues:
+                raise RuntimeError(f"Failed {phase} coverage: {issues}")
+            return reports
+        await asyncio.sleep(0.05)
+
+
 async def benchmark(args, log):
     import torch
 
@@ -285,7 +357,12 @@ async def benchmark(args, log):
 
     scope = uuid.uuid4().hex
     deploy, fingerprint = deployment(args, scope)
-    log("start", **metadata(args, scope, fingerprint))
+    start_record = metadata(args, scope, fingerprint)
+    if args.campaign == "full":
+        start_record["record_type"] = "full_payload" if args.full_payload else "streaming"
+        if args.backend in ("rust", "rust_full") and not args.smoke and not campaign.valid_build(start_record):
+            raise ValueError("Missing or mismatched native release manifest; run qwen3_campaign.py --record-build")
+    log("start", **start_record)
     kwargs = {"revision": args.model_revision} if args.model_revision and not Path(args.model).is_dir() else {}
     engine = AsyncOmni(model=args.model, deploy_config=deploy, stage_init_timeout=960, **kwargs)
     sample = args.output_dir / "sample.wav"
@@ -353,16 +430,20 @@ async def benchmark(args, log):
         meter = Meter(scope, args.mode)
         slots = asyncio.Semaphore(limit)
         failures = cancellations = saturated = 0
+        active = peak = 0
+        closed_loop = args.campaign == "full"
         lag = [0.0] * count
 
         async def offered(i):
-            nonlocal failures, cancellations, saturated
-            due = origin + i / args.rate if limit > 1 else None
+            nonlocal failures, cancellations, saturated, active, peak
+            due = origin + i / args.rate if limit > 1 and not closed_loop else None
             if due is not None and due > now():
                 await asyncio.sleep(due - now())
             if due is not None and slots.locked():
                 saturated += 1
             async with slots:
+                active += 1
+                peak = max(peak, active)
                 start = now() if due is None else due
                 lag[i] = now() - start
                 try:
@@ -372,6 +453,8 @@ async def benchmark(args, log):
                     cancellations += int(isinstance(exc, asyncio.TimeoutError))
                     log("error", phase=phase, index=i, error=repr(exc)[:500])
                     return None
+                finally:
+                    active -= 1
 
         try:
             pss_before = meter.pss()
@@ -402,8 +485,10 @@ async def benchmark(args, log):
             cpu_s=cpu,
             cpu_per_success=sum(cpu.values()) / len(ok) if ok else None,
             exploratory=len(gaps) < 100,
+            **(dict(gap_reason="not_applicable") if closed_loop and not gaps else {}),
             pss_before=pss_before,
             pss_after=meter.pss(),
+            **(dict(load_model="closed_loop", origin=origin, limit=limit, peak_inflight=peak) if closed_loop else {}),
             **memory,
         )
         if failures:
@@ -411,12 +496,16 @@ async def benchmark(args, log):
 
     try:
         await verify(engine, args, scope, log)
+        reports = await attest(engine, args, start_record, "startup", None, log)
         for i in range(args.warmup):
             await asyncio.wait_for(request("warmup", i, now()), timeout=args.request_timeout)
+        reports = await attest(engine, args, start_record, "warmup", reports, log)
         if args.c1:
             await measure("c1", args.c1, 1)
+            reports = await attest(engine, args, start_record, "c1", reports, log)
         if args.c8:
             await measure("c8", args.c8, 8)
+            await attest(engine, args, start_record, "c8", reports, log)
     finally:
         engine.shutdown()
     log("complete")
@@ -426,6 +515,11 @@ def main():
     args = parse_args()
     os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     os.environ["VLLM_OMNI_CONNECTOR_BACKEND"] = args.backend
+    flag = "VLLM_OMNI_CONNECTOR_TRIPWIRES"
+    if args.tripwires:
+        os.environ[flag] = "1"
+    else:
+        os.environ.pop(flag, None)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "results.jsonl").open("x") as out:
 

@@ -13,12 +13,22 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import t
 
+if __package__:
+    from . import qwen3_campaign as full
+else:
+    import qwen3_campaign as full
+
 ARMS = ("python", "python_batch", "rust_helper", "rust")
 FIELDS = ("text", "samples", "lengths", "sr", "audio_sha256")
 METRICS = ("gap_p99", "ttfa_p99", "e2e_p99", "throughput", "cpu_per_success", "sampled_peak_rss", "sampled_peak_unread")
 
 
-def plan(blocks, seed):
+def plan(blocks, seed, campaign="legacy"):
+    if campaign == "full":
+        if blocks != full.BLOCKS:
+            raise ValueError("The full campaign needs exactly six blocks")
+        yield from full.plan(seed)
+        return
     rng = random.Random(seed)
     for block in range(1, blocks + 1):
         arms = list(ARMS)
@@ -97,6 +107,8 @@ def validate_records(args, records, requests, summaries):
             ):
                 yield "requested count or failure mismatch"
     expected = Counter(start=1, verified=1, complete=1, request=sum(counts.values()), summary=len(phases))
+    if full.need_coverage(args):
+        expected["coverage"] = len(counts) + 1
     if Counter(r["kind"] for r in records) != expected:
         yield "missing, duplicate or failed record"
     times = [r.get("t") for r in records]
@@ -148,20 +160,44 @@ def load(path):
         elif r["kind"] == "summary":
             summaries[r["phase"]] = r
     issues = set(validate_records(args, records, requests, summaries))
+    is_full = args.get("campaign") == "full"
+    if is_full:
+        issues.update(full.validate(args, records, requests, summaries, verified))
     # Preserve environment and effective workload equality separately
     # from the observed outputs, which can legitimately diverge.
-    signature = [
-        args.get(k)
-        for k in ("model", "model_revision", "vllm_revision", "tree", "revision", "seed", "warmup", "c1", "c8", "rate")
-    ]
-    signature.extend(
+    inputs = [args.get(k) for k in ("model", "model_revision", "vllm_revision", "tree", "revision", "seed")]
+    workload = [args.get(k) for k in ("warmup", "c1", "c8", "rate")]
+    environment = [
         start.get(k) for k in ("driver_sha256", "deployment_sha256", "cpus", "visible", "cards", "versions", "question")
-    )
-    signature.append(verified.get("sampling"))
+    ]
+    environment.append(verified.get("sampling"))
+    identity = None
+    if is_full:
+        environment.extend(
+            start.get(k)
+            for k in (
+                "protocol_sha256",
+                "tripwire_sha256",
+                "rust_sha256",
+                "lock_sha256",
+                "module_sha256",
+                "host_boot_sha256",
+                "kernel",
+                "python",
+                "source",
+            )
+        )
+        environment.extend(args.get(k) for k in ("mode", "full_payload", "request_timeout", "campaign"))
+        # A separate instrumentation probe uses a smaller request count.
+        # Preserve every other input, worker configuration and build field.
+        identity = inputs + environment
     if verified.get("reports"):
         expected = [[[i, args["backend"], start["scope"], args["mode"] == "atomic"]] for i in range(3)]
         if verified["reports"] != expected:
-            raise ValueError(f"Worker identity mismatch in {path}")
+            if is_full:
+                issues.add("worker identity mismatch")
+            else:
+                raise ValueError(f"Worker identity mismatch in {path}")
     for phase, summary in summaries.items():
         events = requests[phase].values()
         gaps = [g for r in events for g in np.diff(r["delivered"])]
@@ -180,7 +216,11 @@ def load(path):
         args=args,
         requests=requests,
         summaries=summaries,
-        signature=signature,
+        signature=inputs + workload + environment,
+        identity=identity,
+        modules=start.get("module_sha256"),
+        rust_sha256=start.get("rust_sha256"),
+        coverage={r["phase"]: r["reports"] for r in records if r["kind"] == "coverage"},
         verified=bool(verified.get("reports")),
         pinned=bool(
             start.get("source")
@@ -189,6 +229,7 @@ def load(path):
             and args.get("vllm_revision")
         ),
         extension=start.get("extension_sha256"),
+        build_sha256=start.get("build_sha256"),
         complete=records[-1]["kind"] == "complete",
         errors=sum(r["kind"] == "error" for r in records),
     )
@@ -212,6 +253,22 @@ def describe(run):
             )
         }
         phases[phase]["max_start_lag_s"] = max(summary["start_lag_s"], default=None)
+        if args.get("campaign") == "full":
+            gaps_by_position = defaultdict(list)
+            for event in run["requests"][phase].values():
+                for position, gap in enumerate(np.diff(event["delivered"]), 1):
+                    gaps_by_position[position].append(gap)
+            phases[phase].update(
+                peak_inflight=summary.get("peak_inflight"),
+                concurrency=full.concurrency(summary, run["requests"][phase].values()) if not run["issues"] else None,
+                gap_reason=summary.get("gap_reason"),
+                pss_before=summary.get("pss_before"),
+                pss_after=summary.get("pss_after"),
+                gap_by_position={
+                    pos: dict(n=len(gaps), p50=float(np.median(gaps)), p99=float(np.percentile(gaps, 99)))
+                    for pos, gaps in gaps_by_position.items()
+                },
+            )
     return dict(
         path=run["path"],
         scope=run["scope"],
@@ -294,10 +351,162 @@ def calibrate(report, runs, reference):
     )
 
 
-def summarize(runs, seed):
+def _complete(run):
+    return run["verified"] and run["pinned"] and run["complete"] and not run["issues"] and not run["errors"]
+
+
+def _coverage_gate(proofs, reference):
+    reasons = []
+    arms = {run["args"]["backend"]: run for run in proofs}
+    if len(proofs) != 2 or set(arms) != {"python", "rust_full"}:
+        reasons.append("missing or duplicate standalone A/E fallback probes")
+    elif not all(_complete(run) and run["args"]["tripwires"] for run in proofs):
+        reasons.append("invalid fallback probe")
+    elif any(r["args"]["c8"] < 8 or r["args"]["smoke"] or not r["args"]["c1"] for r in proofs):
+        reasons.append("formal fallback evidence requires both c1 and an eight-request c8 phase")
+    else:
+        python, native = arms["python"], arms["rust_full"]
+        if python["signature"] != native["signature"]:
+            reasons.append("fallback probes used different inputs or builds")
+        if reference and any(native[k] != reference[k] for k in ("identity", "extension", "build_sha256")):
+            reasons.append("fallback probes do not attest to the measured build")
+    return dict(passed=not reasons, reasons=reasons, paths=[p["path"] for p in proofs])
+
+
+def _full_controls(report, runs, primary, reference):
+    controls = [r for r in runs if r["args"]["label"] in ("AA", "injected")]
+    aa = sorted((r for r in controls if r["args"]["label"] == "AA"), key=lambda r: r["start"] or 0)
+    valid = (
+        len(aa) == 2
+        and len(controls) == 3
+        and all(_complete(r) and r["args"]["backend"] == "python" for r in controls)
+        and all(r["signature"] == controls[0]["signature"] for r in controls)
+    )
+    if primary:
+        valid = bool(
+            valid
+            and reference
+            and all(r["signature"] == reference["signature"] for r in controls)
+            and all(aa[0]["end"] <= r["start"] <= r["end"] <= aa[1]["start"] for r in primary)
+        )
+    calibrate(report, controls, (reference["signature"], reference["extension"]) if reference else None)
+    report["sensitivity"]["matched_controls"] = valid
+    report["sensitivity"]["detected"] &= valid
+
+
+def _full_intervals(report, groups):
+    # c1 gap E/A is the sole primary contrast. Secondary intervals describe
+    # each component and retain the original direction for throughput.
+    secondary = {}
+    for label, candidate, baseline in (
+        ("E/A", "rust_full", "python"),
+        ("D/A", "rust", "python"),
+        ("E/D", "rust_full", "rust"),
+    ):
+        by_phase = {}
+        for phase in ("c1", "c8"):
+            by_phase[phase] = {}
+            for metric in (*METRICS, "pss_before", "pss_after"):
+                values = [
+                    (arms[candidate]["summaries"][phase].get(metric), arms[baseline]["summaries"][phase].get(metric))
+                    for arms in groups
+                ]
+                # A sampled unread peak can be zero; its ratio is then undefined.
+                if all(x and y and x > 0 and y > 0 for x, y in values):
+                    by_phase[phase][metric] = interval([x / y for x, y in values])
+        report["paired"][label] = by_phase["c1"]["gap_p99"]
+        secondary[label] = by_phase
+    report["metrics"] = secondary
+    report["primary"] = {
+        "contrast": "E/A",
+        "phase": "c1",
+        "metric": "gap_p99",
+        "upper_bound_at_most_0.90": report["paired"]["E/A"]["ci95"][1] <= 0.90,
+    }
+    report["secondary_margin_5pct"] = {
+        phase: {
+            key: values[key]["ci95"][0] >= 0.95 if key == "throughput" else values[key]["ci95"][1] <= 1.05
+            for key in ("ttfa_p99", "e2e_p99", "throughput", "sampled_peak_rss", "pss_after")
+        }
+        for phase, values in secondary["E/A"].items()
+    }
+
+
+def summarize_full(report, runs, seed):
+    if any(r["args"]["full_payload"] for r in runs):
+        if not all(r["args"]["full_payload"] for r in runs):
+            raise ValueError("Keep streaming and full-payload records separate")
+        return {"descriptive_only": True, "eligible": False, "runs": report["runs"]}
+    primary = [r for r in runs if r["args"]["label"] == "main"]
+    proofs = [r for r in runs if r["args"]["label"] == "proof"]
+    groups = defaultdict(list)
+    for run in primary:
+        groups[run["args"]["block"]].append(run)
+    expected = {(row["block"], row["backend"]): row["position"] for row in full.plan(seed)}
+    valid = []
+    reference = None
+    for block in sorted(set(range(1, full.BLOCKS + 1)) | groups.keys(), key=str):
+        group = groups[block]
+        arms = {run["args"]["backend"]: run for run in group}
+        reasons = sorted(set().union(*(r["issues"] for r in group)))
+        if len(group) != len(full.ARMS) or set(arms) != set(full.ARMS):
+            reasons.append("incomplete or duplicate arm")
+        if not block or any(expected.get((block, k)) != r["args"]["position"] for k, r in arms.items()):
+            reasons.append("order differs from the balanced randomized plan")
+        if any(not (_complete(r) and r["args"]["release"]) for r in group):
+            reasons.append("incomplete, failed or exploratory launch")
+        if any(r["signature"] != group[0]["signature"] for r in group):
+            reasons.append("environment or input mismatch")
+        if (
+            "rust_full" in arms
+            and "rust" in arms
+            and (
+                not arms["rust_full"]["extension"]
+                or any(arms["rust_full"][k] != arms["rust"][k] for k in ("extension", "build_sha256"))
+            )
+        ):
+            reasons.append("D/E extension mismatch")
+        if any(s.get("gaps", 0) < 100 or not s.get("gap_p99") for s in (r["summaries"].get("c1", {}) for r in group)):
+            reasons.append("fewer than 100 c1 gaps or missing p99")
+        if not reasons:
+            candidate = arms["rust_full"]
+            if reference is None:
+                reference = candidate
+            elif any(candidate[k] != reference[k] for k in ("signature", "extension", "build_sha256")):
+                reasons.append("campaign hardware, deployment, driver, input or build mismatch")
+        if reasons:
+            report["excluded_blocks"][str(block)] = reasons
+            continue
+        valid.append(arms)
+        for phase in ("c1", "c8"):
+            for name in ("python", "rust"):
+                report["divergence"][f"{block}/{phase}/{name}"] = divergence(
+                    arms["rust_full"]["requests"][phase], arms[name]["requests"][phase]
+                )
+    report["coverage_gate"] = _coverage_gate(proofs, reference)
+    _full_controls(report, runs, primary, reference)
+    report["changed_control_modules_since_m5"] = (
+        sorted(k for k, v in full.CONTROL.items() if reference["modules"][k] != v) if reference else None
+    )
+    report["rust_sources_changed_since_m5"] = reference["rust_sha256"] != full.M5_RUST if reference else None
+    if len(valid) == full.BLOCKS and not report["excluded_blocks"] and report["coverage_gate"]["passed"]:
+        _full_intervals(report, valid)
+    c1 = [comparison for key, comparison in report["divergence"].items() if "/c1/" in key]
+    report["c1_outputs_match"] = len(c1) == 2 * full.BLOCKS and all(
+        not d["unpaired"] and not any(d["differing"].values()) for d in c1
+    )
+    report["eligible"] = bool(report["paired"] and report["sensitivity"]["detected"] and report["c1_outputs_match"])
+    return report
+
+
+def summarize(runs, seed, campaign="legacy"):
+    if any(r["args"].get("campaign", "legacy") != campaign for r in runs):
+        raise ValueError("Keep legacy and full records separate and select the matching --campaign")
     runs = [dict(r, issues=set(r["issues"])) for r in runs]
     check_launches(runs)
     report = {"runs": [describe(r) for r in runs], "paired": {}, "divergence": {}, "excluded_blocks": {}}
+    if campaign == "full":
+        return summarize_full(report, runs, seed)
     primary = [r for r in runs if r["args"]["label"] == "main"]
     blocks = defaultdict(list)
     for r in primary:
@@ -356,9 +565,12 @@ def main():
     parser.add_argument("directory", nargs="?", type=Path)
     parser.add_argument("--plan", type=int)
     parser.add_argument("--order-seed", type=int, default=42)
+    parser.add_argument("--campaign", choices=("legacy", "full"), default="legacy")
     args = parser.parse_args()
     if args.plan:
-        print(json.dumps(list(plan(args.plan, args.order_seed)), indent=2))
+        if args.campaign == "full" and args.plan != full.BLOCKS:
+            parser.error("Full campaigns require --plan 6")
+        print(json.dumps(list(plan(args.plan, args.order_seed, args.campaign)), indent=2))
         return
     if not args.directory:
         parser.error("Supply a run directory or --plan")
@@ -374,7 +586,7 @@ def main():
     if not groups and not empty:
         parser.error("No results.jsonl files")
     check_launches([r for group in groups.values() for r in group])
-    report = {k: summarize(v, args.order_seed) for k, v in groups.items()}
+    report = {k: summarize(v, args.order_seed, args.campaign) for k, v in groups.items()}
     if empty:
         report["empty_logs"] = empty
     print(json.dumps(report, indent=2, allow_nan=False))

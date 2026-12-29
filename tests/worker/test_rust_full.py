@@ -419,6 +419,45 @@ def test_tripwire_positive_control_and_restore(monkeypatch):
     assert omni_ar_model_runner.partition_flat_payload is original
 
 
+@pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+def test_partition_tripwire_static_methods(async_chunk, strict, monkeypatch):
+    import numpy as np
+
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "rust_full" if strict else "python")
+    starts, scheduled = np.array([0, 2]), np.array([2])
+    audio = torch.arange(6).reshape(2, 3)
+    output = {"codes": {"audio": audio}}
+    args: tuple
+    if async_chunk:
+        name = "_build_async_chunk_outputs_from_mm"
+        args = (output, starts, scheduled, 1, 2)
+    else:
+        name = "_build_pooler_output_from_cpu"
+        args = (None, output, starts, scheduled, 1)
+    original = vars(OmniARModelRunner)[name]
+    guard = WorkerTripwires(strict=strict)
+    try:
+        assert isinstance(vars(OmniARModelRunner)[name], staticmethod)
+        runner = object.__new__(OmniARModelRunner)
+        # Instance access must not insert an implicit self argument.
+        build = getattr(runner, name)
+        assert build is getattr(OmniARModelRunner, name)
+        if strict:
+            with pytest.raises(RuntimeError, match="python_snapshot.*" + name):
+                build(*args)
+        else:
+            rows = build(*args)
+            payload = rows[0][0] if async_chunk else rows[0]
+            torch.testing.assert_close(payload["codes.audio"], audio)
+        assert guard.snapshot()["counts"]["python_snapshot"] > 0
+    finally:
+        guard.close()
+    assert vars(OmniARModelRunner)[name] is original
+
+
 def test_tripwire_counts_even_a_swallowed_fallback():
     from vllm_omni.worker import omni_ar_model_runner
 
@@ -655,8 +694,16 @@ def test_legacy_rpc_reports_actual_outstanding_work(monkeypatch, native, backend
         assert not any(first["outstanding"].values())
         if backend == "rust":
             assert first["extension_sha256"] == _digest(native)
+            assert first["transport"] == {"accepted": 0, "discarded_claims": 0}
+            plane.register_receivers([OmniChunkRecvHandle("r", "s")])
+            _until(lambda: worker.get_omni_connector_coverage()["transport"]["accepted"] == 1)
+            assert first["transport"]["accepted"] == 0
+        else:
+            assert "transport" not in first
         plane.register_request(_request())
         pending = worker.get_omni_connector_coverage()
+        if backend == "rust":
+            assert pending["transport"] == {"accepted": 1, "discarded_claims": 0}
         assert not pending["quiescent"] and pending["outstanding"]["active"] == 1
         plane.abort_requests({"r"})
         _until(lambda: worker.get_omni_connector_coverage()["quiescent"])

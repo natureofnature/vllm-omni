@@ -100,8 +100,14 @@ class OmniWorkerMixin:
             from vllm_omni.worker.rust_full import _digest
 
             native = sys.modules["_omni_shm"]
-            if not isinstance(plane._rust_connector._runtime, native.Runtime):
+            connector = plane._rust_connector
+            if not isinstance(connector._runtime, native.Runtime):
                 raise RuntimeError("Unrecognized Rust connector extension")
+            with connector._admission:
+                report["transport"] = {
+                    "accepted": connector._sequence,
+                    "discarded_claims": connector._runtime.discarded_claims,
+                }
             report["extension_sha256"] = _digest(native)
         return report
 
