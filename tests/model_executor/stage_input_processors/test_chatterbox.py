@@ -215,6 +215,17 @@ def chunk_sequence(payloads: list[OmniPayloadStruct]) -> list[tuple]:
     ]
 
 
+def wait_for_send_cleanup(plane: OmniRunnerDataPlane, external_id: str) -> None:
+    """Wait for the final publication to release its file lock and cleanup hold."""
+    deadline = time.monotonic() + DELIVERY_SECONDS
+    while True:
+        with plane._lock:
+            if not plane._pending_save_counts.get(external_id):
+                return
+        assert time.monotonic() < deadline, f"send cleanup timed out for {external_id}"
+        time.sleep(0.001)
+
+
 def streamed_payloads(
     plane: OmniRunnerDataPlane, receiver: SharedMemoryConnector, prompt: dict, tokens: list[int], capped: bool = False
 ) -> list[OmniPayloadStruct]:
@@ -240,6 +251,7 @@ def streamed_payloads(
     # A step already in flight when the request stopped: its token is not the request's.
     plane.complete_outputs(req_ids=["internal-id"], inter_stage_outputs=[step_payload], sampled_token_ids=[[17]])
     plane.request_terminal({"internal-id"})
+    wait_for_send_cleanup(plane, external_id)
     payloads += received(receiver, external_id, len(payloads))
     # Nothing was added to the transport, and its cleanup freed both entries.
     assert set(vars(plane)) == attributes
@@ -431,6 +443,7 @@ def test_a_stream_aborted_between_chunks_is_flushed_and_freed(
     assert set(plane.request_payload) == set(plane.code_prompt_token_ids) == {external_id}
 
     plane.abort_requests({"internal-id"})
+    wait_for_send_cleanup(plane, external_id)
 
     assert chunk_sequence(received(receiver, external_id, 0)) == [
         (tokens[:23], 0, 0, False, False, ["embedding", "speech_feat", "speech_token"]),
