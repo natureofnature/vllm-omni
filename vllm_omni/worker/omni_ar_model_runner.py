@@ -16,7 +16,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from importlib import import_module
 from types import ModuleType
@@ -46,6 +46,7 @@ from vllm_omni.data_entry_keys import (
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
+from vllm_omni.distributed.omni_connectors.native_kv import KVTransfer, native_kv_requested, owns_native_kv
 from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
 from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -164,8 +165,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.kv_transfer_manager: OmniKVTransferManager | None = None
+        self.kv_transfer_manager: KVTransfer | None = None
         self._kv_extracted_req_ids: list[str] | None = None
+        self._kv_failed_req_ids: dict[str, str] | None = None
         self._async_mm_snapshot_slots: list[dict[tuple[Any, ...], torch.Tensor]] = [{} for _ in range(4)]
         self._async_mm_snapshot_events: list[torch.cuda.Event | None] = [None] * 4
         self._async_mm_snapshot_pending = [False] * 4
@@ -201,10 +203,20 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 "MRv2 AR speculative decoding requires a rejection sampler; check the model's custom sampler"
             )
 
-    def _ensure_kv_transfer_manager(self) -> OmniKVTransferManager:
+    def _ensure_kv_transfer_manager(self) -> KVTransfer:
         if self.kv_transfer_manager is None:
             self.kv_transfer_manager = OmniKVTransferManager.from_vllm_config(self.vllm_config, self.model_config)
         return self.kv_transfer_manager
+
+    def shutdown(self) -> None:
+        # AR extraction is synchronous and owns its own outbound KV endpoint.
+        # The MRv2 plane drains its separate stage-output runtime in super().
+        try:
+            manager = getattr(self, "kv_transfer_manager", None)
+            if manager is not None and owns_native_kv(manager):
+                manager.close()
+        finally:
+            super().shutdown()
 
     # ------------------------------------------------------------------
     # execute_model: KV transfer pre-hook + delegate to super
@@ -350,9 +362,24 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # before the next step exports the finished requests' KV caches.
             if callable(flush_pending_metadata):
                 flush_pending_metadata(state.input_batch.req_ids)
+        if not dummy_run and state is None and getattr(self, "_kv_failed_req_ids", None) is not None:
+            # no_forward may return vLLM's process-global empty singleton.
+            # Attach outcomes to a fresh output, never to the singleton.
+            output = self._take_idle_kv_outcomes(output)
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
         return output
+
+    def _take_idle_kv_outcomes(self, output: ModelRunnerOutput | None) -> OmniModelRunnerOutput:
+        if output is None:
+            owned = OmniModelRunnerOutput(req_ids=[])
+        elif isinstance(output, OmniModelRunnerOutput):
+            owned = replace(output)
+        else:
+            owned = OmniModelRunnerOutput(**{f.name: getattr(output, f.name) for f in fields(ModelRunnerOutput)})
+        owned.kv_extracted_req_ids, self._kv_extracted_req_ids = self._kv_extracted_req_ids, None
+        owned.kv_failed_req_ids, self._kv_failed_req_ids = self._kv_failed_req_ids, None
+        return owned
 
     @torch.inference_mode()
     def _finalize_runner_output(
@@ -387,8 +414,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._pending_duplex_draft = None
+        if self.execute_model_state is None and getattr(self, "_kv_failed_req_ids", None) is not None:
+            return self._take_idle_kv_outcomes(None)
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
+        kv_failed, self._kv_failed_req_ids = getattr(self, "_kv_failed_req_ids", None), None
 
         if self.execute_model_state is None:
             return None
@@ -590,6 +620,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             kv_connector_output=None,
         )
         model_runner_output.kv_extracted_req_ids = kv_extracted
+        model_runner_output.kv_failed_req_ids = kv_failed
         model_runner_output._async_chunk = bool(getattr(self.model_config, "async_chunk", False))
         if encoded_capture:
             model_runner_output.action_capture_payloads = [encoded_capture.get(rid) for rid in input_batch.req_ids]
@@ -1052,14 +1083,22 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
 
     def _handle_kv_transfer_pre(self, scheduler_output: SchedulerOutput) -> None:
+        released = getattr(scheduler_output, "finished_req_ids", ())
+        # The same scheduler output is broadcast to every TP worker. Only a
+        # globally empty step can skip the sender collective. Once entered,
+        # all ranks must submit in lockstep, including a local empty cohort.
         finished: dict = getattr(scheduler_output, "finished_requests_needing_kv_transfer", {})
         if not finished:
+            owner = getattr(self, "kv_transfer_manager", None)
+            if released and owner is not None and owns_native_kv(owner):
+                owner.abort_requests(list(released))
             return
 
         kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
-        if kv_caches is None:
+        if kv_caches is None and not native_kv_requested():
             return
 
+        mgr = self._ensure_kv_transfer_manager()
         if hasattr(self.model, "get_kv_transfer_metadata"):
             for req_id, data in finished.items():
                 try:
@@ -1068,14 +1107,32 @@ class OmniARModelRunner(OmniGPUModelRunner):
                         existing = data.get("custom_metadata") or {}
                         existing.update(meta)
                         data["custom_metadata"] = existing
-                except Exception:
+                except Exception as exc:
+                    if owns_native_kv(mgr):
+                        data["_kv_metadata_error"] = str(exc)
                     logger.warning(
                         "Failed to get KV transfer metadata for %s",
                         req_id,
                         exc_info=True,
                     )
 
-        mgr = self._ensure_kv_transfer_manager()
+        if owns_native_kv(mgr):
+            try:
+                self._kv_extracted_req_ids, self._kv_failed_req_ids = mgr.send_outcomes(
+                    finished_reqs=finished,
+                    kv_caches=kv_caches if kv_caches is not None else [],
+                    block_size=self.cache_config.block_size,
+                    cache_dtype=str(self.cache_config.cache_dtype),
+                    request_id_sources=(self.req_states.req_id_to_index, self.model_state.intermediate_buffer.buffers),
+                )
+            finally:
+                # The scheduler can retire an ID in the same step that
+                # submits its held KV lease. Release after the verdict.
+                if released:
+                    mgr.abort_requests(list(released))
+            return
+        if kv_caches is None:
+            return
         self._kv_extracted_req_ids = mgr.handle_finished_requests_kv_transfer(
             finished_reqs=finished,
             kv_caches=kv_caches,

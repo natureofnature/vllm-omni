@@ -11,12 +11,13 @@ import threading
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.logger import init_logger
 
 from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+from vllm_omni.distributed.omni_connectors.native_kv import KVTransfer, owns_native_kv
 from vllm_omni.distributed.omni_connectors.utils.config import (
     ConnectorSpec,
     get_stage_connector_role,
@@ -37,9 +38,7 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.omni_connectors.connectors.base import (
         OmniConnectorBase,
     )
-    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
-        OmniKVTransferManager,
-    )
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
 
 
 def needs_omni_connector(model_config: Any) -> bool:
@@ -183,7 +182,7 @@ class _OmniConnectorRuntimeMixin:
     def init_omni_connectors(
         self,
         model_config: OmniModelConfig,
-        kv_transfer_manager: OmniKVTransferManager | None = None,
+        kv_transfer_manager: KVTransfer | None = None,
         *,
         synchronous: bool = False,
     ) -> None:
@@ -262,11 +261,12 @@ class _OmniConnectorRuntimeMixin:
         self._from_tp: int = rank_cfg["from_tp"]
         self._to_tp: int = rank_cfg["to_tp"]
         self._local_rank: int = rank_cfg["local_rank"]
-        if self._kv_transfer_manager is not None and not synchronous:
-            self._kv_transfer_manager.kv_send_key_builder = self.get_rank_aware_kv_send_keys
-            self._kv_transfer_manager.kv_recv_key_builder = self.get_rank_aware_kv_keys
-            self._kv_transfer_manager.kv_payload_merger = self._merge_rank_sharded_kv_payloads
-            self._kv_transfer_manager.kv_payload_slicer = self._slice_rank_sharded_kv_payload
+        if self._kv_transfer_manager is not None and not synchronous and not owns_native_kv(self._kv_transfer_manager):
+            legacy = cast("OmniKVTransferManager", self._kv_transfer_manager)
+            legacy.kv_send_key_builder = self.get_rank_aware_kv_send_keys
+            legacy.kv_recv_key_builder = self.get_rank_aware_kv_keys
+            legacy.kv_payload_merger = self._merge_rank_sharded_kv_payloads
+            legacy.kv_payload_slicer = self._slice_rank_sharded_kv_payload
 
         self._put_req_chunk: dict[str, int] = defaultdict(int)
         self._get_req_chunk: dict[str, int] = defaultdict(int)
@@ -745,6 +745,8 @@ class _OmniConnectorRuntimeMixin:
         if active_requests is not None and request_id not in active_requests:
             logger.debug("Skip receiving KV cache for inactive request %s", request_id)
             return False
+        if owns_native_kv(self._kv_transfer_manager):
+            return self._kv_transfer_manager.receive_multi_kv_cache(req, cfg_kv_collect_func, target_device)
 
         primary_ok = False
         data, _size = self.recv_kv_cache(request_id, target_device=target_device)

@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Construct the KV owner once, after the stage's process groups exist."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable
+from typing import Any, Protocol, TypeGuard, cast
+
+from .factory import OmniConnectorFactory, native_connector_module
+from .utils.config import ConnectorSpec
+
+
+class KVTransfer(Protocol):
+    """Runner ABI shared by the Python manager and the frozen Rust session."""
+
+    @property
+    def config(self) -> Any: ...
+
+    @property
+    def connector(self) -> Any: ...
+
+    @property
+    def tp_topology(self) -> Any: ...
+
+    @property
+    def send_stages(self) -> tuple[str | None, str | None]: ...
+
+    @property
+    def recv_stages(self) -> tuple[str | None, str | None]: ...
+
+    def close(self) -> None: ...
+
+    def update_sender_info(self, sender_info: dict[str, Any], sender_stage_id: str | int | None = None) -> None: ...
+
+    def handle_finished_requests_kv_transfer(
+        self,
+        finished_reqs: dict[str, dict[str, Any]],
+        kv_caches: list[Any],
+        block_size: int,
+        cache_dtype: str,
+        request_id_resolver: Callable[[str], str] | None = None,
+    ) -> list[str]: ...
+
+    def receive_kv_cache_for_request(
+        self,
+        request_id: str,
+        target_device: Any | None = None,
+        *,
+        sender_info: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any] | None, int]: ...
+
+    def apply_kv_cache_to_request(self, req: Any, data: dict[str, Any]) -> None: ...
+
+    def receive_kv_cache(self, req: Any, target_device: Any | None = None) -> bool: ...
+
+    def receive_multi_kv_cache(
+        self, req: Any, cfg_kv_collect_func: Callable | None = None, target_device: Any | None = None
+    ) -> bool: ...
+
+    def receive_multi_kv_cache_distributed(
+        self, req: Any, cfg_kv_collect_func: Callable | None = None, target_device: Any | None = None
+    ) -> bool: ...
+
+    def consume_and_distribute_kv_cache(self, req: Any, target_device: Any | None = None) -> bool: ...
+
+    def start_prefetch(self, kv_prefetch_job: Any, target_device: Any | None = None) -> None: ...
+
+    def consume_prefetched_kv(self, req: Any) -> tuple[dict[str, Any] | None, int]: ...
+
+    def wait_prefetch(self, timeout: float | None = None) -> bool: ...
+
+    def shutdown_prefetch(self) -> None: ...
+
+
+def native_kv_requested() -> bool:
+    """Transport-only implementation=rust still uses the Python manager."""
+    return os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
+
+
+class NativeKVTransfer(KVTransfer, Protocol):
+    def send_outcomes(
+        self,
+        finished_reqs: dict[str, dict[str, Any]],
+        kv_caches: list[Any],
+        block_size: int,
+        cache_dtype: str,
+        *,
+        request_id_sources: tuple[Any, Any] | None = None,
+    ) -> tuple[list[str], dict[str, str]]: ...
+
+    def abort_requests(self, ids: list[str]) -> None: ...
+
+
+def owns_native_kv(manager: object) -> TypeGuard[NativeKVTransfer]:
+    """Use the selected session's ABI until teardown, including during shutdown."""
+    return type(manager) is getattr(sys.modules.get("_omni_shm"), "KVTransfer", None)
+
+
+def _groups() -> dict[str, Any]:
+    from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+
+    from vllm_omni.diffusion.distributed.parallel_state import get_cfg_group, get_sp_group, get_world_group
+
+    result = {}
+    for name, lookup in (
+        ("tp", get_tp_group),
+        ("pp", get_pp_group),
+        ("world", get_world_group),
+        ("cfg", get_cfg_group),
+        ("sp", get_sp_group),
+    ):
+        try:
+            result[name] = lookup()
+        except AssertionError:
+            # An uninitialized, optional group has no peers. Rust checks
+            # configured rank mappings against the real local group size.
+            pass
+    return result
+
+
+def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        raise ValueError("native KV configuration must be a mapping")
+    connector = cfg.get("connector_config")
+    name = ""
+    if connector is not None:
+        if not isinstance(connector, dict) or not isinstance(connector.get("type"), str) or not connector["type"]:
+            raise ValueError("native KV connector_config requires a type")
+        name = connector["type"]
+    module = native_connector_module(name)
+    if getattr(module, "KV_TRANSFER_API_VERSION", None) != 1:
+        raise RuntimeError("rust_full requires native KV transfer API version 1")
+    groups = _groups() if connector is not None else {}
+    endpoint = None
+    if connector is not None:
+        extra = {k: v for k, v in connector.items() if k != "type"}
+        if cfg.get("stage_id") is not None and extra.get("stage_id") is None:
+            extra["stage_id"] = cfg["stage_id"]
+        endpoint = OmniConnectorFactory.create_connector(ConnectorSpec(name=name, extra=extra))
+    try:
+        return cast(KVTransfer, module.KVTransfer(cfg, endpoint, groups, collector))
+    except BaseException:
+        if endpoint is not None:
+            endpoint.close()
+        raise

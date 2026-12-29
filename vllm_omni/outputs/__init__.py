@@ -91,6 +91,9 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # IDs of requests whose KV cache has been extracted from GPU/NPU to CPU.
     # The Scheduler can safely free the block tables for these requests.
     kv_extracted_req_ids: list[str] | None = None
+    # A failed native send releases its source lease without signalling
+    # that a downstream worker can consume this request's KV.
+    kv_failed_req_ids: dict[str, str] | None = None
     omni_connector_output: OmniConnectorOutput | None = None
     # True when sampled_token_ids has already been materialized on the host.
     # MRv2 consumers must treat the value as immutable and must not perform

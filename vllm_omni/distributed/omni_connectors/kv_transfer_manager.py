@@ -22,6 +22,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .connectors.base import PermanentTransferError
 from .factory import OmniConnectorFactory
+from .native_kv import KVTransfer, native_kv_requested, open_native_kv
 from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, native_connector_requested
 from .utils.env import expand_env_int
 from .utils.initialization import KV_RANK_PORT_STRIDE
@@ -53,6 +54,15 @@ LayerKV: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 class KVPrefetchConsumeError(RuntimeError):
     """A claimed payload cannot be retried or replaced with a local prefill."""
+
+
+class KVTransferBatchError(RuntimeError):
+    """Native publication completed with one or more request-local failures."""
+
+    def __init__(self, successful: list[str], failures: dict[str, str]) -> None:
+        self.successful = successful
+        self.failures = failures
+        super().__init__(f"KV transfer failed for {len(failures)} requests: {failures}")
 
 
 # A control packet carried by the existing KV object scatter/broadcast.
@@ -370,6 +380,8 @@ class OmniKVTransferManager:
     """
 
     def __init__(self, config: OmniKVCacheConfig, *, async_prefetch: bool = False):
+        if native_kv_requested():
+            raise ValueError("rust_full requires from_od_config or from_vllm_config")
         self.config = config
         self._connector: OmniConnectorBase | Literal[False] | None = None
 
@@ -453,8 +465,12 @@ class OmniKVTransferManager:
     # ------------------------------------------------------------------ #
 
     @classmethod
-    def _create(cls, cfg: dict | None, *, async_prefetch: bool = False) -> "OmniKVTransferManager":
+    def _create(cls, cfg: dict | None, *, async_prefetch: bool = False, collector: Any = None) -> KVTransfer:
         """Create manager from raw config dict."""
+        if native_kv_requested():
+            if cls is not OmniKVTransferManager:
+                raise ValueError("rust_full does not support custom KV manager subclasses")
+            return open_native_kv(cfg, collector)
         if not cfg or not isinstance(cfg, dict):
             return cls(OmniKVCacheConfig(), async_prefetch=async_prefetch)
 
@@ -498,30 +514,37 @@ class OmniKVTransferManager:
         return not (has_companion or cls._receiver_pool_on_device(omni_kv))
 
     @classmethod
-    def from_od_config(cls, config: Any) -> "OmniKVTransferManager":
+    def from_od_config(cls, config: Any) -> KVTransfer:
         """Create from model or OmniDiffusion config."""
         omni_kv = getattr(config, "omni_kv_config", None)
         if isinstance(omni_kv, dict) and omni_kv.get("stage_id") is None:
             connector = omni_kv.get("connector_config")
             if isinstance(connector, dict) and connector.get("type") == "SharedMemoryConnector":
                 omni_kv = {**omni_kv, "stage_id": getattr(config, "stage_id", None)}
-        has_companion = getattr(config, "cfg_kv_collect_func", None) is not None
-        async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=has_companion)
+        collector = getattr(config, "cfg_kv_collect_func", None)
+        if native_kv_requested():
+            return cls._create(omni_kv, collector=collector)
+        async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=collector is not None)
         return cls._create(omni_kv, async_prefetch=async_prefetch)
 
     from_model_config = from_od_config
 
     @classmethod
-    def from_vllm_config(cls, vllm_config: Any, model_config: Any) -> "OmniKVTransferManager":
+    def from_vllm_config(cls, vllm_config: Any, model_config: Any) -> KVTransfer:
         """Create from vllm config with fallback to kv_transfer_config."""
         # Primary: omni_kv_config on model_config — same shape as from_od_config.
-        if isinstance(getattr(model_config, "omni_kv_config", None), dict):
+        cfg = getattr(model_config, "omni_kv_config", None)
+        if isinstance(cfg, dict) or (native_kv_requested() and cfg is not None):
             return cls.from_od_config(model_config)
 
         connector_cfg = cls._connector_cfg_from_kv_transfer(getattr(vllm_config, "kv_transfer_config", None))
+        collector = getattr(model_config, "cfg_kv_collect_func", None)
         if connector_cfg is not None:
-            return cls._create({"connector_config": connector_cfg})
-        return cls(OmniKVCacheConfig())
+            cfg = {"connector_config": connector_cfg}
+            if native_kv_requested():
+                cfg["stage_id"] = getattr(model_config, "stage_id", None)
+            return cls._create(cfg, collector=collector)
+        return cls._create(None, collector=collector)
 
     @staticmethod
     def _connector_cfg_from_kv_transfer(kv_cfg: Any) -> dict | None:

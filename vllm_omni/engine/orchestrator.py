@@ -3286,6 +3286,22 @@ class OrchestratorBase:
         raw_outputs: EngineCoreOutputs,
     ) -> None:
         """Forward split requests once stage-0 KV is ready."""
+        # A finished AR request may already have submitted its downstream
+        # stage. Resolve a late lease failure before routing any ready
+        # sibling in this same poll, including CFG and parallel samples.
+        for raw_output in raw_outputs.outputs:
+            params = getattr(raw_output, "kv_transfer_params", None)
+            if not isinstance(params, dict) or not params.get("kv_error"):
+                continue
+            req_id = raw_output.request_id
+            if req_id not in self.request_states:
+                parent_id = self._cfg_tracker.get_parent_id(req_id) or self.stage_pools[
+                    stage_id
+                ].parallel_sample_parent_id(req_id)
+                if parent_id is None or parent_id not in self.request_states:
+                    continue
+                req_id = parent_id
+            await self._handle_stage_error(stage_id, raw_output, request_id=req_id, error=str(params["kv_error"]))
         if self.async_chunk:
             return
 

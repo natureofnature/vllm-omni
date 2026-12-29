@@ -472,3 +472,61 @@ def test_pooling_decode_failure_finishes_request_with_error() -> None:
     assert output.finish_reason is FinishReason.ERROR
     assert output.pooling_output is None
     assert "pooling output decode failed" in str(request.stop_reason)
+
+
+@pytest.mark.parametrize("state", ["scheduled", "unscheduled", "held"])
+def test_native_kv_failure_releases_once_without_emitting_ready(state):
+    request = _Request("failed")
+    healthy = _Request("ok")
+    scheduler = _make_scheduler_stub([request, healthy])
+    scheduler._kv_wait_start_ts = {}
+    scheduler._emit_kv_wait_output = MethodType(OmniARScheduler._emit_kv_wait_output, scheduler)
+    scheduler.active_kv_transfers.update({"failed", "ok"})
+    scheduler.pending_stop_after_extraction.add("failed")
+    scheduler.transfer_triggered_requests.update({"failed", "ok"})
+    released = []
+    _bind_request_lifecycle(scheduler, update_request=lambda r, tokens: (tokens, False))
+    free = scheduler._free_request
+
+    def release(req):
+        assert req.request_id in scheduler.transfer_triggered_requests
+        assert req.request_id not in scheduler.active_kv_transfers
+        released.append(req.request_id)
+        return free(req)
+
+    def finish(ids, status):
+        assert tuple(ids) == ("failed",) and status is RequestStatus.FINISHED_ERROR
+        request.status = status
+        release(request)
+
+    scheduler._free_request = release
+    scheduler._free_blocks = release
+    scheduler.finish_requests = finish
+    if state == "held":
+        request.status = RequestStatus.FINISHED_STOPPED
+        scheduler.waiting_for_transfer_free.add("failed")
+    scheduled = state == "scheduled"
+    step = SimpleNamespace(
+        num_scheduled_tokens={"failed": 1} if scheduled else {},
+        scheduled_spec_decode_tokens={},
+        num_invalid_spec_tokens=0,
+    )
+    result = OmniModelRunnerOutput(
+        req_ids=["failed"] if scheduled else [],
+        sampled_token_ids=[[7]] if scheduled else [],
+        kv_extracted_req_ids=["ok"],
+        kv_failed_req_ids={"failed": "publication rejected"},
+    )
+    outputs = OmniARScheduler.update_from_output(scheduler, step, result)[0].outputs
+    failed = [r for r in outputs if r.request_id == "failed"]
+    assert released == ["failed"] and len(failed) == 1
+    assert not scheduler.active_kv_transfers and not scheduler.waiting_for_transfer_free
+    assert "failed" not in scheduler.pending_stop_after_extraction
+    assert "failed" not in scheduler.transfer_triggered_requests
+    assert not (failed[0].kv_transfer_params or {}).get("kv_ready")
+    if state == "held":
+        assert failed[0].kv_transfer_params == {"kv_ready": False, "kv_error": "publication rejected"}
+    else:
+        assert failed[0].finish_reason == FinishReason.ERROR
+        assert failed[0].stop_reason == "publication rejected"
+    assert [r.request_id for r in outputs if (r.kv_transfer_params or {}).get("kv_ready")] == ["ok"]

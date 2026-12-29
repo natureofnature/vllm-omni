@@ -158,12 +158,40 @@ impl NativeEndpoint {
         key: &str,
         obj: &Bound<'_, PyAny>,
     ) -> PyResult<Put> {
+        self.publish_object(py, from, to, key, obj, false)
+    }
+
+    /// A caller that may retry or choose inline output needs a definite
+    /// negative receipt. The SDK may raise even after accepting the data.
+    pub(crate) fn put_strict(
+        &self,
+        py: Python<'_>,
+        from: &str,
+        to: &str,
+        key: &str,
+        obj: &Bound<'_, PyAny>,
+    ) -> PyResult<Put> {
+        self.publish_object(py, from, to, key, obj, true)
+    }
+
+    fn publish_object(
+        &self,
+        py: Python<'_>,
+        from: &str,
+        to: &str,
+        key: &str,
+        obj: &Bound<'_, PyAny>,
+        strict: bool,
+    ) -> PyResult<Put> {
         let bytes = codec::encode(py, obj)?;
         let result = match &*self.lease(py)? {
             Provider::Shm(backend) => shm::publish(py, backend, to, key, &bytes)?,
-            Provider::Store(store) => {
-                store.put(py, &Self::_make_key(key, from, to, self.separator), &bytes)?
-            }
+            Provider::Store(store) => store.put(
+                py,
+                &Self::_make_key(key, from, to, self.separator),
+                &bytes,
+                strict,
+            )?,
         };
         if result.0 {
             self.puts.fetch_add(1, Relaxed);
@@ -276,7 +304,7 @@ impl NativeEndpoint {
         }
     }
 
-    fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
+    pub(crate) fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
         let Some(provider) = self.try_lease(py) else {
             return Ok(false);
         };
@@ -350,7 +378,7 @@ impl NativeEndpoint {
         Ok(metrics)
     }
 
-    fn close(&self, py: Python<'_>) -> PyResult<()> {
+    pub(crate) fn close(&self, py: Python<'_>) -> PyResult<()> {
         let start = Instant::now();
         let provider = py.detach(|| {
             // Concurrent closers must all observe the publication fence.

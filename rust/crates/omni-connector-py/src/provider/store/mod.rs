@@ -100,7 +100,7 @@ impl Store {
         *self.last_error.lock().unwrap() = Some(detail);
     }
 
-    pub fn put(&self, py: Python<'_>, key: &str, bytes: &[u8]) -> PyResult<Put> {
+    pub fn put(&self, py: Python<'_>, key: &str, bytes: &[u8], strict: bool) -> PyResult<Put> {
         {
             let mut active = self.active.lock().unwrap();
             // Reads are non-destructive and own their returned bytes.
@@ -117,7 +117,7 @@ impl Store {
         }
         match result {
             Ok(()) => Ok((true, bytes.len(), None)),
-            Err(e) if sdk_contract_error(py, &e) => {
+            Err(e) if strict || sdk_contract_error(py, &e) => {
                 self.errors.fetch_add(1, Relaxed);
                 Err(permanent(py, e))
             }

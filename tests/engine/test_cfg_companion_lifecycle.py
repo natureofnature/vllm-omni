@@ -384,3 +384,29 @@ async def test_parent_abort_still_expands_to_companions():
     assert not orch._cfg_tracker.is_companion("p__neg")
     aborted = {rid for pool in orch.stage_pools for batch in pool.aborted for rid in batch}
     assert {"p", "p__neg"} <= aborted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["p", "p__neg", "sample"])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_late_kv_failure_aborts_submitted_stage_and_companions(failed, streaming, monkeypatch):
+    orch = _make_orchestrator()
+    orch.async_chunk = streaming
+    orch._cfg_tracker.register_companion("p", "neg", "p__neg")
+    orch.request_states["p"] = _req_state()
+    orch.request_states["p"].stage_submit_ts[1] = 1.0
+    orch.request_states["p__neg"] = _req_state()
+    monkeypatch.setattr(
+        orch.stage_pools[0], "parallel_sample_parent_id", lambda rid: "p" if rid == "sample" else None, raising=False
+    )
+    raw = SimpleNamespace(request_id=failed, kv_transfer_params={"kv_ready": False, "kv_error": "publication failed"})
+    ready = SimpleNamespace(request_id="p", kv_transfer_params={"kv_ready": True})
+    await orch._handle_kv_ready_raw_outputs(0, SimpleNamespace(outputs=[ready, raw, raw]))
+    result = orch.output_async_queue.get_nowait()
+    assert isinstance(result, ErrorMessage)
+    assert result.request_id == "p" and result.error == "publication failed"
+    assert orch.output_async_queue.empty()
+    assert not orch.request_states
+    assert not orch._cfg_tracker.is_companion("p__neg")
+    assert set(orch.stage_pools[1].aborted[0]) == {"p", "p__neg"}
+    assert not orch.stage_pools[1].submitted

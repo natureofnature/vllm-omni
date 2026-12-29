@@ -109,6 +109,7 @@ from vllm_omni.diffusion.worker.utils import (
     merge_stage_durations,
 )
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+from vllm_omni.distributed.omni_connectors.native_kv import owns_native_kv
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.execution import worker_runtime
@@ -1570,6 +1571,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         ``extra``. Invalidate it when its composition contains a retired request;
         surviving requests retain their own state and are repacked on the next step.
         """
+        manager = getattr(self, "kv_transfer_manager", None)
+        if request_ids and owns_native_kv(manager):
+            manager.abort_requests(list(request_ids))
         for request_id in request_ids:
             state = self.state_cache.pop(request_id, None)
             if state is not None:

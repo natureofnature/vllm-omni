@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Stage-local KV lifecycle. Diffusion borrows this endpoint for its payload
+//! edges. The AR model runner owns a separate KV endpoint from its MRv2
+//! output plane. Never enter Python, device code or an endpoint with the
+//! session mutex held. The only blocking lock waits detach from CPython.
+use super::*;
+use crate::provider::NativeEndpoint;
+use omni_connector_shm::transfer::monotonic;
+use pyo3::exceptions::PyRuntimeError;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+mod collective;
+mod fetch;
+mod lease;
+mod prefetch;
+mod request;
+mod send;
+mod settings;
+
+use collective::Groups;
+use lease::Flight;
+use request::{Batch, Plan};
+use settings::{Address, Settings};
+
+type Receipt = (Option<Py<PyDict>>, usize);
+type Stages = (Option<String>, Option<String>);
+
+fn invalid(reason: impl Into<String>) -> PyErr {
+    PyValueError::new_err(reason.into())
+}
+fn failed(reason: impl Into<String>) -> PyErr {
+    PyRuntimeError::new_err(reason.into())
+}
+
+fn terminal(py: Python<'_>, request: &str, cause: impl std::fmt::Display) -> PyErr {
+    let message = format!("Permanent KV transfer failure for {request}: {cause}");
+    match py
+        .import("vllm_omni.distributed.omni_connectors.kv_transfer_manager")
+        .and_then(|m| m.getattr("KVPrefetchConsumeError"))
+        .and_then(|ty| ty.call1((message,)))
+    {
+        Ok(e) => PyErr::from_value(e),
+        Err(e) => e,
+    }
+}
+
+fn duration(timeout: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(timeout)
+        .map_err(|_| invalid("expected a finite nonnegative KV timeout"))
+}
+
+fn deadline(timeout: Duration) -> PyResult<Duration> {
+    if timeout.is_zero() {
+        return Ok(Duration::ZERO);
+    }
+    monotonic()?
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("KV deadline overflow"))
+}
+
+fn namespace(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("types")?.getattr("SimpleNamespace")?.call0()
+}
+
+fn attr<'py>(object: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    match object.getattr(name) {
+        Ok(v) => Ok((!v.is_none()).then_some(v)),
+        Err(e) if e.is_instance_of::<pyo3::exceptions::PyAttributeError>(object.py()) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    stopped: bool,
+    active: HashSet<String>,
+    generation: u64,
+    foreground: HashMap<String, u64>,
+    poisoned: HashSet<String>,
+    // Until explicit abort, reject wire-ID replays even if no put was
+    // attempted. An uncertain publication stays fenced until shutdown.
+    failed_sends: HashMap<String, Option<String>>,
+    sending: bool,
+    address: Option<Address>,
+    prefetch: Option<prefetch::Pending>,
+    sent: u64,
+    claimed: u64,
+    decoded: u64,
+    prefetched: u64,
+    misses: u64,
+    errors: u64,
+}
+
+struct Session {
+    cfg: Settings,
+    groups: Groups,
+    endpoint: Option<Py<NativeEndpoint>>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Session {
+    fn endpoint(&self) -> PyResult<&NativeEndpoint> {
+        self.endpoint
+            .as_ref()
+            .map(Py::get)
+            .ok_or_else(|| failed("native KV connector is disabled"))
+    }
+    fn check(&self) -> PyResult<()> {
+        if self.state.lock().unwrap().closed {
+            Err(failed("native KV session is closed"))
+        } else {
+            Ok(())
+        }
+    }
+    fn address(&self, per_call: Option<&Bound<'_, PyDict>>) -> PyResult<Option<Address>> {
+        match Address::resolve(per_call, self.cfg.source)? {
+            Some(v) => Ok(Some(v)),
+            None => Ok(self.state.lock().unwrap().address.clone()),
+        }
+    }
+}
+
+#[pyclass(frozen, module = "_omni_shm")]
+pub(super) struct KVTransfer(Arc<Session>);
+
+#[pymethods]
+impl KVTransfer {
+    #[new]
+    #[pyo3(signature=(config, connector, groups, collector=None))]
+    fn new(
+        config: &Bound<'_, PyDict>,
+        connector: Option<Py<NativeEndpoint>>,
+        groups: &Bound<'_, PyDict>,
+        collector: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let pp = groups.get_item("pp")?.filter(|v| !v.is_none());
+        let groups = Groups::read(groups)?;
+        let cfg = Settings::parse(
+            config,
+            settings::bagel(collector)?,
+            groups.tp.rank,
+            groups.tp.size,
+        )?;
+        if cfg.connector.is_some() != connector.is_some() {
+            return Err(invalid("KV connector and endpoint configuration disagree"));
+        }
+        if cfg.send || cfg.recv {
+            if let Some(pp) = pp {
+                if pp.getattr("world_size")?.extract::<usize>()? != 1 {
+                    return Err(invalid(
+                        "native KV transfer requires pipeline parallel size 1",
+                    ));
+                }
+            }
+        }
+        if let Some(endpoint) = &connector {
+            if endpoint.get().supports_raw_data() {
+                return Err(invalid("raw KV endpoint requires device leases"));
+            }
+        }
+        Ok(Self(Arc::new(Session {
+            cfg,
+            groups,
+            endpoint: connector,
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        })))
+    }
+
+    #[getter]
+    fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.0.cfg.snapshot(py)
+    }
+
+    #[getter]
+    fn tp_topology<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let v = namespace(py)?;
+        let (a, b, r) = self.0.cfg.topo.sizes();
+        v.setattr("source_tp_size", a)?;
+        v.setattr("target_tp_size", b)?;
+        v.setattr("local_rank", r)?;
+        Ok(v)
+    }
+
+    #[getter]
+    fn connector(&self, py: Python<'_>) -> Option<Py<NativeEndpoint>> {
+        self.0.check().ok()?;
+        self.0.endpoint.as_ref().map(|e| e.clone_ref(py))
+    }
+
+    #[getter(get_connector)]
+    fn legacy_connector(&self, py: Python<'_>) -> Option<Py<NativeEndpoint>> {
+        self.connector(py)
+    }
+
+    #[getter]
+    fn send_stages(&self) -> Stages {
+        let cfg = &self.0.cfg;
+        (
+            cfg.source.map(|s| s.to_string()),
+            cfg.target.map(|s| s.to_string()),
+        )
+    }
+    #[getter]
+    fn recv_stages(&self) -> Stages {
+        let cfg = &self.0.cfg;
+        (
+            cfg.source.map(|s| s.to_string()),
+            cfg.stage.map(|s| s.to_string()),
+        )
+    }
+
+    #[pyo3(signature=(sender_info, sender_stage_id=None))]
+    fn _resolve_sender_info<'py>(
+        &self,
+        py: Python<'py>,
+        sender_info: Option<&Bound<'py, PyDict>>,
+        sender_stage_id: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.0.check()?;
+        let stage = sender_stage_id
+            .map(settings::integer)
+            .transpose()?
+            .or(self.0.cfg.source);
+        let Some(address) = Address::resolve(sender_info, stage)? else {
+            return Ok(None);
+        };
+        let out = PyDict::new(py);
+        out.set_item("host", address.host)?;
+        out.set_item("zmq_port", address.port)?;
+        Ok(Some(out))
+    }
+
+    #[pyo3(signature=(sender_info, sender_stage_id=None))]
+    fn update_sender_info(
+        &self,
+        sender_info: Option<&Bound<'_, PyDict>>,
+        sender_stage_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.0.check()?;
+        let stage = sender_stage_id
+            .map(settings::integer)
+            .transpose()?
+            .or(self.0.cfg.source);
+        let addr = Address::resolve(sender_info, stage)?;
+        self.0.state.lock().unwrap().address = addr;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(finished_reqs,kv_caches,block_size,cache_dtype,request_id_resolver=None,*,request_id_sources=None))]
+    fn handle_finished_requests_kv_transfer(
+        &self,
+        py: Python<'_>,
+        finished_reqs: &Bound<'_, PyDict>,
+        kv_caches: &Bound<'_, PyAny>,
+        block_size: usize,
+        cache_dtype: &str,
+        request_id_resolver: Option<&Bound<'_, PyAny>>,
+        request_id_sources: Option<&Bound<'_, PyTuple>>,
+    ) -> PyResult<Vec<String>> {
+        let sources = if request_id_resolver.is_some() {
+            Err(invalid(
+                "custom KV request_id_resolver is unsupported in rust_full",
+            ))
+        } else {
+            Ok(request_id_sources)
+        };
+        let (successful, failures) = self.0.send(
+            py,
+            finished_reqs,
+            kv_caches,
+            block_size,
+            cache_dtype,
+            sources,
+        )?;
+        if !failures.is_empty() {
+            let ty = py
+                .import("vllm_omni.distributed.omni_connectors.kv_transfer_manager")?
+                .getattr("KVTransferBatchError")?;
+            return Err(PyErr::from_value(ty.call1((successful, failures))?));
+        }
+        Ok(successful)
+    }
+
+    /// A TP collective. Every sender rank must enter once in the same
+    /// order even with no local rows. Divergent cohorts are fatal before
+    /// publication. Definite row failures retain independent outcomes.
+    #[pyo3(signature=(finished_reqs,kv_caches,block_size,cache_dtype,*,request_id_sources=None))]
+    fn send_outcomes(
+        &self,
+        py: Python<'_>,
+        finished_reqs: &Bound<'_, PyDict>,
+        kv_caches: &Bound<'_, PyAny>,
+        block_size: usize,
+        cache_dtype: &str,
+        request_id_sources: Option<&Bound<'_, PyTuple>>,
+    ) -> PyResult<send::Outcomes> {
+        self.0.send(
+            py,
+            finished_reqs,
+            kv_caches,
+            block_size,
+            cache_dtype,
+            Ok(request_id_sources),
+        )
+    }
+
+    #[pyo3(signature=(request_id,target_device=None,*,sender_info=None,timeout=None))]
+    fn receive_kv_cache_for_request(
+        &self,
+        py: Python<'_>,
+        request_id: &str,
+        target_device: Option<&Bound<'_, PyAny>>,
+        sender_info: Option<&Bound<'_, PyDict>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Receipt> {
+        self.0.check()?;
+        if !self.0.cfg.recv || request::dummy(request_id) {
+            return Ok((None, 0));
+        }
+        let end = deadline(
+            timeout
+                .map(duration)
+                .transpose()?
+                .unwrap_or(self.0.cfg.timeout),
+        )?;
+        let mut flight = self.0.begin(request_id)?;
+        let result = (|| {
+            flight.check()?;
+            let receipt = self
+                .0
+                .one(py, request_id, target_device, sender_info, end)?;
+            flight.check()?;
+            flight.settle();
+            Ok::<_, PyErr>(receipt)
+        })();
+        result.map_err(|e| terminal(py, request_id, e))
+    }
+
+    fn apply_kv_cache_to_request(
+        &self,
+        req: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        self.0.check()?;
+        request::apply_single(req, data)
+    }
+
+    #[pyo3(signature=(req,target_device=None))]
+    fn receive_kv_cache(
+        &self,
+        req: &Bound<'_, PyAny>,
+        target_device: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.0.receive(req, None, target_device, false, false)
+    }
+
+    #[pyo3(signature=(req,cfg_kv_collect_func=None,target_device=None))]
+    fn receive_multi_kv_cache(
+        &self,
+        req: &Bound<'_, PyAny>,
+        cfg_kv_collect_func: Option<&Bound<'_, PyAny>>,
+        target_device: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.0
+            .receive(req, cfg_kv_collect_func, target_device, true, false)
+    }
+
+    #[pyo3(signature=(req,cfg_kv_collect_func=None,target_device=None))]
+    fn receive_multi_kv_cache_distributed(
+        &self,
+        req: &Bound<'_, PyAny>,
+        cfg_kv_collect_func: Option<&Bound<'_, PyAny>>,
+        target_device: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.0
+            .receive(req, cfg_kv_collect_func, target_device, true, true)
+    }
+
+    #[pyo3(signature=(req,target_device=None))]
+    fn consume_and_distribute_kv_cache(
+        &self,
+        req: &Bound<'_, PyAny>,
+        target_device: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        self.0.receive(req, None, target_device, true, true)
+    }
+
+    #[pyo3(signature=(kv_prefetch_job, target_device=None))]
+    fn start_prefetch(
+        &self,
+        py: Python<'_>,
+        kv_prefetch_job: Option<&Bound<'_, PyDict>>,
+        target_device: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.0.start(py, kv_prefetch_job, target_device)
+    }
+
+    fn consume_prefetched_kv(&self, req: &Bound<'_, PyAny>) -> PyResult<Receipt> {
+        let Some(id) = request::id(req)? else {
+            return Ok((None, 0));
+        };
+        let mut flight = self.0.begin(&id)?;
+        let result = (|| {
+            flight.check()?;
+            let receipt = self
+                .0
+                .consume(req.py(), &id, None, None)?
+                .unwrap_or((None, 0));
+            flight.check()?;
+            flight.settle();
+            Ok::<_, PyErr>(receipt)
+        })();
+        result.map_err(|e| terminal(req.py(), &id, e))
+    }
+
+    #[pyo3(signature=(timeout=None))]
+    fn wait_prefetch(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        Ok(self.0.wait(py, timeout.map(duration).transpose()?))
+    }
+
+    fn shutdown_prefetch(&self, py: Python<'_>) {
+        self.0.stop(py, false);
+    }
+
+    fn abort_requests(&self, ids: &Bound<'_, PyAny>) -> PyResult<()> {
+        let ids = ids
+            .try_iter()?
+            .map(|id| id?.extract::<String>())
+            .collect::<PyResult<HashSet<_>>>()?;
+        self.0.abort(&ids);
+        Ok(())
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.0.stop(py, true);
+        if let Some(e) = &self.0.endpoint {
+            e.get().close(py)?;
+        }
+        Ok(())
+    }
+
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let values = {
+            let s = self.0.state.lock().unwrap();
+            [
+                ("sent", s.sent),
+                ("failed_sends", s.failed_sends.len() as u64),
+                ("claimed", s.claimed),
+                ("decoded", s.decoded),
+                ("misses", s.misses),
+                ("errors", s.errors),
+                ("prefetched", s.prefetched),
+                ("pending", s.prefetch.is_some() as u64),
+                (
+                    "in_flight",
+                    s.foreground.len() as u64
+                        + u64::from(s.prefetch.as_ref().is_some_and(|p| p.running())),
+                ),
+                ("poisoned", s.poisoned.len() as u64),
+                ("closed", s.closed as u64),
+            ]
+        };
+        let dict = PyDict::new(py);
+        for (k, v) in values {
+            dict.set_item(k, v)?
+        }
+        Ok(dict)
+    }
+}

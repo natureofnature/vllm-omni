@@ -10,6 +10,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 mod packet;
+mod session;
 mod wire;
 
 use packet::Packet;
@@ -24,7 +25,9 @@ fn shape(item: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_class::<KVPlan>()
+    module.add("KV_TRANSFER_API_VERSION", 1)?;
+    module.add_class::<KVPlan>()?;
+    module.add_class::<session::KVTransfer>()
 }
 
 /// Reusable rank plan. No request or transfer state lives in this object.

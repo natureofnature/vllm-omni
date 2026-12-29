@@ -1714,10 +1714,51 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             # count to trigger recomputation of the invalid blocks.
             failed_kv_load_req_ids.update(self._handle_invalid_blocks(kv_connector_output.invalid_block_ids))
 
+        # Native extraction can finish a block lease without publishing KV.
+        # Only a matching outstanding transfer may fail a request. Keep the
+        # triggered flag until _free_request so finishing never resubmits it.
+        kv_failed = {
+            rid: reason
+            for rid, reason in (getattr(model_runner_output, "kv_failed_req_ids", None) or {}).items()
+            if rid in self.active_kv_transfers or rid in self.waiting_for_transfer_free
+        }
+        for req_id, reason in kv_failed.items():
+            self.active_kv_transfers.discard(req_id)
+            self.pending_stop_after_extraction.discard(req_id)
+            req = self.requests.get(req_id)
+            if req is None:
+                self.transfer_triggered_requests.discard(req_id)
+                self.waiting_for_transfer_free.discard(req_id)
+                continue
+            self.transfer_triggered_requests.add(req_id)
+            OmniARScheduler._clear_kv_wait_starts(self, (req_id,))
+            if req.is_finished():
+                if req_id in self.waiting_for_transfer_free:
+                    outputs[req.client_index].append(
+                        OmniEngineCoreOutput(
+                            request_id=req_id,
+                            new_token_ids=[],
+                            kv_transfer_params={"kv_ready": False, "kv_error": reason},
+                        )
+                    )
+            elif req_id not in num_scheduled_tokens or req_id in failed_kv_load_req_ids:
+                # There is no sampled row to run through model_error below.
+                req.stop_reason = reason
+                req.resumable = False
+                self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
+                self.transfer_triggered_requests.discard(req_id)
+                outputs[req.client_index].append(
+                    OmniEngineCoreOutput(
+                        request_id=req_id, new_token_ids=[], finish_reason=FinishReason.ERROR, stop_reason=reason
+                    )
+                )
+
         # Pre-process KV extraction acks so that the per-request loop below
         # can see up-to-date active_kv_transfers state and emit kv_ready
         # signals while requests are still alive (before any deferred stop).
         kv_extracted_ids = getattr(model_runner_output, "kv_extracted_req_ids", None)
+        if kv_failed and kv_extracted_ids:
+            kv_extracted_ids = [rid for rid in kv_extracted_ids if rid not in kv_failed]
         if kv_extracted_ids:
             for req_id in kv_extracted_ids:
                 try:
@@ -1874,7 +1915,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             status_before_stop = request.status
             sampling_validation_failed = False
-            model_error = (getattr(model_runner_output, "request_errors", None) or {}).get(req_id)
+            model_error = kv_failed.get(req_id) or (getattr(model_runner_output, "request_errors", None) or {}).get(
+                req_id
+            )
             if model_error is None and req_id in getattr(model_runner_output, "invalid_logits_req_ids", ()):
                 model_error = "Sampling received a row with no finite logits"
             if model_error is not None:
@@ -2394,8 +2437,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         # Free blocks that were held for transfer (kv_ready and
         # active_kv_transfers updates already done before the per-request loop).
-        if kv_extracted_ids:
-            for req_id in kv_extracted_ids:
+        if kv_extracted_ids or kv_failed:
+            for req_id in (*(kv_extracted_ids or ()), *kv_failed):
                 try:
                     if req_id in self.waiting_for_transfer_free:
                         req = self.requests.get(req_id)
