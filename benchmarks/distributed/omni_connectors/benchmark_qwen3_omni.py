@@ -1,0 +1,439 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Measure one Qwen3-Omni connector arm per fresh two-GPU process."""
+
+import argparse
+import asyncio
+import hashlib
+import importlib.metadata
+import json
+import multiprocessing as mp
+import os
+import platform
+import random
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import numpy as np
+import psutil
+import soundfile as sf
+import yaml
+
+QUESTION = (
+    "Please say exactly this sentence out loud: The little fox crossed the bridge to meet a friend, "
+    "and they spent the afternoon walking through a sunny garden."
+)
+now = time.monotonic
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", default="Qwen/Qwen3-Omni-30B-A3B-Instruct")
+    p.add_argument("--backend", choices=["python", "python_batch", "rust_helper", "rust"], required=True)
+    p.add_argument("--deploy-config", type=Path, help="Base Qwen3-Omni configuration before benchmark overrides")
+    p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--mode", choices=["atomic", "locked"], default="atomic")
+    p.add_argument("--full-payload", action="store_true")
+    p.add_argument("--warmup", type=int, default=2)
+    p.add_argument("--c1", type=int, default=20)
+    p.add_argument("--c8", type=int, default=32)
+    p.add_argument("--rate", type=float, default=2.0, help="Open-loop offered requests/s at concurrency 8")
+    p.add_argument("--inject-ms", type=float, default=0.0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--request-timeout", type=float, default=240)
+    p.add_argument("--label", choices=["main", "A0", "AA", "injected"], default="main")
+    p.add_argument("--position", type=int, choices=range(1, 5))
+    p.add_argument("--block", type=int)
+    p.add_argument("--release", action="store_true", help="Require provenance and block metadata")
+    p.add_argument("--smoke", action="store_true", help="One warm-up and one measured request")
+    for name in ("revision", "tree", "vllm-revision", "model-revision"):
+        p.add_argument("--" + name, help="Identifier for archival runs")
+    args = p.parse_args()
+    if args.label == "A0" and (args.backend != "python" or args.release):
+        p.error("A0 is an unverified Python diagnostic only")
+    if args.release and (
+        args.block is None
+        or args.position is None
+        or not args.vllm_revision
+        or any(
+            not value or len(value) != 40 or any(c not in "0123456789abcdef" for c in value)
+            for value in (args.revision, args.tree, args.model_revision)
+        )
+    ):
+        p.error("Require --block, --position, --vllm-revision and full commit/tree/model IDs")
+    if (args.inject_ms > 0) != (args.label == "injected"):
+        p.error("Use --label injected with a positive --inject-ms")
+    if args.smoke:
+        args.warmup, args.c1, args.c8 = 1, 1, 0
+    if (
+        min(args.c1, args.c8, args.inject_ms) < 0
+        or min(args.warmup, args.rate, args.request_timeout) <= 0
+        or not (args.c1 or args.c8)
+    ):
+        p.error("Require warm-up, positive rate and timeout, and at least one measured request")
+    return args
+
+
+def deployment(args, scope):
+    import vllm_omni
+
+    base = args.deploy_config or Path(vllm_omni.__file__).parent / "deploy/qwen3_omni_moe.yaml"
+    cfg = yaml.safe_load(base.read_text())
+    cuda = cfg["platforms"]["cuda"]
+    cuda["cuda_mps"] = False
+    cfg["async_chunk"] = not args.full_payload
+    for section in (cfg, cuda):
+        section["connectors"]["connector_of_shared_memory"]["extra"].update(
+            atomic_chunk_shm=args.mode == "atomic", wakeup_scope=scope
+        )
+    for stage in cfg["stages"]:
+        i = stage["stage_id"]
+        stage["default_sampling_params"]["seed"] = args.seed
+        stage.update(
+            devices="0" if i == 0 else "1",
+            enforce_eager=True,
+            max_num_seqs=8,
+            gpu_memory_utilization=[0.80, 0.50, 0.18][i],
+            max_model_len=4096,
+        )
+    path = args.output_dir / "deploy.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    # Keep the random per-launch namespace out of comparisons.
+    for section in (cfg, cuda):
+        section["connectors"]["connector_of_shared_memory"]["extra"]["wakeup_scope"] = "<launch>"
+    fingerprint = hashlib.sha256(yaml.safe_dump(cfg, sort_keys=True).encode()).hexdigest()
+    return str(path.resolve()), fingerprint
+
+
+def verify_sources(args, root, version):
+    if args.vllm_revision and args.vllm_revision.removeprefix("v") != version.split("+")[0]:
+        raise ValueError(f"Installed vLLM {version} differs from {args.vllm_revision}")
+    model = Path(args.model)
+    if model.is_dir() and args.model_revision:
+        resolved = model.resolve()
+        if resolved.parent.name != "snapshots" or resolved.name != args.model_revision:
+            raise ValueError("Use the pinned local model snapshots/<revision> directory")
+    if not (args.revision or args.tree):
+        return None
+    if (root / ".git").exists():
+        git = ["git", "-C", str(root)]
+        revision, tree = subprocess.check_output([*git, "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
+        subprocess.run([*git, "diff", "--quiet", "HEAD", "--", "vllm_omni", "rust"], check=True)
+        origin = "checkout"
+    else:
+        revision, tree = ((root / name).read_text().strip() for name in ("REV", "TREE"))
+        origin = "archive"
+    if (revision, tree) != (args.revision, args.tree):
+        raise ValueError(f"Expected --revision {revision} --tree {tree} for the loaded package")
+    return origin
+
+
+def metadata(args, scope, deployment_sha256):
+    import vllm_omni
+
+    versions = {name: importlib.metadata.version(name) for name in ("vllm", "torch", "transformers")}
+    source = verify_sources(args, Path(vllm_omni.__file__).resolve().parents[1], versions["vllm"])
+    ext = None
+    if args.backend in ("rust", "rust_helper"):
+        import _omni_shm
+
+        ext = hashlib.sha256(Path(_omni_shm.__file__).read_bytes()).hexdigest()
+    cards = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version", "--format=csv,noheader"], text=True
+    )
+    return dict(
+        args=vars(args),
+        driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        scope=scope,
+        kernel=platform.release(),
+        python=platform.python_version(),
+        cpus=sorted(os.sched_getaffinity(0)),
+        cards=cards.splitlines(),
+        visible=os.getenv("CUDA_VISIBLE_DEVICES"),
+        versions=versions,
+        source=source,
+        deployment_sha256=deployment_sha256,
+        extension_sha256=ext,
+        question=QUESTION,
+    )
+
+
+def sample_memory(pipe, pids, path, prefix):
+    """Run outside the timing client's interpreter and serving process tree snapshot."""
+    processes = [psutil.Process(pid) for pid in pids]
+    samples = rss = unread = 0
+    while True:
+        rss = max(rss, sum(p.memory_info().rss for p in processes))
+        size = 0
+        with os.scandir(path) as files:
+            for f in files:
+                if f.name.startswith(prefix) and len(f.name) == len(prefix) + 64:
+                    try:
+                        size += f.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        unread = max(unread, size)
+        samples += 1
+        if samples == 1:
+            pipe.send("ready")
+        if pipe.poll(0.05):
+            pipe.recv()
+            pipe.send(dict(samples=samples, sampled_peak_rss=rss, sampled_peak_unread=unread))
+            return
+
+
+class Meter:
+    def __init__(self, scope, mode):
+        root = psutil.Process()
+        self.processes = [root, *root.children(recursive=True)]
+        suffix = f"{os.getuid()}_{hashlib.sha256(scope.encode()).hexdigest()[:24]}"
+        visible = Path(f"/dev/shm/omni_shm_visible_{suffix}")
+        stages = {name.split("_")[0] for name in os.listdir(visible)}
+        if not {"0", "1", "2"} <= stages:
+            raise RuntimeError(f"Missing SHM endpoint in benchmark scope, observed {stages}")
+        path = Path(str(visible) + "_locked_chunks") if mode == "atomic" else Path("/dev/shm")
+        prefix = "" if mode == "atomic" else f"omni_shm_v1_{suffix}_"
+        context = mp.get_context("spawn")
+        self.pipe, child = context.Pipe()
+        self.sampler = context.Process(
+            target=sample_memory, args=(child, [p.pid for p in self.processes], path, prefix), daemon=True
+        )
+        self.sampler.start()
+        child.close()
+        try:
+            if not self.pipe.poll(30) or self.pipe.recv() != "ready":
+                raise TimeoutError("No first memory sample")
+        except (EOFError, TimeoutError) as exc:
+            self.pipe.close()
+            self.sampler.terminate()
+            self.sampler.join()
+            raise RuntimeError("Sampler failed to start") from exc
+
+    def cpu(self):
+        result = {}
+        for p in self.processes:
+            c = p.cpu_times()
+            result[p.pid] = c.user + c.system
+        return result
+
+    def pss(self):
+        return sum(p.memory_full_info().pss for p in self.processes)
+
+    def finish(self):
+        try:
+            self.pipe.send("stop")
+            if not self.pipe.poll(10):
+                raise TimeoutError("No sampler result")
+            return self.pipe.recv()
+        finally:
+            self.pipe.close()
+            self.sampler.join(5)
+            if self.sampler.is_alive():
+                self.sampler.terminate()
+                self.sampler.join()
+
+
+async def verify(engine, args, scope, log):
+    from vllm.sampling_params import RequestOutputKind
+
+    reports = None
+    if args.label != "A0":
+        reports = await engine.collective_rpc("get_omni_connector_runtime", timeout=30, stage_ids=[0, 1, 2])
+        expected = [(i, args.backend, scope, args.mode == "atomic") for i in range(3)]
+        if len(reports) != 3 or any(len(r) != 1 or not r[0] or tuple(r[0]) != e for r, e in zip(reports, expected)):
+            raise RuntimeError(f"Unexpected SHM worker reports: {reports}")
+    params = engine.resolve_sampling_params_list(None, allow_delta_coercion=True)
+    if len(params) != 3 or any(p.seed != args.seed or p.output_kind != RequestOutputKind.DELTA for p in params):
+        raise RuntimeError(f"Expected three seeded DELTA stages, got {params}")
+    fields = (
+        "seed",
+        "temperature",
+        "top_k",
+        "top_p",
+        "min_p",
+        "max_tokens",
+        "min_tokens",
+        "repetition_penalty",
+        "frequency_penalty",
+        "presence_penalty",
+        "n",
+        "stop_token_ids",
+        "output_kind",
+    )
+    log("verified", reports=reports, sampling=[{k: getattr(p, k, None) for k in fields} for p in params])
+
+
+def sample_rate(value):
+    values = value if isinstance(value, list) else [value]
+    rates = {int(v) for v in values}
+    if len(rates) != 1:
+        raise ValueError(f"Expected one audio sample rate, received {rates}")
+    return rates.pop()
+
+
+def p99(data):
+    return float(np.percentile(data, 99)) if data else None
+
+
+async def benchmark(args, log):
+    import torch
+
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+    from vllm_omni.model_extras.multimodal_chat import build_multimodal_prompt
+
+    scope = uuid.uuid4().hex
+    deploy, fingerprint = deployment(args, scope)
+    log("start", **metadata(args, scope, fingerprint))
+    kwargs = {"revision": args.model_revision} if args.model_revision and not Path(args.model).is_dir() else {}
+    engine = AsyncOmni(model=args.model, deploy_config=deploy, stage_init_timeout=960, **kwargs)
+    sample = args.output_dir / "sample.wav"
+
+    async def request(phase, i, start):
+        prompt = build_multimodal_prompt("qwen3_omni_moe", "text", question=QUESTION, use_tts=True)
+        prompt["modalities"] = ["text", "audio"]
+        rid = f"{phase}-{i}-{scope[:8]}"
+        rng = random.Random(args.seed + i)
+        text, audio, arrivals, delivered, delayed, lengths = [], [], [], [], [], []
+        sr = 24000
+        # AsyncOmni coerces default sampling parameters to DELTA and drains
+        # all tensors in each event. Coalesced tensors share one arrival.
+        async for msg in engine.generate(
+            prompt=prompt, request_id=rid, sampling_params_list=None, output_modalities=["text", "audio"]
+        ):
+            at = now() - start
+            if msg.final_output_type == "text":
+                text.append(msg.outputs[0].text)
+            elif msg.final_output_type == "audio":
+                mm = msg.outputs[0].multimodal_output
+                if not mm or "audio" not in mm:
+                    continue
+                sr = sample_rate(mm.get("sr", sr))
+                value = mm["audio"]
+                pieces = value if isinstance(value, list) else [value]
+                chunks = [v.reshape(-1) for v in pieces if torch.is_tensor(v) and v.numel()]
+                if not chunks:
+                    continue
+                audio.extend(chunks)
+                lengths.append([v.numel() for v in chunks])
+                arrivals.append(at)
+                inject = phase == "c1" and rng.random() < 0.2
+                delayed.append(inject)
+                if inject and args.inject_ms:
+                    await asyncio.sleep(args.inject_ms / 1000)
+                delivered.append(now() - start if inject and args.inject_ms else at)
+        e2e = now() - start
+        if not audio or sr <= 0:
+            raise ValueError("No audio")
+        wav = torch.cat(audio).detach().float().cpu().numpy()
+        if not np.isfinite(wav).all() or np.abs(wav).max() < 1e-5:
+            raise ValueError("Nonfinite or silent audio")
+        if phase != "warmup" and not sample.exists():
+            sf.write(sample, wav, sr)
+        log(
+            "request",
+            phase=phase,
+            index=i,
+            id=rid,
+            start=start,
+            arrivals=arrivals,
+            delivered=delivered,
+            delayed=delayed,
+            e2e=e2e,
+            sr=sr,
+            lengths=lengths,
+            samples=len(wav),
+            text="".join(text),
+            audio_sha256=hashlib.sha256(wav.tobytes()).hexdigest(),
+        )
+        return delivered, e2e
+
+    async def measure(phase, count, limit):
+        meter = Meter(scope, args.mode)
+        slots = asyncio.Semaphore(limit)
+        failures = cancellations = saturated = 0
+        lag = [0.0] * count
+
+        async def offered(i):
+            nonlocal failures, cancellations, saturated
+            due = origin + i / args.rate if limit > 1 else None
+            if due is not None and due > now():
+                await asyncio.sleep(due - now())
+            if due is not None and slots.locked():
+                saturated += 1
+            async with slots:
+                start = now() if due is None else due
+                lag[i] = now() - start
+                try:
+                    return await asyncio.wait_for(request(phase, i, start), timeout=args.request_timeout)
+                except Exception as exc:
+                    failures += 1
+                    cancellations += int(isinstance(exc, asyncio.TimeoutError))
+                    log("error", phase=phase, index=i, error=repr(exc)[:500])
+                    return None
+
+        try:
+            pss_before = meter.pss()
+            before = meter.cpu()
+            origin = now()
+            results = await asyncio.gather(*(offered(i) for i in range(count)))
+            wall = now() - origin
+            cpu = {pid: total - before[pid] for pid, total in meter.cpu().items()}
+        finally:
+            memory = meter.finish()
+        ok = [r for r in results if r is not None]
+        gaps = [b - a for ts, _ in ok for a, b in zip(ts, ts[1:])]
+        log(
+            "summary",
+            phase=phase,
+            offered=count,
+            ok=len(ok),
+            failures=failures,
+            cancellations=cancellations,
+            saturated_arrivals=saturated,
+            wall=wall,
+            throughput=len(ok) / wall,
+            start_lag_s=lag,
+            gaps=len(gaps),
+            gap_p99=p99(gaps),
+            ttfa_p99=p99([ts[0] for ts, _ in ok]),
+            e2e_p99=p99([end for _, end in ok]),
+            cpu_s=cpu,
+            cpu_per_success=sum(cpu.values()) / len(ok) if ok else None,
+            exploratory=len(gaps) < 100,
+            pss_before=pss_before,
+            pss_after=meter.pss(),
+            **memory,
+        )
+        if failures:
+            raise RuntimeError(f"{phase} had {failures} failed requests")
+
+    try:
+        await verify(engine, args, scope, log)
+        for i in range(args.warmup):
+            await asyncio.wait_for(request("warmup", i, now()), timeout=args.request_timeout)
+        if args.c1:
+            await measure("c1", args.c1, 1)
+        if args.c8:
+            await measure("c8", args.c8, 8)
+    finally:
+        engine.shutdown()
+    log("complete")
+
+
+def main():
+    args = parse_args()
+    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+    os.environ["VLLM_OMNI_CONNECTOR_BACKEND"] = args.backend
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    with (args.output_dir / "results.jsonl").open("x") as out:
+
+        def log(kind, **values):
+            print(json.dumps({"kind": kind, "t": now(), **values}, default=str), file=out, flush=True)
+
+        asyncio.run(benchmark(args, log))
+
+
+if __name__ == "__main__":
+    main()

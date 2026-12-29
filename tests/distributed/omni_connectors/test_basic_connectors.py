@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import uuid
+from pathlib import Path
+
 import pytest
 from pytest_mock import MockerFixture
 
@@ -157,37 +160,23 @@ def test_put_get_small_payload_uses_shm(shm_connector):
     assert size == ret_size
 
 
-def test_put_get_shm(mocker: MockerFixture, shm_connector, monkeypatch: pytest.MonkeyPatch):
-    """Test SHM transfer logic for large data (Mocked)."""
-    # Create data larger than 100 bytes
+def test_put_get_shm(mocker: MockerFixture, shm_connector):
+    """Check the real handle and encoded bytes through a destructive read."""
+    key = f"payload_{uuid.uuid4().hex}"
     data = {"large": "x" * 200}
+    encoded = shm_connector.serialize_obj(data)
+    publish = mocker.spy(shm_connector, "_publish_atomic")
+    success, size, metadata = shm_connector.put("stage_0", "stage_1", key, data)
 
-    # Mock SHM return values
-    mock_handle = {"name": "req_2", "size": 200}
-    mock_write = mocker.MagicMock(return_value=mock_handle)
-    monkeypatch.setattr(shm_connector, "_write_bytes", mock_write)
-
-    # When reading, return the serialized bytes of the data
-    serialized_data = shm_connector.serialize_obj(data)
-    mock_read = mocker.MagicMock(return_value=serialized_data)
-    monkeypatch.setattr(shm_connector, "_read_bytes", mock_read)
-
-    # Put
-    success, size, metadata = shm_connector.put("stage_0", "stage_1", "req_2", data)
-
-    assert success is True
-    # Should use SHM because data > threshold
-    assert "shm" in metadata
-    assert metadata["shm"] == mock_handle
+    assert success and size == len(encoded)
+    assert metadata["shm"] == {"name": key, "size": size}
     assert "inline_bytes" not in metadata
-
-    mock_write.assert_called_once()
-
-    # Get
-    retrieved_data, ret_size = shm_connector.get("stage_0", "stage_1", "req_2", metadata)
-
-    assert data == retrieved_data
-    mock_read.assert_called_once_with(mock_handle)
+    publish.assert_called_once()
+    path = Path(shm_connector.shm_directory) / metadata["shm"]["name"]
+    assert path.read_bytes() == encoded
+    assert shm_connector.get("stage_0", "stage_1", key, metadata) == (data, size)
+    assert not path.exists()
+    assert not Path(shm_connector._lock_file(key)).exists()
 
 
 def test_get_invalid_metadata(shm_connector):
