@@ -117,7 +117,23 @@ static HIGGS_INPUT: Input = Input {
     calls: AtomicU64::new(0),
 };
 
+static INDEX_INPUT: Input = Input {
+    path: "vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_token_only",
+    construct: audio::index_input,
+    calls: AtomicU64::new(0),
+};
+
+static CONFUCIUS_INPUT: Input = Input {
+    path:
+        "vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_token_only",
+    construct: audio::confucius_input,
+    calls: AtomicU64::new(0),
+};
+
 const EDGES: &[Edge] = &[
+    codec("vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",audio::index,"indextts2_talker","indextts2_s2mel_decoder",Some(&INDEX_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.indextts2.talker2s2mel_full_payload",audio::index,"indextts2_5_talker","indextts2_5_s2mel_decoder",Some(&INDEX_INPUT)),
+    codec("vllm_omni.model_executor.stage_input_processors.confucius4_tts.talker2decoder_full_payload",audio::confucius,"confucius4_tts_talker","confucius4_tts_decoder",Some(&CONFUCIUS_INPUT)),
     codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v2.talker2code2wav_async_chunk", audio::higgs_v2, "higgs_audio_v2", "code2wav", None),
     codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_async_chunk", audio::higgs_v3, "higgs_audio_v3", "code2wav", None),
     codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_full_payload", audio::higgs_full, "higgs_audio_v3", "code2wav", Some(&HIGGS_INPUT)),

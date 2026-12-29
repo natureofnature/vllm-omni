@@ -194,10 +194,17 @@ impl Batch {
 
 /// Drop aliases only after the queue owns references to all transported rows.
 /// Qwen3-Omni's full hook keeps its independent multimodal result.
-pub(super) fn clear_aliases(output: &Bound<'_, PyAny>, can_send: bool) -> PyResult<()> {
+pub(super) fn clear_aliases(
+    output: &Bound<'_, PyAny>,
+    can_send: bool,
+    suppress_client: bool,
+) -> PyResult<()> {
     let data = attr(output, "inter_stage_outputs")?;
     if can_send && !data.is_none() && attr(output, "pooler_output")?.is(&data) {
         output.setattr("pooler_output", output.py().None())?;
+        if suppress_client {
+            output.setattr("multimodal_outputs", output.py().None())?;
+        }
     }
     output.setattr("inter_stage_outputs", output.py().None())
 }

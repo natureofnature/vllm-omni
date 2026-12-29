@@ -67,6 +67,9 @@ trait StagePolicy: Send + Sync {
     fn consumes_tokens(&self) -> bool {
         false
     }
+    fn suppress_client(&self) -> bool {
+        false
+    }
     fn allows_segments(&self) -> bool {
         true
     }
@@ -148,6 +151,9 @@ impl Compiled {
         self.policy.consumes_tokens()
     }
 
+    pub(crate) fn suppress_client(&self) -> bool {
+        self.policy.suppress_client()
+    }
     pub(crate) fn allows_segments(&self) -> bool {
         self.policy.allows_segments()
     }

@@ -46,6 +46,7 @@ struct Role {
     resumable: bool,
     sender: bool,
     allows_segments: bool,
+    suppress_client: bool,
     grouped: bool,
 }
 
@@ -415,6 +416,7 @@ impl Producer {
             resumable,
             sender: policy.is_some(),
             allows_segments: policy.as_ref().is_none_or(Compiled::allows_segments),
+            suppress_client: !streaming && policy.as_ref().is_some_and(Compiled::suppress_client),
             grouped: policy.as_ref().is_some_and(Compiled::grouped),
         };
         let delivery = endpoint.get().deadline()?.saturating_sub(monotonic()?);
@@ -598,7 +600,7 @@ impl Producer {
                     Ok(())
                 })?;
             }
-            output::clear_aliases(output, self.role.sender)
+            output::clear_aliases(output, self.role.sender, self.role.suppress_client)
         })();
         if let Err(error) = &result {
             self.poison(py, error.to_string(), Some(token));
