@@ -4,13 +4,14 @@
 //! Native endpoint selection and stage-local routing. A normalized spec is
 //! still serializable for propagation to another stage or a headless worker.
 
+use super::store;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
 
-#[derive(Clone, Copy)]
 pub(super) enum Kind {
     Shm,
+    Store(store::Config),
 }
 
 pub(super) struct Spec {
@@ -46,6 +47,8 @@ impl Spec {
     pub fn parse(name: &str, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
         let kind = match name {
             "SharedMemoryConnector" => Kind::Shm,
+            "MooncakeStoreConnector" => Kind::Store(store::Config::mooncake(extra)?),
+            "YuanrongConnector" => Kind::Store(store::Config::yuanrong(extra)?),
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "unsupported native connector: {name}"

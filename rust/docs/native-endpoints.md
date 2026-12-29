@@ -73,6 +73,64 @@ and bookkeeping before close returns. Calls still encoding cannot link
 after close. Other admitted operations retain the provider until they
 return. Wakeup probes and cleanup after shutdown are harmless.
 
+## Key-value stores
+
+`MooncakeStoreConnector` and `YuanrongConnector` use the same native factory
+and payload codec. Install the corresponding vendor SDK on each process
+that opens a client. Rust imports the SDK at client creation. The Python
+connector registry and serializer are outside this path.
+
+| Provider | SDK module | Wire key | Read behavior |
+| --- | --- | --- | --- |
+| Mooncake Store | `mooncake.store` or older `mooncake` | `key@from_to` | At most 20 attempts, 50 ms apart |
+| Yuanrong KV | `yr.datasystem.kv_client` or older `datasystem.kv_client` | `key:from_to` | Probe until the key-wait budget expires |
+
+Mooncake takes `host`, `metadata_server`, `master`, `segment`, `localbuf`,
+`proto` and `rdma`. Setup enables soft pinning for writes. Yuanrong takes
+`host`, `port` and `get_sub_timeout_ms`. Both SDK generations use
+`WriteMode.NONE_L2_CACHE_EVICT`. A broken SDK or incompatible call
+signature raises an error.
+
+Yuanrong 0.10.1 reads with `get([key], False)`. Its missing-key status
+starts with `code: [Key not found],`. Rust retries misses every 10 ms
+within `get_sub_timeout_ms` (default 1000). Zero allows one probe.
+An in-flight probe can outlive this budget. Other RPC errors propagate.
+The separate optional `request_timeout_ms` sets the SDK's client-wide
+`req_timeout_ms` for reads and writes. Omission or zero uses the SDK
+connection timeout (9000 ms by default on 0.10.1). The legacy package
+takes the key wait as its third read argument and rejects the separate
+client-wide setting.
+
+Successful writes return the encoded length and no handle. Reads are
+non-destructive. Choose deployment-unique logical keys when sharing a
+service. As in the Python implementations, cleanup leaves eviction to the
+store. A malformed frame raises `PermanentTransferError`.
+
+Ordinary operations call the SDK synchronously. The deadline API isolates
+up to 32 simultaneous calls per endpoint with no waiting queue. The
+deadline covers retries and the wait for the synchronous SDK. As with
+other Python threads, timely wakeup requires the SDK to release the GIL
+while blocking. An expired deadline or unavailable capacity returns
+`None`. An abandoned call retains its read slot until the SDK returns.
+Only another read of that same key is blocked. A concurrent write can
+satisfy a waiting read. Late results are discarded. `health()` includes
+outstanding reads and writes, abandoned reads and SDK error details.
+
+Each deadline call runs Rust code on a one-shot, non-daemon Python
+thread. `close()` prevents new operations, wakes deadline waiters and
+allows 100 ms for retirement and joins. An idle client's SDK teardown
+runs on its own tracked, non-daemon thread within that wait budget. A
+failed retirement thread start raises and keeps the client fenced until
+a later `close()` or `drain()` retries the start. Dropping that endpoint
+without a retry releases the client. An admitted write can still finish.
+The last lease schedules SDK release. Check `health()["drained"]`
+after close or wait with `drain(timeout=seconds)`. A false result means
+the process still owns outstanding work or resources. Python waits for
+non-daemon threads during shutdown, so a permanently stalled SDK can
+delay process exit despite the bounded drain. During interpreter shutdown,
+once Python's main thread has stopped, an `atexit` close runs SDK teardown
+inline because starting a new thread is unsafe at that point.
+
 ## Verification
 
 Run these checks from the repository root after building the extension.
@@ -80,8 +138,13 @@ Run these checks from the repository root after building the extension.
 ```sh
 python -c 'import _omni_shm as m; assert m.NATIVE_ENDPOINT_API_VERSION == 1'
 python -m pytest -q tests/distributed/omni_connectors/test_native_endpoint.py
+python -m pytest -q tests/distributed/omni_connectors/test_native_stores.py
 ```
 
 The tests exercise both directions with a Python peer, the four layouts,
 deadline and handle faults, cleanup after key reuse, and a separate writer
 process that exits immediately after publication.
+The store tests use SDK doubles to verify both module generations, reference
+wire interoperability, retry timing, bounded concurrency and shutdown.
+Run separate service checks with the production SDK and server version
+before making deployment or performance claims.

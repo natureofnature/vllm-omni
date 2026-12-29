@@ -7,6 +7,7 @@
 
 mod shm;
 mod spec;
+mod store;
 
 use crate::{codec, parse_deadline};
 use omni_connector_shm::ShmBackend;
@@ -18,7 +19,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
     Arc, Mutex,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
 pub(crate) type Get = Option<(Py<PyAny>, usize)>;
@@ -42,7 +43,21 @@ fn permanent(py: Python<'_>, reason: impl std::fmt::Display) -> PyErr {
 }
 
 enum Provider {
-    Shm(ShmBackend),
+    Shm(Box<ShmBackend>),
+    Store(Arc<store::Store>),
+}
+
+fn retire(py: Python<'_>, provider: Provider) -> PyResult<()> {
+    match provider {
+        Provider::Shm(backend) => py.detach(|| drop(backend)),
+        Provider::Store(store) => {
+            if let Some(workers) = store.workers() {
+                workers.defer_retirement(store);
+                workers.start_retirement(py)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// In the common case the endpoint still holds an owner reference. When
@@ -63,7 +78,9 @@ impl std::ops::Deref for Lease<'_> {
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
         if let Some(provider) = Arc::into_inner(self.provider.take().unwrap()) {
-            self.py.detach(|| drop(provider));
+            // Drop cannot raise. A failed SDK thread start leaves the
+            // client fenced for a caller's next explicit drain or close.
+            let _ = retire(self.py, provider);
         }
     }
 }
@@ -72,11 +89,13 @@ impl Drop for Lease<'_> {
 pub(crate) struct NativeEndpoint {
     #[pyo3(get)]
     name: String,
+    separator: &'static str,
     #[pyo3(get)]
     stage_id: i64,
     config: Py<PyDict>,
     owner: Mutex<Option<Arc<Provider>>>,
     closing: Mutex<()>,
+    store_workers: Option<Arc<store::Workers>>,
     puts: AtomicU64,
     gets: AtomicU64,
     sent: AtomicU64,
@@ -85,17 +104,31 @@ pub(crate) struct NativeEndpoint {
 impl NativeEndpoint {
     pub(crate) fn open(py: Python<'_>, name: &str, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
         let spec = Spec::parse(name, extra)?;
+        let separator = match &spec.kind {
+            Kind::Store(store::Config::Yuanrong { .. }) => ":",
+            _ => "@",
+        };
         let config = extra.copy()?;
         config.set_item("implementation", "rust")?;
-        let provider = match spec.kind {
-            Kind::Shm => Provider::Shm(py.detach(|| {
-                ShmBackend::open(spec.scope.as_deref(), spec.stage, spec.atomic, spec.wakeups)
-            })?),
+        let (provider, store_workers) = match spec.kind {
+            Kind::Shm => (
+                Provider::Shm(Box::new(py.detach(|| {
+                    ShmBackend::open(spec.scope.as_deref(), spec.stage, spec.atomic, spec.wakeups)
+                })?)),
+                None,
+            ),
+            Kind::Store(config) => {
+                let workers = store::Workers::new(py)?;
+                let store = store::Store::open(py, config, &workers)?;
+                (Provider::Store(store), Some(workers))
+            }
         };
         Ok(Self {
             name: name.to_owned(),
+            separator,
             stage_id: spec.stage.map_or(-1, i64::from),
             config: config.unbind(),
+            store_workers,
             owner: Mutex::new(Some(Arc::new(provider))),
             closing: Mutex::new(()),
             puts: AtomicU64::default(),
@@ -120,7 +153,7 @@ impl NativeEndpoint {
     pub(crate) fn put_object(
         &self,
         py: Python<'_>,
-        _from: &str,
+        from: &str,
         to: &str,
         key: &str,
         obj: &Bound<'_, PyAny>,
@@ -128,6 +161,9 @@ impl NativeEndpoint {
         let bytes = codec::encode(py, obj)?;
         let result = match &*self.lease(py)? {
             Provider::Shm(backend) => shm::publish(py, backend, to, key, &bytes)?,
+            Provider::Store(store) => {
+                store.put(py, &Self::_make_key(key, from, to, self.separator), &bytes)?
+            }
         };
         if result.0 {
             self.puts.fetch_add(1, Relaxed);
@@ -139,8 +175,8 @@ impl NativeEndpoint {
     pub(crate) fn get_object(
         &self,
         py: Python<'_>,
-        _from: &str,
-        _to: &str,
+        from: &str,
+        to: &str,
         key: &str,
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Option<f64>,
@@ -148,6 +184,12 @@ impl NativeEndpoint {
         let end = parse_deadline(deadline)?;
         let result = match &*self.lease(py)? {
             Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end)?,
+            Provider::Store(store) => store.get(
+                py,
+                key,
+                &Self::_make_key(key, from, to, self.separator),
+                end,
+            )?,
         };
         if result.is_some() {
             self.gets.fetch_add(1, Relaxed);
@@ -169,7 +211,7 @@ impl NativeEndpoint {
     }
 
     #[getter]
-    fn supports_raw_data(&self) -> bool {
+    pub(crate) fn supports_raw_data(&self) -> bool {
         false
     }
 
@@ -228,9 +270,10 @@ impl NativeEndpoint {
         self.get(py, from_stage, to_stage, get_key, metadata, Some(deadline))
     }
 
-    fn abandon_get(&self, get_key: &str) {
-        // File-based discovery retains no state between receive attempts.
-        let _ = get_key;
+    pub(crate) fn abandon_get(&self, py: Python<'_>, get_key: &str) {
+        if let Some(Provider::Store(store)) = self.try_lease(py).as_deref() {
+            store.abandon(get_key);
+        }
     }
 
     fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
@@ -239,6 +282,7 @@ impl NativeEndpoint {
         };
         match &*provider {
             Provider::Shm(backend) => Ok(py.detach(|| backend.cleanup(request_id))?),
+            Provider::Store(_) => Ok(false),
         }
     }
 
@@ -250,6 +294,7 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 Ok(py.detach(|| backend.cleanup_available_prefix(key_prefix))?)
             }
+            Provider::Store(_) => Ok(0),
         }
     }
 
@@ -262,6 +307,7 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 py.detach(|| backend.reap_consumed(max_keys));
             }
+            Provider::Store(_) => {}
         }
         Ok(())
     }
@@ -269,6 +315,7 @@ impl NativeEndpoint {
     fn get_wakeup_generation(&self, py: Python<'_>) -> Option<u64> {
         match &*self.try_lease(py)? {
             Provider::Shm(backend) => backend.get_wakeup_generation(),
+            Provider::Store(_) => None,
         }
     }
 
@@ -283,33 +330,72 @@ impl NativeEndpoint {
             Provider::Shm(backend) => {
                 Ok(py.detach(|| backend.wait_for_change(generation, timeout)))
             }
+            Provider::Store(_) => Ok(false),
         }
     }
 
     fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let open = self.owner.lock().unwrap().is_some();
+        let provider = self.try_lease(py);
+        let open = provider.is_some();
         let metrics = PyDict::new(py);
         metrics.set_item("status", if open { "healthy" } else { "closed" })?;
         metrics.set_item("puts", self.puts.load(Relaxed))?;
         metrics.set_item("gets", self.gets.load(Relaxed))?;
         metrics.set_item("bytes_transferred", self.sent.load(Relaxed))?;
+        if let Some(Provider::Store(store)) = provider.as_deref() {
+            store.health(&metrics)?;
+        } else if let Some(workers) = &self.store_workers {
+            metrics.set_item("drained", workers.drain(py, Duration::ZERO)?)?;
+        }
         Ok(metrics)
     }
 
-    fn close(&self, py: Python<'_>) {
-        py.detach(|| {
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let start = Instant::now();
+        let provider = py.detach(|| {
             // Concurrent closers must all observe the publication fence.
             let _closing = self.closing.lock().unwrap();
             let provider = self.owner.lock().unwrap().take();
-            if let Some(provider) = provider {
-                match &*provider {
+            if let Some(provider) = &provider {
+                match &**provider {
                     Provider::Shm(backend) => {
                         backend.interrupt_wait();
                         backend.stop_publications();
                     }
+                    Provider::Store(store) => store.stop(),
                 }
             }
+            provider
         });
+        if let Some(provider) = provider.and_then(Arc::into_inner) {
+            retire(py, provider)?;
+        }
+        if let Some(workers) = &self.store_workers {
+            workers.start_retirement(py)?;
+            workers.drain(
+                py,
+                Duration::from_millis(100).saturating_sub(start.elapsed()),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Wait for SDK retirement and all interpreter joins after close.
+    #[pyo3(signature=(*, timeout=0.0))]
+    fn drain(&self, py: Python<'_>, timeout: f64) -> PyResult<bool> {
+        let start = Instant::now();
+        let limit = Duration::try_from_secs_f64(timeout)
+            .map_err(|_| PyValueError::new_err("invalid drain timeout"))?;
+        if self.owner.lock().unwrap().is_some() {
+            return Ok(false);
+        }
+        match &self.store_workers {
+            Some(workers) => {
+                workers.start_retirement(py)?;
+                workers.drain(py, limit.saturating_sub(start.elapsed()))
+            }
+            None => Ok(true),
+        }
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
@@ -323,8 +409,8 @@ impl NativeEndpoint {
         _ty: &Bound<'_, PyAny>,
         _value: &Bound<'_, PyAny>,
         _trace: &Bound<'_, PyAny>,
-    ) {
-        self.close(py);
+    ) -> PyResult<()> {
+        self.close(py)
     }
 
     #[staticmethod]
