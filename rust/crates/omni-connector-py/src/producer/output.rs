@@ -130,6 +130,7 @@ pub(super) struct Batch {
     pub frames: Vec<Frame>,
     pub tagged: bool,
     pub materialized: u64,
+    pub deadline: Option<Duration>,
 }
 
 impl Batch {
@@ -186,6 +187,7 @@ impl Batch {
             frames,
             tagged: perf.is_truthy()?,
             materialized: 0,
+            deadline: None,
         })
     }
 }

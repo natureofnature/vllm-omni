@@ -5,6 +5,8 @@
 //! independently, so even when a model step is busy there is only one owner
 //! of withheld prefill, codec context, sequence indices and commit queues.
 
+mod grouped;
+
 use super::*;
 use crate::codec;
 use crate::endpoint::{Decision, Delivery};
@@ -86,6 +88,22 @@ impl Snapshot {
 }
 
 impl State {
+    fn packet(&mut self, epoch: &Epoch, data: Bound<'_, PyDict>) -> PyResult<Packet> {
+        let index = self.index;
+        if !self.request.return_data {
+            self.index = index
+                .checked_add(1)
+                .ok_or_else(|| PyRuntimeError::new_err("producer chunk index exhausted"))?;
+        }
+        Ok(Packet {
+            epoch: epoch.clone(),
+            index,
+            client: self.request.client,
+            data: data.unbind(),
+            return_data: self.request.return_data,
+        })
+    }
+
     fn snapshot(
         &self,
         py: Python<'_>,
@@ -335,19 +353,7 @@ impl Worker {
                 meta.set_item("duplex_perf_chunk", vec![a, b])?;
             }
         }
-        let index = state.index;
-        if !state.request.return_data {
-            state.index = index
-                .checked_add(1)
-                .ok_or_else(|| PyRuntimeError::new_err("producer chunk index exhausted"))?;
-        }
-        Ok(Some(Packet {
-            epoch: epoch.clone(),
-            index,
-            client: state.request.client,
-            data: packet.unbind(),
-            return_data: state.request.return_data,
-        }))
+        state.packet(epoch, packet).map(Some)
     }
 
     fn fail_request(
@@ -416,12 +422,21 @@ impl Worker {
     }
 
     fn deliver(&mut self, py: Python<'_>, owner: &Producer, group: Cohort) -> PyResult<()> {
+        // Ordinary cohorts start just before encoding. Grouped cohorts
+        // instead carry a deadline from the materializer's publication.
+        self.deliver_at(py, owner, group, owner.endpoint.get().deadline()?)
+    }
+
+    fn deliver_at(
+        &mut self,
+        py: Python<'_>,
+        owner: &Producer,
+        group: Cohort,
+        deadline: Duration,
+    ) -> PyResult<()> {
         let endpoint = owner.endpoint.get();
         let mut items = Vec::with_capacity(group.packets.len());
         let mut origins = Vec::with_capacity(group.packets.len());
-        // All tickets in a cohort start before encoding. Delayed encoding
-        // must not buy the later siblings fresh delivery time.
-        let deadline = endpoint.deadline()?;
         for packet in group.packets {
             let epoch = packet.epoch;
             if !owner.is_live(py, &epoch) {
@@ -471,8 +486,16 @@ impl Worker {
                 return Err(PyRuntimeError::new_err("missing delivery decisions"));
             }
             for ((epoch, client), decision) in origins.into_iter().zip(decisions) {
-                if let Decision::Failed(message) = decision {
-                    self.fail_request(py, owner, &epoch, client, message)?;
+                match decision {
+                    Decision::Failed(message) => {
+                        self.fail_request(py, owner, &epoch, client, message)?
+                    }
+                    Decision::Skipped if owner.role.grouped => {
+                        if let Some(state) = self.states.get_mut(&epoch.id) {
+                            state.failed = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -645,6 +668,9 @@ impl Worker {
                     return Err(PyRuntimeError::new_err(
                         "inconsistent producer batch length",
                     ));
+                }
+                if let Some(deadline) = batch.deadline {
+                    return self.grouped(py, owner, epochs, batch, deadline);
                 }
                 // This pump is the exclusive sender at build time. A prior
                 // blocked delivery during materialization cannot affect the

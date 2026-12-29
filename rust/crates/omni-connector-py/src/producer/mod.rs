@@ -46,6 +46,7 @@ struct Role {
     resumable: bool,
     sender: bool,
     allows_segments: bool,
+    grouped: bool,
 }
 
 struct Terminal {
@@ -72,6 +73,7 @@ struct Shared {
     order: Order<Batch, Command>,
     running: bool,
     processing: bool,
+    draining_rows: bool,
     closed: bool,
     fault: Option<String>,
     signals: HashMap<String, Signals>,
@@ -86,11 +88,18 @@ struct Shared {
 }
 
 impl Shared {
+    fn reserved(&self) -> usize {
+        // Order releases its queue slot when popped. Continue charging a
+        // grouped job while its sole cursor set remains on the worker.
+        self.order.reserved() + usize::from(self.draining_rows)
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
             order: Order::new(capacity),
             running: false,
             processing: false,
+            draining_rows: false,
             closed: false,
             fault: None,
             signals: HashMap::new(),
@@ -294,6 +303,7 @@ impl Producer {
             if let Some(work) = work {
                 self.endpoint.get().check()?;
                 shared.processing = true;
+                shared.draining_rows = self.role.grouped && matches!(work, Work::Batch(..));
                 return Ok(Some(work));
             }
             // A stop request cannot wait for a lifecycle mutation blocked
@@ -331,6 +341,7 @@ impl Producer {
             shared.closed = true;
             shared.running = false;
             shared.processing = false;
+            shared.draining_rows = false;
             shared.pending_commits = 0;
             let old = std::mem::replace(&mut shared.order, Order::new(self.capacity));
             self.changed.notify_all();
@@ -356,6 +367,7 @@ impl Producer {
             py.detach(|| {
                 let mut shared = self.lock();
                 shared.processing = false;
+                shared.draining_rows = false;
                 shared.last_progress = Instant::now();
                 shared.record_progress(worker);
                 self.changed.notify_all();
@@ -403,6 +415,7 @@ impl Producer {
             resumable,
             sender: policy.is_some(),
             allows_segments: policy.as_ref().is_none_or(Compiled::allows_segments),
+            grouped: policy.as_ref().is_some_and(Compiled::grouped),
         };
         let delivery = endpoint.get().deadline()?.saturating_sub(monotonic()?);
         let processor = policy.as_ref().map(|p| p.processor);
@@ -459,6 +472,13 @@ impl Producer {
             req.clone()
         };
         let request = Request::read(request_data, self.role.stage)?;
+        // The inline reply holds exactly one packet for the entire request.
+        // Even single-row callbacks can produce audio followed by a marker.
+        if self.role.grouped && request.return_data {
+            return Err(PyValueError::new_err(
+                "grouped streams cannot use the single inline payload slot",
+            ));
+        }
         if request.resumable && !self.role.allows_segments {
             return Err(PyValueError::new_err(format!(
                 "resumable requests are unsupported by {}",
@@ -517,11 +537,10 @@ impl Producer {
             if !self.role.sender || req_ids.is_empty() {
                 return Ok(0);
             }
-            let token = if shared.order.full() {
+            let full = |s: &Shared| s.reserved() >= self.capacity;
+            let token = if full(&shared) {
                 let owners = shared.order.snapshot(&req_ids);
-                while shared.order.full()
-                    && owners.iter().flatten().any(|e| shared.order.matches(e))
-                {
+                while full(&shared) && owners.iter().flatten().any(|e| shared.order.matches(e)) {
                     // Each intervening commit may have its own delivery
                     // deadline. Bound time without progress, not total time
                     // spent waiting for a succession of healthy commands.
@@ -553,8 +572,15 @@ impl Producer {
     ) -> PyResult<()> {
         let result = (|| {
             if token != 0 {
+                let deadline = self
+                    .role
+                    .grouped
+                    .then(|| self.endpoint.get().deadline())
+                    .transpose()?;
                 let req_ids = strings(&output.getattr("req_ids")?)?;
-                let mut batch = Some(Batch::extract(output, &req_ids, self.role.streaming)?);
+                let mut data = Batch::extract(output, &req_ids, self.role.streaming)?;
+                data.deadline = deadline;
+                let mut batch = Some(data);
                 self.edit(py, |shared| {
                     if let Some(data) = batch.as_mut() {
                         shared.materialized =
@@ -765,7 +791,7 @@ impl Producer {
             let mut stats = HashMap::from([
                 ("active", s.order.active().count()),
                 ("queued", s.order.pending()),
-                ("reserved", s.order.reserved()),
+                ("reserved", s.reserved()),
                 ("processing", usize::from(s.processing)),
                 ("pending_commits", s.pending_commits),
                 ("withheld_full_payloads", s.withheld),

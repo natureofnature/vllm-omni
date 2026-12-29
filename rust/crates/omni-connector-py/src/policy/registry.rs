@@ -110,7 +110,17 @@ static PERSONA_INPUT: Input = Input {
     calls: AtomicU64::new(0),
 };
 
+static HIGGS_INPUT: Input = Input {
+    path:
+        "vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_token_only",
+    construct: audio::higgs_input,
+    calls: AtomicU64::new(0),
+};
+
 const EDGES: &[Edge] = &[
+    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v2.talker2code2wav_async_chunk", audio::higgs_v2, "higgs_audio_v2", "code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_async_chunk", audio::higgs_v3, "higgs_audio_v3", "code2wav", None),
+    codec("vllm_omni.model_executor.stage_input_processors.higgs_audio_v3.talker2code2wav_full_payload", audio::higgs_full, "higgs_audio_v3", "code2wav", Some(&HIGGS_INPUT)),
     codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_omni", "audex_code2wav", None),
     codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_full_payload", audio::audex_full, "audex_omni", "audex_code2wav", Some(&AUDEX_INPUT)),
     codec("vllm_omni.model_executor.stage_input_processors.audex.thinker2code2wav_async_chunk", audio::audex_stream, "audex_thinker", "audex_code2wav", None),

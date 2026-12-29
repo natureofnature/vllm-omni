@@ -8,6 +8,8 @@ mod audio;
 mod omni;
 pub(crate) mod ops;
 mod registry;
+mod rows;
+pub(crate) use rows::Rows;
 mod tts;
 
 use pyo3::exceptions::{PyAttributeError, PyValueError};
@@ -67,6 +69,12 @@ trait StagePolicy: Send + Sync {
     }
     fn allows_segments(&self) -> bool {
         true
+    }
+    fn row_width(&self) -> Option<usize> {
+        None
+    }
+    fn emitted_frames(&self, _stream: &str) -> Option<usize> {
+        None
     }
     fn defer(&mut self, _stream: &str, _output: &Bound<'_, PyDict>) -> PyResult<bool> {
         Ok(false)
@@ -246,7 +254,10 @@ impl Compiled {
         chunk_index: usize,
         new_token_ids: Option<&Bound<'py, PyAny>>,
         observed_at: Option<f64>,
-    ) -> PyResult<Payload<'py>> {
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        if self.grouped() {
+            return self.replay_rows(output, request, is_finished, chunk_index, observed_at);
+        }
         self.process(
             output,
             request,
@@ -255,6 +266,11 @@ impl Compiled {
             new_token_ids,
             Origin::Replay(observed_at),
         )
+        .map(|p| p.map(Bound::into_any))
+    }
+
+    fn emitted_frames(&self, stream: &str) -> Option<usize> {
+        self.policy.emitted_frames(stream)
     }
 
     pub(crate) fn defer(&mut self, stream: &str, payload: &Bound<'_, PyDict>) -> PyResult<bool> {

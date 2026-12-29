@@ -8,6 +8,7 @@
 mod audex;
 mod frames;
 mod full;
+mod higgs;
 mod mimo;
 mod persona;
 mod schedule;
@@ -23,6 +24,7 @@ use window::Window;
 
 pub(super) use audex::{audex_full, audex_input, audex_stream, xcodec};
 pub(super) use full::{covo_full, covo_input, liquid_full, liquid_input};
+pub(super) use higgs::{higgs_full, higgs_input, higgs_v2, higgs_v3};
 pub(super) use mimo::{mimo_full, mimo_input, mimo_stream};
 pub(super) use persona::{persona_full, persona_input, persona_stream};
 pub(super) use stream::{audio8, breeze, fish_omni, fish_speech, liquid, voxtral};
