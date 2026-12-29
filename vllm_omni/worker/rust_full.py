@@ -797,6 +797,8 @@ def _valid_transport(report: dict[str, Any], required: bool) -> bool:
 
 async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[Any] = ()) -> None:
     """Validate the resolved model graph and installed workers before admission."""
+    if any(pool.stage_type == "diffusion" for pool in pools):
+        raise ValueError("rust_full requires verified diffusion stage bindings before admission")
     native = _extension()
     digest = _digest(native)
     routes = []
@@ -806,7 +808,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
     engine_hooks = native.engine_edge_counts()
     graph = verified_nodes(pools, local_stages=local_stages)
     for pool in pools:
-        if len(pool.live_replica_ids()) != 1 or pool.stage_type == "diffusion":
+        if len(pool.live_replica_ids()) != 1:
             raise ValueError("rust_full requires a dedicated local worker per stage")
         client = pool.stage_client
         if getattr(client, "async_chunk_prewarm_payload_func", None) is not None:

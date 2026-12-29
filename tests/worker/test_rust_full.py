@@ -312,12 +312,16 @@ def test_token_only_resolution_binds_native_policy_to_streaming_context(monkeypa
 
 
 def test_only_admitted_wire_streams_enter_worker():
+    from vllm_omni.engine.worker_stream import WorkerStream
+
     pool = SimpleNamespace(_worker_request_ids={})
     request = SimpleNamespace(request_id="logical", external_req_id="logical")
     with pytest.raises(ValueError, match="admission UUID"):
         StagePool._worker_request(pool, request, "logical")
-    stream = uuid.uuid4().hex
-    assert StagePool._worker_request(pool, request, stream).external_req_id == stream
+    stream = WorkerStream("logical")
+    with pytest.raises(ValueError, match="admission UUID"):
+        StagePool._worker_request(pool, request, stream.wire)
+    assert StagePool._worker_request(pool, request, stream).external_req_id == stream.wire
 
 
 @pytest.mark.parametrize("atomic", [False, True])

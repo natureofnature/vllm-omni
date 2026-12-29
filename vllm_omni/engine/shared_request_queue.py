@@ -58,7 +58,7 @@ class SharedRequestQueue:
             isinstance(message, StageSubmissionMessage) and message.type == "add_request"
         ):
             request_id = message.request_id
-            if request_id == self.active or request_id in self.pending:
+            if self.owns(request_id):
                 raise ValueError(f"duplicate shared request ID: {request_id}")
             self.pending[request_id] = [message]
             self._wake.set()
@@ -66,13 +66,36 @@ class SharedRequestQueue:
         if isinstance(message, (AddCompanionRequestMessage, TextInputUpdate)):
             # Both must follow their request's ADD, which may still wait here.
             owner_id = message.parent_id if isinstance(message, AddCompanionRequestMessage) else message.request_id
-            messages = self.pending.get(owner_id)
-            if owner_id == self.active:
-                messages = self._submitting
-            if messages is not None:
-                messages.append(message)
-                return True
+            return self.defer(owner_id, message)
         return False
+
+    def owns(self, request_id: str) -> bool:
+        """A logical ID remains its own owner through submission and drain."""
+        return request_id == self.active or request_id in self.pending
+
+    def initial_submission(self, owner: str) -> StageSubmissionMessage | None:
+        if owner == self.active and self._finished.is_set():
+            return None
+        messages = self._submitting if owner == self.active else self.pending.get(owner)
+        if messages and isinstance(messages[0], StageSubmissionMessage) and messages[0].type == "add_request":
+            return messages[0]
+        return None
+
+    def defer(self, owner_id: str, message: EngineQueueMessage) -> bool:
+        """Keep an ordered follow-up behind its pending or in-flight ADD."""
+        messages = self._submitting if owner_id == self.active else self.pending.get(owner_id)
+        if messages is None:
+            return False
+        messages.append(message)
+        return True
+
+    def initial_submissions(self) -> Iterable[StageSubmissionMessage]:
+        """ADDs that still own names and artifacts before state publication."""
+        if self.active is not None and (current := self.initial_submission(self.active)) is not None:
+            yield current
+        for owner in self.pending:
+            if (pending := self.initial_submission(owner)) is not None:
+                yield pending
 
     def discard(self, request_ids: Iterable[str]) -> list[EngineQueueMessage]:
         """Remove queued requests before asynchronous cancellation can yield."""
@@ -120,7 +143,9 @@ class SharedRequestQueue:
                     self._finished.clear()
                     self._aborted = False
                     while messages and not self._finished.is_set():
-                        await dispatch(messages.pop(0))
+                        # Keep the ADD observable across a yielding submit.
+                        await dispatch(messages[0])
+                        messages.pop(0)
                     self._submitting = None
                     await self._finished.wait()
                     await self._idle.wait()

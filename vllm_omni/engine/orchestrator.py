@@ -100,6 +100,7 @@ from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
+from vllm_omni.engine.worker_stream import WorkerStream, admit_samples, native_streams_enabled
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
 from vllm_omni.metrics import definitions as metric_defs
@@ -377,9 +378,12 @@ class OrchestratorRequestState:
     finished_stage_ids: set[int] = field(default_factory=set)
     pending_final_output: OutputMessage | None = None
 
-    # One opaque SHM stream per sample, shared by all native stages of this
-    # admission. Never use the logical ID to reclaim a newer admission.
-    shm_stream_ids: tuple[str, ...] = ()
+    # One opaque stream per sample. rust_full uses the same admission
+    # identity for SHM, ordered providers and engine handoffs.
+    shm_stream_ids: tuple[str | WorkerStream, ...] = ()
+    admitted_cfg_branches: set[str] = field(default_factory=set)
+    cfg_admission: str | None = None
+    native_reserved_ids: tuple[str, ...] = ()
 
     # Wall-clock timestamp when the client-facing engine request was accepted.
     request_timestamp: float = 0.0
@@ -567,6 +571,7 @@ class OrchestratorBase:
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self.request_states: dict[str, OrchestratorRequestState] = {}
+        self._native_worker_owners: dict[str, str] = {}
         self._init_metrics_state(
             stage_pools,
             running_counter,
@@ -842,6 +847,32 @@ class OrchestratorBase:
 
             if self.weight_sharing is not None and self.weight_sharing.state != "READY":
                 raise RuntimeError("sharing group is unavailable; stopping request admission")
+            if (
+                self._shared_requests is not None
+                and native_streams_enabled()
+                and (
+                    isinstance(msg, NextStageInputMessage)
+                    or (isinstance(msg, StageSubmissionMessage) and msg.type == "add_request")
+                )
+            ):
+                # Screening at eventual dispatch is too late. A conflicting
+                # child could otherwise outlive its parent in the FIFO.
+                stage = msg.receiver_stage_id if isinstance(msg, NextStageInputMessage) else msg.entry_stage_id
+                artifacts = msg.request_artifact_dirs if isinstance(msg, StageSubmissionMessage) else None
+                if await self._native_id_conflict(
+                    msg.request_id, stage, (msg.request_id,), artifacts, before_enqueue=True
+                ):
+                    continue
+            if (
+                self._shared_requests is not None
+                and isinstance(msg, StageSubmissionMessage)
+                and msg.type == "streaming_update"
+                and native_streams_enabled()
+            ):
+                if msg.request_artifact_dirs:
+                    self._own_stream_artifacts(self._shared_requests, msg)
+                if self._shared_requests.defer(msg.request_id, msg):
+                    continue
             if self._shared_requests is not None and self._shared_requests.enqueue(msg):
                 continue
             if self._shared_requests is not None and isinstance(msg, AddCompanionRequestMessage):
@@ -937,6 +968,104 @@ class OrchestratorBase:
         del req_id, next_stage_id, req_state, exc
         return False
 
+    @staticmethod
+    def _sample_name(name: str, request_id: str, n: int) -> bool:
+        prefix, sep, parent = name.partition("_")
+        return (
+            bool(sep)
+            and parent == request_id
+            and prefix.isascii()
+            and prefix.isdecimal()
+            and len(prefix) <= len(str(n))
+            and int(prefix) < n
+            and str(int(prefix)) == prefix
+        )
+
+    def _pending_native_child(self, name: str) -> bool:
+        if self._shared_requests is None or name in self.request_states or self._shared_requests.owns(name):
+            return False
+        for message in self._shared_requests.initial_submissions():
+            if name in (message.cfg_companion_ids or {}).values():
+                return True
+            if 0 <= message.entry_stage_id < len(message.sampling_params_list):
+                n = getattr(message.sampling_params_list[message.entry_stage_id], "n", 1) or 1
+                if n > 1 and self._sample_name(name, message.request_id, n):
+                    return True
+        return False
+
+    def _own_stream_artifacts(self, shared: SharedRequestQueue, msg: StageSubmissionMessage) -> None:
+        # Transfer ownership at enqueue. An abort can discard updates
+        # behind an in-flight ADD before their handlers ever run.
+        paths = msg.request_artifact_dirs or []
+        state = self.request_states.get(msg.request_id)
+        if state is not None and not self._reserved_worker_child(msg.request_id):
+            state.request_artifact_dirs.update(paths)
+        elif (owner := shared.initial_submission(msg.request_id)) is not None:
+            if owner.request_artifact_dirs is None:
+                owner.request_artifact_dirs = []
+            owner.request_artifact_dirs.extend(paths)
+        else:
+            self._discard_unowned_artifacts(paths, shared)
+        msg.request_artifact_dirs = None
+
+    def _discard_unowned_artifacts(self, paths: list[str], shared: SharedRequestQueue | None) -> None:
+        unused = set(paths)
+        for state in self.request_states.values():
+            unused.difference_update(state.request_artifact_dirs)
+        if shared is not None:
+            for pending in shared.initial_submissions():
+                unused.difference_update(pending.request_artifact_dirs or ())
+        cleanup_request_artifact_dirs(unused)
+
+    async def _native_id_conflict(
+        self,
+        request_id: str,
+        stage: int,
+        names: tuple[str, ...],
+        artifact_dirs: list[str] | None = None,
+        *,
+        before_enqueue: bool = False,
+    ) -> bool:
+        for name in names:
+            owner = self._native_worker_owners.get(name, name)
+            if (
+                owner not in self.request_states
+                and not self._cfg_tracker.is_companion(name)
+                and not (
+                    before_enqueue
+                    and self._shared_requests is not None
+                    and (self._shared_requests.owns(name) or self._pending_native_child(name))
+                )
+            ):
+                continue
+            # _fail_request_client_error would tear down the incumbent.
+            if artifact_dirs:
+                # Only the rejected submission's private directories can
+                # be removed. The conflict may be with an unpublished child.
+                self._discard_unowned_artifacts(artifact_dirs, self._shared_requests if before_enqueue else None)
+            await self.output_async_queue.put(
+                ErrorMessage(
+                    request_id=request_id,
+                    stage_id=stage,
+                    status_code=409,
+                    error="Request ID or a worker child ID is already active",
+                )
+            )
+            return True
+        return False
+
+    def _reserved_worker_child(self, request_id: str) -> bool:
+        # Frontends own logical requests only. Samples and CFG companions
+        # are engine-private names, including announced but unsubmitted
+        # companions. A rejected ADD can already have queued follow-ups.
+        if not native_streams_enabled():
+            return False
+        owner = self._cfg_tracker.get_parent_id(request_id) or self._native_worker_owners.get(request_id)
+        if owner is None or owner == request_id or owner not in self.request_states:
+            return self._pending_native_child(request_id)
+        logger.debug("Ignoring external control for reserved worker child %s", request_id)
+        return True
+
     async def _handle_abort(self, msg: AbortRequestMessage) -> None:
         """Handle an abort message from the main thread.
 
@@ -948,15 +1077,16 @@ class OrchestratorBase:
         result message when ``rpc_id`` is set, or enqueued on
         ``output_async_queue`` for fire-and-forget aborts.
         """
-        request_ids = msg.request_ids
+        request_ids = [rid for rid in msg.request_ids if not self._reserved_worker_child(rid)]
         error: str | None = None
         abort_outputs: list[OutputMessage] = []
         try:
             # _cleanup_request_ids is CFG-aware: it expands aborted parents to
             # their companions and fails a deferred parent whose companion is
             # aborted before its output arrived.
-            abort_outputs = await self._cleanup_request_ids(list(request_ids), abort=True)
-            logger.info("[Orchestrator] Aborted request(s) %s", request_ids)
+            if request_ids:
+                abort_outputs = await self._cleanup_request_ids(request_ids, abort=True)
+                logger.info("[Orchestrator] Aborted request(s) %s", request_ids)
         except Exception as exc:
             error = str(exc)
             logger.exception("[Orchestrator] Abort failed for request(s) %s", request_ids)
@@ -1040,7 +1170,18 @@ class OrchestratorBase:
         release_ids: list[str] = []
         for request_id in request_ids:
             state = self.request_states.get(request_id)
-            release_ids.extend(getattr(state, "shm_stream_ids", ()) or (request_id,))
+            for name in getattr(state, "native_reserved_ids", ()):
+                if self._native_worker_owners.get(name) == request_id:
+                    del self._native_worker_owners[name]
+            streams = getattr(state, "shm_stream_ids", ())
+            if streams:
+                release_ids.extend(s.wire if isinstance(s, WorkerStream) else s for s in streams)
+            elif not native_streams_enabled():
+                release_ids.append(request_id)
+            else:
+                logger.debug("No worker stream left to release for %s", request_id)
+        if not release_ids:
+            return
         for pool in self.stage_pools:
             pool.schedule_release_request_resources(release_ids)
 
@@ -4420,6 +4561,8 @@ class Orchestrator(OrchestratorBase):
             await self._handle_streaming_update(cast(StageSubmissionMessage, msg))
         elif msg_type == "append_text":
             append = cast(TextInputUpdate, msg)
+            if self._reserved_worker_child(append.request_id):
+                return True
             state = self.request_states.get(append.request_id)
             if state is None:
                 await self.output_async_queue.put(
@@ -4441,6 +4584,8 @@ class Orchestrator(OrchestratorBase):
             await self._handle_add_companion(cast(AddCompanionRequestMessage, msg))
         elif msg_type == "interaction":
             interaction = cast(InteractionMessage, msg)
+            if self._reserved_worker_child(interaction.request_id):
+                return True
             try:
                 self._interaction_queue.put_nowait(interaction)
             except asyncio.QueueFull:
@@ -4478,8 +4623,15 @@ class Orchestrator(OrchestratorBase):
         """Submit a next stage input returned by an earlier request as a new request at its receiver stage."""
         req_id = msg.request_id
         receiver_stage_id = msg.receiver_stage_id
+        if native_streams_enabled() and await self._native_id_conflict(req_id, receiver_stage_id, (req_id,)):
+            return
         try:
             msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
+            if native_streams_enabled() and (
+                len(msg.requests) != 1
+                or any((getattr(p, "n", 1) or 1) != 1 for p in msg.sampling_params_list[receiver_stage_id:])
+            ):
+                raise ValueError("native stage handoff requires one request and one receiver sample")
         except ValueError as exc:
             await self._fail_request_client_error(req_id, receiver_stage_id, str(exc))
             return
@@ -4503,13 +4655,18 @@ class Orchestrator(OrchestratorBase):
         final_stage_id = self.num_stages - 1
         yield_stage_id = receiver_stage_id if receiver_stage_id < final_stage_id else None
         requests = cast(list[OmniEngineCoreRequest], msg.requests)
+        streams: tuple[str | WorkerStream, ...]
+        if native_streams_enabled():
+            streams = admit_samples(req_id)
+        else:
+            streams = self._new_shm_streams(receiver_stage_id, final_stage_id)
         req_state = OrchestratorRequestState(
             request_id=req_id,
             prompt=msg.prompt,
             sampling_params_list=msg.sampling_params_list,
             final_stage_id=final_stage_id,
             entry_stage_id=receiver_stage_id,
-            shm_stream_ids=self._new_shm_streams(receiver_stage_id, final_stage_id),
+            shm_stream_ids=streams,
             final_output_stage_ids={final_stage_id},
             yield_stage_id=yield_stage_id,
             yield_stage_output=msg.stage_output,
@@ -4601,6 +4758,21 @@ class Orchestrator(OrchestratorBase):
         # Before registration, only the submission message owns the artifact
         # dirs; state-based failure cleanup cannot find them yet.
         artifact_dirs = msg.request_artifact_dirs or []
+        reserved: tuple[str, ...] = ()
+        if native_streams_enabled():
+            n = getattr(sampling_params_list[stage_id], "n", 1) or 1
+            reserved = (request_id, *(msg.cfg_companion_ids or {}).values())
+            names = reserved
+            if n > 1:
+                # Check only names that are already live. Generating n
+                # children here would allocate before validating the
+                # request topology and the per-sample KV limit.
+                for active in self._native_worker_owners.keys() | self.request_states.keys():
+                    if self._sample_name(active, request_id, n):
+                        names = (*reserved, active)
+                        break
+            if await self._native_id_conflict(request_id, stage_id, names, artifact_dirs):
+                return
         if msg.requested_replica_id is not None:
             try:
                 self.stage_pools[stage_id].reserve_requested_replica(request_id, msg.requested_replica_id)
@@ -4711,6 +4883,20 @@ class Orchestrator(OrchestratorBase):
                 await self._fail_request_client_error(request_id, stage_id, reason)
                 return
 
+        streams: tuple[str | WorkerStream, ...]
+        if native_streams_enabled():
+            try:
+                admitted = admit_samples(request_id, entry_n, msg.cfg_companion_ids, msg.cfg_admission)
+                if entry_n > 1:
+                    reserved = (*reserved, *(stream.owner for stream in admitted))
+                streams = admitted
+            except ValueError as exc:
+                cleanup_request_artifact_dirs(artifact_dirs)
+                await self._fail_request_client_error(request_id, stage_id, str(exc))
+                return
+        else:
+            streams = self._new_shm_streams(stage_id, final_stage_id, entry_n)
+
         logger.debug(
             "[Orchestrator] _handle_add_request: stage=%s req=%s "
             "prompt_type=%s original_prompt_type=%s final_stage=%s "
@@ -4729,8 +4915,10 @@ class Orchestrator(OrchestratorBase):
             sampling_params_list=sampling_params_list,
             final_stage_id=final_stage_id,
             entry_stage_id=stage_id,
-            shm_stream_ids=self._new_shm_streams(stage_id, final_stage_id, entry_n),
+            shm_stream_ids=streams,
             final_output_stage_ids=final_output_stage_ids,
+            cfg_admission=msg.cfg_admission,
+            native_reserved_ids=reserved,
             yield_stage_id=msg.yield_stage_id,
             request_timestamp=float(msg.request_timestamp or _time.time()),
             mm_features=getattr(prompt, "mm_features", None),
@@ -4738,6 +4926,8 @@ class Orchestrator(OrchestratorBase):
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
         )
         self.request_states[request_id] = req_state
+        for name in reserved:
+            self._native_worker_owners[name] = request_id
         self._maybe_attach_native_kv_transfer_params(req_state, prompt)
         self._register_running_request(req_state)
         for role, companion_id in (msg.cfg_companion_ids or {}).items():
@@ -4820,6 +5010,8 @@ class Orchestrator(OrchestratorBase):
     async def _handle_streaming_update(self, msg: StageSubmissionMessage) -> None:
         """Handle a streaming_update message for an existing request."""
         request_id = msg.request_id
+        if self._reserved_worker_child(request_id):
+            return
         request = msg.prompt
         final_stage_id = msg.final_stage_id
         req_state = self.request_states.get(request_id)
@@ -4876,18 +5068,41 @@ class Orchestrator(OrchestratorBase):
             )
             return
 
-        self._cfg_tracker.register_companion(parent_id, role, companion_id)
-
         # Native CFG scheduling pairs external IDs by removing the branch
         # suffix. Qualify both halves with the *same* parent admission.
         streams = parent_state.shm_stream_ids
-        companion_streams: tuple[str, ...] = ()
-        if streams:
+        companion_streams: tuple[str | WorkerStream, ...] = ()
+        if native_streams_enabled():
+            if (
+                len(streams) != 1
+                or not isinstance(streams[0], WorkerStream)
+                or parent_state.cfg_admission is None
+                or msg.cfg_admission != parent_state.cfg_admission
+            ):
+                logger.info("Dropping stale CFG branch %s", companion_id)
+                return
+            if companion_id in parent_state.admitted_cfg_branches:
+                return
+            if (
+                self._cfg_tracker.get_companion_request_ids(parent_id).get(role) != companion_id
+                or companion_id in self.request_states
+                or self._cfg_tracker.is_companion_done(companion_id)
+                or companion_prompt.request_id != companion_id
+                or not sampling_params_list
+                or (getattr(sampling_params_list[0], "n", 1) or 1) != 1
+                or (getattr(getattr(companion_prompt, "sampling_params", None), "n", 1) or 1) != 1
+            ):
+                await self._fail_request_client_error(parent_id, 0, "conflicting native CFG companion admission")
+                return
+            companion_streams = (streams[0].companion(role, companion_id),)
+            parent_state.admitted_cfg_branches.add(companion_id)
+        elif streams and isinstance(streams[0], str):
             suffix = companion_id.removeprefix(parent_id)
             companion_streams = (
                 (streams[0] + suffix,) if suffix and suffix != companion_id else self._new_shm_streams(0, 0)
             )
 
+        self._cfg_tracker.register_companion(parent_id, role, companion_id)
         companion_state = OrchestratorRequestState(
             request_id=companion_id,
             prompt=companion_prompt,
@@ -4946,6 +5161,8 @@ class Orchestrator(OrchestratorBase):
         """Handle a midway interaction for an active streaming diffusion request."""
         stage_id = 0
         request_id = msg.request_id
+        if self._reserved_worker_child(request_id):
+            return
         event_id = msg.interaction.get("event_id")
         req_state = self.request_states.get(request_id)
         if req_state is None:

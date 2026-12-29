@@ -58,6 +58,7 @@ from vllm_omni.engine.stage_client import (
     StagePoolDiffusionClient,
     StagePoolLLMClient,
 )
+from vllm_omni.engine.worker_stream import WorkerStream, check_sample_owners, native_streams_enabled
 from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniSamplingParams
@@ -401,6 +402,7 @@ class StagePool:
         # request open. Each physical admission then has its own worker and
         # connector namespace, independent of the stable replica binding.
         self._worker_request_ids: dict[str, str] = {}
+        self._worker_streams: dict[str, WorkerStream] = {}
 
     # ---- Stage-level properties ----
 
@@ -949,22 +951,48 @@ class StagePool:
             inflight = sum(1 for bound_replica_id in self._request_bindings.values() if bound_replica_id == replica_id)
         return (outputs_qsize, inflight)
 
-    def bind_worker_request_id(self, request_id: str, worker_id: str) -> None:
+    def bind_worker_request_id(self, request_id: str, worker_id: str, *, stream: WorkerStream | None = None) -> None:
         if request_id in self._worker_request_ids:
             raise RuntimeError(f"Stage {self.stage_id} already has a worker request for {request_id}")
+        if native_streams_enabled():
+            if not isinstance(stream, WorkerStream) or stream.owner != worker_id:
+                raise ValueError("missing native worker admission UUID for duplex binding")
+            self._worker_streams[request_id] = stream
         self._worker_request_ids[request_id] = worker_id
 
     def retire_worker_request_id(self, request_id: str) -> None:
         worker_id = self._worker_request_ids.pop(request_id, None)
         if worker_id is not None:
-            self.schedule_release_request_resources([worker_id])
+            stream = self._worker_streams.pop(request_id, None)
+            self.schedule_release_request_resources([worker_id, stream.wire] if stream is not None else [worker_id])
 
-    def _worker_request(self, request: Any, shm_stream: str | None = None) -> Any:
+    def _admission_streams(self, request_id: str, state: OrchestratorRequestState) -> tuple[str | WorkerStream, ...]:
+        stream = self._worker_streams.get(request_id)
+        if stream is not None:
+            return (stream,)
+        return getattr(state, "shm_stream_ids", ())
+
+    def _worker_request(self, request: Any, shm_stream: str | WorkerStream | None = None) -> Any:
         worker_id = self._worker_request_ids.get(request.request_id)
-        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") in ("rust", "rust_full"):
+        if native_streams_enabled():
+            if (
+                not isinstance(shm_stream, WorkerStream)
+                or shm_stream.owner != (worker_id or request.request_id)
+                or (worker_id is not None and self._worker_streams.get(request.request_id) is not shm_stream)
+            ):
+                raise ValueError("rust_full requires a matching worker admission UUID")
+            wire = copy(request)
+            wire.request_id = worker_id or request.request_id
+            wire.external_req_id = shm_stream.wire
+            return wire
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
             # Only OrchestratorRequestState owns these UUIDs. A stream is
             # shared by updates and downstream stages of one sample only.
-            if worker_id is not None or not shm_stream or not re.match(r"^[0-9a-f]{12}4[0-9a-f]{19}", shm_stream):
+            if (
+                worker_id is not None
+                or not isinstance(shm_stream, str)
+                or not re.match(r"^[0-9a-f]{12}4[0-9a-f]{19}", shm_stream)
+            ):
                 raise ValueError("Rust SHM requires a fresh admission UUID on every worker request")
         if worker_id is None and shm_stream is None:
             return request
@@ -1735,7 +1763,11 @@ class StagePool:
     ) -> int:
         """Submit a stage-entry request into this pool."""
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
+        streams = self._admission_streams(request_id, req_state)
         params = params_override if params_override is not None else req_state.sampling_params_list[self.stage_id]
+        if native_streams_enabled() and self.stage_type == "llm":
+            owner = self._worker_request_ids.get(request_id, request.request_id)
+            check_sample_owners(streams, owner, getattr(params, "n", 1) or 1)
         # Direct engine callers may provide plain vLLM SamplingParams.
         if self.stage_type == "diffusion":
             params = OmniDiffusionSamplingParams.from_params(params)
@@ -1852,7 +1884,6 @@ class StagePool:
             raise
 
         try:
-            streams = getattr(req_state, "shm_stream_ids", ())
             for index, engine_request in enumerate(engine_requests):
                 wire = self._worker_request(engine_request, streams[index] if streams else None)
                 await self._llm_client(replica_id).add_request_async(wire)
@@ -1900,8 +1931,14 @@ class StagePool:
     ) -> int:
         """Submit a streaming update to an already admitted request."""
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
+        streams = self._admission_streams(request_id, req_state)
         submit_kwargs = submit_kwargs or DiffusionSubmitKwargs()
         params = req_state.sampling_params_list[self.stage_id]
+        if native_streams_enabled() and self.stage_type == "llm":
+            owner = self._worker_request_ids.get(request_id, request.request_id)
+            check_sample_owners(streams, owner, 1)
+            if (getattr(params, "n", 1) or 1) != 1:
+                raise ValueError("native worker updates require one sample")
         if self.stage_type == "diffusion":
             params = OmniDiffusionSamplingParams.from_params(params)
         if requested_replica_id is not None:
@@ -1939,7 +1976,6 @@ class StagePool:
                     request_index=0,
                     queue=None,
                 )
-                streams = getattr(req_state, "shm_stream_ids", ())
                 wire = self._worker_request(request, streams[0] if streams else None)
                 await self._llm_client(replica_id).add_request_async(wire)
             except Exception:

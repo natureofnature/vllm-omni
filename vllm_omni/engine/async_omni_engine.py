@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, cast
+from uuid import uuid4
 
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
@@ -41,6 +42,7 @@ from vllm_omni.engine.messages import (
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, StageRuntimeInfo
 from vllm_omni.engine.orchestrator import Orchestrator, OrchestratorBase
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.engine.worker_stream import native_streams_enabled
 from vllm_omni.inputs.data import OmniInteractionPrompt, OmniSamplingParams, disable_watermarking
 from vllm_omni.tracing import capture_trace_headers
 
@@ -734,6 +736,12 @@ class AsyncOmniEngine(OmniEngineBase):
                         request_id, msg.original_prompt, stage0_params, effective_spl
                     )
             msg.cfg_companion_ids = {companion.role: companion.companion_id for companion in companions} or None
+            if companions and native_streams_enabled():
+                # A late branch must not pair with a new turn that reused
+                # the same client request ID.
+                msg.cfg_admission = uuid4().hex
+                for companion in companions:
+                    companion.cfg_admission = msg.cfg_admission
         except BaseException:
             # Companion construction runs under this guard too: a failure after
             # the ADD message exists must still release its preprocessed

@@ -63,6 +63,7 @@ from vllm_omni.engine.orchestrator import (
     stamp_stage_submit,
 )
 from vllm_omni.engine.stage_pool import StageUnavailableError
+from vllm_omni.engine.worker_stream import WorkerStream, admit_samples, native_streams_enabled
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.tracing import RequestTrace
 
@@ -753,6 +754,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             session_trace = self.session_manager.session_traces.get(context.session_id)
             request_state = DuplexOrchestratorRequestState(
                 request_id=context.request_id,
+                shm_stream_ids=admit_samples(context.request_id) if native_streams_enabled() else (),
                 prompt=None,
                 sampling_params_list=list(context.sampling_params),
                 final_stage_id=context.final_stage_id,
@@ -1056,10 +1058,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def _bind_downstream_workers(self, req_state: DuplexOrchestratorRequestState, first_stage: int) -> None:
         """Share one physical ID across a freshly admitted connector chain."""
         worker_id = f"{req_state.request_id}.g.{uuid4().hex}"
+        stream = WorkerStream(worker_id) if native_streams_enabled() else None
         for stage_id in range(first_stage, req_state.final_stage_id + 1):
             if self._is_auxiliary_stage(stage_id):
                 continue
-            self.stage_pools[stage_id].bind_worker_request_id(req_state.request_id, worker_id)
+            if stream is None:
+                self.stage_pools[stage_id].bind_worker_request_id(req_state.request_id, worker_id)
+            else:
+                self.stage_pools[stage_id].bind_worker_request_id(req_state.request_id, worker_id, stream=stream)
             req_state.downstream_worker_ids[stage_id] = worker_id
 
     async def _process_llm_stage_outputs(

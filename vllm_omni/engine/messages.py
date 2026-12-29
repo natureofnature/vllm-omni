@@ -57,6 +57,7 @@ class StageSubmissionMessage(EngineQueueMessage, kw_only=True):
     lora_request: LoRARequest | None = None
     requested_replica_id: int | None = None
     cfg_companion_ids: dict[str, str] | None = None
+    cfg_admission: str | None = None
 
 
 class AddCompanionRequestMessage(EngineQueueMessage, kw_only=True):
@@ -67,6 +68,7 @@ class AddCompanionRequestMessage(EngineQueueMessage, kw_only=True):
     prompt: EngineCoreRequest
     companion_prompt_text: object | None
     sampling_params_list: list[OmniSamplingParams]
+    cfg_admission: str | None = None
 
 
 class AbortRequestMessage(EngineQueueMessage, kw_only=True):
