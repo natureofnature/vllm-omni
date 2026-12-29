@@ -14,6 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::sync::{Arc, OnceLock};
 
 use payload::Schema;
 
@@ -71,6 +72,16 @@ pub(crate) struct Receiver {
     stage_recv: Requests,
     failures: Failures,
     fault: Option<String>,
+    // A blocked scheduler sink can delay the pump's registry quarantine.
+    // Read this latch immediately before committing model-facing state.
+    pub(crate) host_fault: Option<Arc<OnceLock<String>>>,
+}
+
+fn check_host(fault: &Option<Arc<OnceLock<String>>>) -> PyResult<()> {
+    if let Some(reason) = fault.as_ref().and_then(|f| f.get()) {
+        return Err(PyRuntimeError::new_err(reason.clone()));
+    }
+    Ok(())
 }
 
 impl Receiver {
@@ -193,7 +204,9 @@ impl Receiver {
                 Some(value) => payload::validate(value)?,
                 None => incoming,
             };
-            r.payload = Some(inputs.copy()?.unbind());
+            let payload = inputs.copy()?.unbind();
+            check_host(&self.host_fault)?;
+            r.payload = Some(payload);
             r.phase = Phase::StagedFull;
             self.staged.insert(req.to_owned());
             return Ok(());
@@ -206,6 +219,7 @@ impl Receiver {
             r.payload.as_ref().map(|p| p.bind(py)),
             self.metadata.get(req),
         )?;
+        check_host(&self.host_fault)?;
         r.index += 1;
         if let Some(chunk) = chunk {
             r.handoff = if chunk.consumable {
@@ -256,6 +270,7 @@ impl Receiver {
             stage_recv: Requests::new(),
             failures: Failures::new(),
             fault: None,
+            host_fault: None,
         })
     }
 
@@ -290,6 +305,7 @@ impl Receiver {
         let inline = inline
             .map(|p| payload::validate(p.into_bound(py))?.copy())
             .transpose()?;
+        check_host(&self.host_fault)?;
         let previous = self.retire(req);
         let phase = if inline.is_some() {
             self.staged.insert(req.to_owned());
@@ -484,6 +500,7 @@ impl Receiver {
         if self.staged.is_empty() {
             return Ok(None);
         }
+        check_host(&self.host_fault)?;
         let results = PyDict::new(py);
         let mut updates = Metadata::new();
         let mut invalid = Vec::new();
@@ -509,6 +526,7 @@ impl Receiver {
             // Isolate the model's top-level keys from caller mutations.
             results.set_item(req, data.copy()?)?;
         }
+        check_host(&self.host_fault)?;
         for (req, reason) in invalid {
             self.fail(&req, &reason);
         }

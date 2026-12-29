@@ -4,11 +4,13 @@
 //! Byte transport for the ordered runtime. Payload policy and decoding
 //! stay above this interface. Providers own the lifetime of all SDK leases.
 
-use super::{Request, SendBytes};
+use super::{now, Id, Request, SendBytes, Shared};
+use omni_connector_core::Attempt;
 pub use omni_connector_shm::transfer::{monotonic, Error};
 use omni_connector_shm::ShmBackend;
 use std::io;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -29,7 +31,101 @@ pub trait PendingClaim: Send + 'static {
     fn abandon(&mut self);
 }
 
+/// A single dispatch of a deferred SDK write. Only the synchronous sender
+/// selects FIFO heads, so the operation can remain Ready while its permit
+/// is reserved. The control mutex orders grant, revocation and timeout.
+pub struct SendPermit {
+    owner: Weak<Shared>,
+    op: Id,
+    deadline: Duration,
+    grant: OnceLock<Option<Attempt>>,
+    returned: AtomicBool,
+}
+
+impl SendPermit {
+    pub(super) fn new(owner: &Arc<Shared>, request: &Request) -> Self {
+        Self {
+            owner: Arc::downgrade(owner),
+            op: request.op,
+            deadline: request.deadline,
+            grant: OnceLock::new(),
+            returned: AtomicBool::new(false),
+        }
+    }
+
+    /// Call once, immediately before entering the SDK with the host's
+    /// admission lock held. No SDK work is allowed on an error.
+    pub fn begin(&self) -> Result<(), Error> {
+        let owner = self.owner.upgrade().ok_or(Error::Expired)?;
+        let mut state = owner.lock();
+        let time = now();
+        if state.settle(time) {
+            owner.signal();
+        }
+        if self.grant.get().is_some() || state.stopped || state.closing {
+            return Err(Error::Expired);
+        }
+        let attempt = state
+            .sends
+            .iter_mut()
+            .find(|send| send.req.op == self.op && send.outcome.is_none())
+            .and_then(|send| send.decision.start(time));
+        self.grant.set(attempt).expect("permit already resolved");
+        attempt.map(|_| ()).ok_or(Error::Expired)
+    }
+
+    /// Notify after storing the SDK result. The shared condvar also
+    /// wakes the blocked sender on stop, cancellation and timer expiry.
+    pub fn returned(&self) {
+        if let Some(owner) = self.owner.upgrade() {
+            let _state = owner.lock();
+            self.returned.store(true, Ordering::Release);
+            owner.signal();
+        }
+    }
+
+    pub fn wait(&self) -> Result<(), Error> {
+        let owner = self.owner.upgrade().ok_or(Error::Expired)?;
+        let mut state = owner.lock();
+        loop {
+            let time = now();
+            if state.settle(time) {
+                owner.signal();
+            }
+            if self.returned.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if state.stopped
+                || !state
+                    .sends
+                    .iter()
+                    .any(|send| send.req.op == self.op && send.outcome.is_none())
+            {
+                return if self.resolve().is_some() {
+                    Err(Error::Unknown(io::Error::other(
+                        "store publication still outstanding",
+                    )))
+                } else {
+                    Err(Error::Expired)
+                };
+            }
+            state = owner.wait(state, Some(self.deadline));
+        }
+    }
+
+    /// Called under the control mutex before advancing to the next
+    /// dispatch. A retained permit cannot grant I/O to a later attempt.
+    pub(super) fn resolve(&self) -> Option<Attempt> {
+        *self.grant.get_or_init(|| None)
+    }
+}
+
 pub trait Transport: Send + Sync + 'static {
+    /// Opt in only when publication must be dispatched to a separate host.
+    fn deferred_start(&self) -> bool {
+        false
+    }
+
     /// Record publication exactly once when a peer can discover the bytes.
     /// Returning success without this callback cannot prove publication.
     /// Retain a payload clone for any SDK access outliving this call.
@@ -38,6 +134,7 @@ pub trait Transport: Send + Sync + 'static {
         request: &Request,
         to_stage: u32,
         payload: &SendBytes,
+        permit: Option<Arc<SendPermit>>,
         committed: &mut dyn FnMut(),
     ) -> Result<(), Error>;
 
@@ -85,6 +182,7 @@ impl Transport for ShmBackend {
         request: &Request,
         to_stage: u32,
         payload: &SendBytes,
+        _permit: Option<Arc<SendPermit>>,
         committed: &mut dyn FnMut(),
     ) -> Result<(), Error> {
         self.publish_recorded(

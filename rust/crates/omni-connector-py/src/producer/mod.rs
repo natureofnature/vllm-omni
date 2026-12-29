@@ -439,13 +439,16 @@ impl Producer {
     fn run(&self, py: Python<'_>) -> PyResult<()> {
         let mut worker = py.detach(|| {
             let mut shared = self.lock();
+            // close() may take the worker before the pump publishes its thread.
+            // Check stopping while holding the same lock as that handoff so
+            // exactly one side acquires the worker and runs release().
+            let mut initial = self.initial.lock().unwrap_or_else(|p| p.into_inner());
             if shared.closed || self.stopping.load(Ordering::Acquire) {
                 return Ok(None);
             }
             self.pump_thread
                 .set(thread::current())
                 .map_err(|_| PyRuntimeError::new_err("producer pump already started"))?;
-            let mut initial = self.initial.lock().unwrap_or_else(|p| p.into_inner());
             let worker = initial
                 .take()
                 .ok_or_else(|| PyRuntimeError::new_err("producer pump already started"))?;

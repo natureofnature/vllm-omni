@@ -5,6 +5,7 @@
 //! A short owner lock leases the selected provider. No Python call, SDK call,
 //! blocking wait or provider destruction occurs under that lock.
 
+pub(crate) mod ordered;
 mod shm;
 mod spec;
 mod store;
@@ -26,6 +27,7 @@ pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("NATIVE_ENDPOINT_API_VERSION", 1)?;
+    module.add("RUNTIME_PROVIDER_API_VERSION", 1)?;
     module.add_class::<NativeEndpoint>()?;
     module.add_function(wrap_pyfunction!(spec::resolve_native_spec, module)?)?;
     Ok(())

@@ -15,6 +15,16 @@ Call the publication callback once when the key becomes discoverable.
 The callback records the decision immediately, before bookkeeping or
 notifications. A later error cannot roll back publication.
 
+The default transport starts I/O during selection. For a transport
+that opts into `deferred_start`, the sole sender reserves a FIFO head
+but keeps the decision ready. Its host must call `SendPermit.begin`
+exactly once immediately before dispatch. The runtime lock orders
+this grant with cancellation, expiry and shutdown. `returned` wakes the
+sender after the host stores its result. Waiting uses the same runtime
+condition variable as stop and expiry and holds no provider lock.
+A revoked permit cannot grant I/O to a later attempt, and publication
+without a grant is a protocol fault.
+
 A definite miss or retryable rejection before publication allows the
 runtime to retry the head of that stream. Ambiguous errors and a success
 return without a callback quarantine the runtime. Generation cleanup

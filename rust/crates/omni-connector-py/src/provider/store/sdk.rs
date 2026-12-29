@@ -108,11 +108,12 @@ fn sdk<'py>(
     }
 }
 
-pub(super) struct Client {
+pub(in crate::provider) struct Client {
     config: Config,
     object: Py<PyAny>,
     write_mode: Py<PyAny>,
     modern: bool,
+    close_attempted: bool,
 }
 
 fn require_methods(object: &Bound<'_, PyAny>, methods: &[&str]) -> PyResult<()> {
@@ -200,7 +201,18 @@ impl Client {
             object: object.unbind(),
             write_mode: write_mode.unbind(),
             modern,
+            close_attempted: false,
         })
+    }
+
+    /// The ordered host can report teardown failures. Drop remains a
+    /// fallback for unwind and generic last-lease retirement.
+    pub fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if self.mooncake() && !self.close_attempted {
+            self.close_attempted = true;
+            self.object.bind(py).call_method0("close")?;
+        }
+        Ok(())
     }
 
     pub fn mooncake(&self) -> bool {
@@ -319,14 +331,14 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if self.mooncake() {
+        if self.mooncake() && !self.close_attempted {
             // Only the last SDK lease closes the client. At interpreter
             // shutdown PyO3 may already prohibit another attachment.
             Python::try_attach(|py| {
                 // Dropping a temporary context manager can run during
                 // propagation of __exit__'s thread-start exception.
                 let pending = PyErr::take(py);
-                let _ = self.object.bind(py).call_method0("close");
+                let _ = self.close(py);
                 if let Some(error) = pending {
                     error.restore(py);
                 }

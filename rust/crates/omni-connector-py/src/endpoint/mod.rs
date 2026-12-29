@@ -11,6 +11,7 @@ mod send;
 
 pub(crate) use send::{Decision, Delivery};
 
+use crate::provider::ordered::Bindings;
 use crate::receiver::{Receiver, Signals};
 use crate::{parse_deadline, Backend};
 use config::Config;
@@ -74,6 +75,7 @@ impl std::ops::DerefMut for ReceiveGuard<'_> {
 pub(crate) struct Endpoint {
     config: Config,
     engine: Runtime,
+    providers: Option<Bindings>,
     registry: Mutex<Registry>,
     receiver: Mutex<Receiver>,
     sender: Mutex<()>,
@@ -138,6 +140,13 @@ impl Endpoint {
         Ok(())
     }
 
+    fn check_hosts(&self) -> PyResult<()> {
+        if let Some(providers) = &self.providers {
+            providers.check()?;
+        }
+        Ok(())
+    }
+
     fn fence(&self, py: Python<'_>, reason: &str) -> bool {
         {
             let mut rx = self.rx(py);
@@ -150,7 +159,15 @@ impl Endpoint {
             rx.data.protect_staged(py, &mut rx.held);
             rx.quarantine(reason);
         }
-        py.detach(|| self.engine.close(Duration::from_secs(5)));
+        let budget = if let Some(providers) = &self.providers {
+            // A timed-out SDK call still owns its ticket and can be stalled
+            // indefinitely. Fence now and leave joining to explicit close.
+            providers.seal();
+            Duration::ZERO
+        } else {
+            Duration::from_secs(5)
+        };
+        py.detach(|| self.engine.close(budget));
         true
     }
 
@@ -200,7 +217,7 @@ impl Endpoint {
         input_wait_timeout_s: f64,
     ) -> PyResult<Self> {
         let config = Config::parse(stage, async_chunk, extra, max_active, input_wait_timeout_s)?;
-        let receiver = Receiver::new(
+        let mut receiver = Receiver::new(
             py,
             stage,
             async_chunk,
@@ -208,13 +225,30 @@ impl Endpoint {
             resumable,
             pending_generation,
         )?;
-        let engine = py.detach(|| {
-            let backend = Backend::new(&config.scope, stage, config.atomic, true)?;
-            Runtime::new(backend, config.send_slots, config.recv_slots)
-        })?;
+        let (engine, providers) = match extra.get_item("runtime_links")? {
+            Some(links) => {
+                let (engine, bindings) = Bindings::open(
+                    py,
+                    stage,
+                    &config.scope,
+                    (config.send_slots, config.recv_slots),
+                    links.cast::<PyDict>()?,
+                )?;
+                receiver.host_fault = Some(bindings.fault_signal());
+                (engine, Some(bindings))
+            }
+            None => (
+                py.detach(|| {
+                    let backend = Backend::new(&config.scope, stage, config.atomic, true)?;
+                    Runtime::new(backend, config.send_slots, config.recv_slots)
+                })?,
+                None,
+            ),
+        };
         Ok(Self {
             config,
             engine,
+            providers,
             registry: Mutex::default(),
             receiver: Mutex::new(receiver),
             sender: Mutex::new(()),
@@ -258,7 +292,15 @@ impl Endpoint {
     }
 
     pub(crate) fn check(&self) -> PyResult<()> {
+        self.check_hosts()?;
         lock(&self.registry).check()
+    }
+
+    fn providers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        match &self.providers {
+            Some(providers) => providers.report(py),
+            None => Ok(PyDict::new(py)),
+        }
     }
 
     fn set_sink(&self, py: Python<'_>, callback: Option<Py<PyAny>>) -> PyResult<()> {
@@ -478,10 +520,17 @@ impl Endpoint {
     fn close(&self, py: Python<'_>, timeout: f64) -> PyResult<&'static str> {
         let start = Instant::now();
         let timeout = parse_deadline(Some(timeout))?.unwrap();
+        if let Some(providers) = &self.providers {
+            // Reject an SDK callback before it can wait on its own ticket.
+            providers.ensure_not_current(py)?;
+        }
         // Fence admission and unhook the sink before waiting for a receiver
         // that may be inside torch. The same budget covers all shutdown work.
         lock(&self.registry).closed = true;
         self.set_sink(py, None)?;
+        if let Some(providers) = &self.providers {
+            providers.seal();
+        }
         let stopped = py.detach(|| {
             // Backend teardown cleans every tracked inode, including active
             // streams with deferred release and commits racing this close.
@@ -502,11 +551,15 @@ impl Endpoint {
                 return status == "clean";
             }
         });
+        let drained = match &self.providers {
+            Some(providers) => providers.join(py, timeout.saturating_sub(start.elapsed()))?,
+            None => true,
+        };
         let mut state = lock(&self.registry);
         state.current.clear();
         state.retiring.clear();
         state.releases.clear();
-        if !stopped {
+        if !stopped || !drained {
             state
                 .fault
                 .get_or_insert_with(|| "rust_full shutdown timed out".to_owned());

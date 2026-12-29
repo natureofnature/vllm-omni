@@ -333,7 +333,29 @@ pub struct Runtime {
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
+/// Non-joining notification for an external I/O host. Weak so the host
+/// never owns its own runtime or has to join a worker waiting on that host.
+pub struct Shutdown(Weak<Shared>);
+
+impl Shutdown {
+    pub fn quarantine(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.lock().stop(true);
+            shared.interrupt();
+        }
+    }
+}
+
 impl Runtime {
+    pub fn shutdown_handle(&self) -> Shutdown {
+        Shutdown(Arc::downgrade(&self.shared))
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        let state = self.shared.lock();
+        state.stopped || state.closing
+    }
+
     pub fn new(backend: ShmBackend, send_slots: usize, recv_slots: usize) -> io::Result<Self> {
         Self::with_links(backend.into(), send_slots, recv_slots)
     }
@@ -708,7 +730,7 @@ mod tests {
         );
     }
 
-    fn stalled(owner: &Shared, _: &Links) {
+    fn stalled(owner: &Arc<Shared>, _: &Links) {
         let mut state = owner.lock();
         while state.sends.is_empty() && !state.stopped {
             state = owner.wait(state, None);

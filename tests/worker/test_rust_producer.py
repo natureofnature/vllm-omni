@@ -941,3 +941,39 @@ def test_undrained_inline_signal_stays_revoked_after_successor_retires(start):
     sender.abort_requests({"r"})
     assert stage.endpoint.epoch("r") is None
     assert not sender.drain_stage_payloads()
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["locked", "atomic"])
+def test_producer_start_and_close_have_one_cleanup_owner(atomic):
+    native = pytest.importorskip("_omni_shm")
+    model = SimpleNamespace(stage_id=2, async_chunk=True, worker_type="generation", model_stage="code2wav")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        for i in range(24):
+            extra = {"wakeup_scope": uuid.uuid4().hex, "atomic_chunk_shm": atomic}
+            endpoint = native.Endpoint(2, "generation", True, extra, 8)
+            producer = native.Producer(endpoint, SimpleNamespace(), model, extra, None)
+            producer.register_request(_request())
+            producer.reserve_outputs(["r"])
+            barrier = threading.Barrier(2)
+
+            def pump(sender=producer, gate=barrier):
+                gate.wait(2)
+                sender.run()
+
+            if i == 0:
+                producer.close()
+            future = executor.submit(pump)
+            try:
+                barrier.wait(2)
+                if i == 1:
+                    _wait(lambda: producer.stats()["running"] == 1)
+                    with pytest.raises(RuntimeError, match="already started"):
+                        producer.run()
+            finally:
+                producer.close()
+                future.result(timeout=2)
+                producer.close()
+                assert endpoint.close() == "clean"
+            stats = producer.stats()
+            assert stats["closed"] == 1 and stats["running"] == 0
+            assert stats["active"] == stats["reserved"] == 0

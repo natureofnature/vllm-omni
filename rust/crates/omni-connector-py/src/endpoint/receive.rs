@@ -118,12 +118,14 @@ impl Endpoint {
         client: i64,
         inline: Option<&[u8]>,
     ) -> PyResult<u64> {
+        self.check_hosts()?;
         if self.config.stage == 0 {
             return Ok(0);
         }
         let (epoch, registered) = py.detach(|| -> PyResult<_> {
             let mut rx = lock(&self.receiver);
             let mut state = lock(&self.registry);
+            self.check_hosts()?;
             let epoch = state.activate(&self.engine, &mut rx, req, stream, false)?;
             Ok((
                 epoch,
@@ -148,6 +150,7 @@ impl Endpoint {
             self.stats.decoded.fetch_add(1, Relaxed);
         }
         let mut rx = self.rx(py);
+        self.check_hosts()?;
         let current = lock(&self.registry)
             .current
             .get(req)
@@ -162,6 +165,7 @@ impl Endpoint {
             rx.register(py, req, stream, client, deadline, value)
                 .map_err(|error| error.to_string())
         });
+        self.check_hosts()?;
         let failed = if let Err(error) = registered {
             rx.register(py, req, stream, client, deadline, None)?;
             rx.fail(req, &format!("invalid inline input: {error}"));
@@ -202,6 +206,7 @@ impl Endpoint {
             ),
         };
         let mut rx = self.rx(py);
+        self.check_hosts()?;
         rx.data.protect_claim(py, event.op, &mut rx.held);
         // Empty generation frames, bad metadata and revoked operations
         // may discard the incoming payload immediately. A tensor finalizer
@@ -211,6 +216,7 @@ impl Endpoint {
         }
         let applied = rx.finish(py, event.op, &event.stream, &event.key, payload, error)?;
         claim.ack()?;
+        self.check_hosts()?;
         let Some(req) = applied else {
             self.stats.stale.fetch_add(1, Relaxed);
             return Ok(false);
@@ -228,12 +234,14 @@ impl Endpoint {
         loop {
             let events = py.detach(|| self.engine.wait_events(64));
             if events.is_empty() {
+                self.check_hosts()?;
                 return Ok(());
             }
             let mut batch = Observed {
                 engine: &self.engine,
                 events: events.into_iter(),
             };
+            self.check_hosts()?;
             for event in &mut batch.events {
                 let wake = match (event.kind, event.outcome) {
                     ("recv", _) => self.receive(py, event)?,

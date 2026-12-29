@@ -2,18 +2,18 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 use super::*;
-use crate::transport::{Claim, PendingClaim};
+use crate::transport::{Claim, PendingClaim, SendPermit};
 use std::collections::HashMap;
 use std::task::Poll;
 
-pub(super) type Worker = (&'static str, fn(&Shared, &Links));
+pub(super) type Worker = (&'static str, fn(&Arc<Shared>, &Links));
 pub const WORKERS: [Worker; 3] = [
     ("omni-send", sender),
     ("omni-recv", receiver),
     ("omni-timer", timer),
 ];
 
-pub(super) fn timer(owner: &Shared, _: &Links) {
+pub(super) fn timer(owner: &Arc<Shared>, _: &Links) {
     let mut s = owner.lock();
     loop {
         if s.settle(now()) {
@@ -77,8 +77,9 @@ impl State {
     }
 }
 
-fn sender(owner: &Shared, links: &Links) {
+fn sender(owner: &Arc<Shared>, links: &Links) {
     let backend = &links.send;
+    let deferred = backend.deferred_start();
     loop {
         let mut s = owner.lock();
         let (req, stage, payload, token) = loop {
@@ -92,24 +93,42 @@ fn sender(owner: &Shared, links: &Links) {
             let (selected, next) = s.select_head(time);
             if let Some(index) = selected {
                 let t = &mut s.sends[index];
-                let attempt = t.decision.start(time).expect("ready FIFO head");
+                let attempt = (!deferred).then(|| t.decision.start(time).expect("ready FIFO head"));
                 break (t.req.clone(), t.stage, t.bytes.clone(), attempt);
             }
             s = owner.wait(s, next);
         };
         drop(s);
 
+        let permit = deferred.then(|| Arc::new(SendPermit::new(owner, &req)));
         let mut cleanup = false;
-        let mut finish = |result, detail| {
+        let mut finish = |result, detail, capacity_wait: bool| {
             let mut s = owner.lock();
             let time = now();
+            let granted = token.or_else(|| permit.as_ref().and_then(|p| p.resolve()));
+            if granted.is_none() && matches!(result, Publication::Published | Publication::Unknown)
+            {
+                s.stop(true);
+                owner.signal();
+                return;
+            }
             if let Some(t) = s
                 .sends
                 .iter_mut()
                 .find(|t| t.req.op == req.op && t.outcome.is_none())
             {
                 cleanup = t.cleanup_after_publish;
-                t.decision.complete(token, result, time);
+                // A retired ticket can still occupy the SDK host's only
+                // slot. Waiting for that capacity consumes time, never an
+                // attempt. Keep the original deadline and FIFO position.
+                let token = match granted {
+                    None if capacity_wait => None,
+                    None => t.decision.start(time),
+                    token => token,
+                };
+                if let Some(token) = token {
+                    t.decision.complete(token, result, time);
+                }
                 t.retry_at = time + Duration::from_millis(1);
                 t.detail = detail;
                 s.settle(time);
@@ -119,10 +138,10 @@ fn sender(owner: &Shared, links: &Links) {
             owner.signal();
         };
         let mut committed = false;
-        let result = backend.publish(&req, stage, &payload, &mut || {
+        let result = backend.publish(&req, stage, &payload, permit.clone(), &mut || {
             if !committed {
                 committed = true;
-                finish(Publication::Published, None);
+                finish(Publication::Published, None, false);
             }
         });
         if !committed {
@@ -133,12 +152,16 @@ fn sender(owner: &Shared, links: &Links) {
                     "provider returned without recording publication",
                 ))
             });
+            let capacity_wait = matches!(
+                &error,
+                Error::Retryable(cause) if cause.kind() == io::ErrorKind::WouldBlock
+            );
             let evidence = match error {
                 Error::Retryable(_) | Error::Miss => Publication::RetryableUnpublished,
                 Error::Unknown(_) | Error::Consumed(_) => Publication::Unknown,
                 Error::Expired | Error::Permanent(_) => Publication::PermanentUnpublished,
             };
-            finish(evidence, Some(format!("{error:?}")));
+            finish(evidence, Some(format!("{error:?}")), capacity_wait);
         } else if cleanup {
             let _ = backend.cleanup_generation(&req.stream, req.op.0);
         }
@@ -150,7 +173,7 @@ struct Pending {
     abandoned: bool,
 }
 
-fn receiver(owner: &Shared, links: &Links) {
+fn receiver(owner: &Arc<Shared>, links: &Links) {
     let backend = &links.recv;
     let _watch = owner.watch(backend);
     // Only this worker owns tokens. Neither polling nor abandoning a

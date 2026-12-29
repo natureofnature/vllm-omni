@@ -3,12 +3,14 @@
 
 //! Provider contract tests using the production three-worker runtime.
 
-use omni_connector_runtime::transport::{monotonic, Claim, Error, Links, PendingClaim, Transport};
+use omni_connector_runtime::transport::{
+    monotonic, Claim, Error, Links, PendingClaim, SendPermit, Transport,
+};
 use omni_connector_runtime::{Event, Request, Runtime, SendBytes};
 use std::io;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,6 +81,8 @@ struct Wake {
 
 #[derive(Default)]
 struct Script {
+    deferred: bool,
+    permits: Mutex<Vec<Arc<SendPermit>>>,
     io: Arc<Probe>,
     writes: AtomicUsize,
     cleanups: AtomicUsize,
@@ -86,16 +90,36 @@ struct Script {
 }
 
 impl Transport for Script {
+    fn deferred_start(&self) -> bool {
+        self.deferred
+    }
+
     fn publish(
         &self,
         req: &Request,
         to_stage: u32,
         payload: &SendBytes,
+        permit: Option<Arc<SendPermit>>,
         committed: &mut dyn FnMut(),
     ) -> Result<(), Error> {
         assert_eq!(to_stage, 4);
         assert_eq!(payload.as_ref(), &[7, 8]);
         let attempt = self.writes.fetch_add(1, SeqCst);
+        if let Some(permit) = permit {
+            self.permits.lock().unwrap().push(permit.clone());
+            match req.key.as_str() {
+                "missing-begin" => {}
+                "stop" => return permit.wait(),
+                "retry" if attempt == 0 => {}
+                _ => {
+                    if attempt != 0 {
+                        assert!(self.permits.lock().unwrap()[0].begin().is_err());
+                    }
+                    permit.begin()?;
+                    assert!(permit.begin().is_err());
+                }
+            }
+        }
         match req.key.as_str() {
             "retry" if attempt == 0 => {
                 return Err(Error::Retryable(io::ErrorKind::WouldBlock.into()))
@@ -187,6 +211,55 @@ fn event(rt: &Runtime) -> Event {
         if item.outcome != "space" {
             return item;
         }
+    }
+}
+
+#[test]
+fn external_shutdown_wakes_waiters_and_retires_live_claims_only_after_return() {
+    let provider = Arc::new(Script::default());
+    let rt = start(&provider, 1);
+    let signal = rt.shutdown_handle();
+    assert_eq!(
+        rt.authorize_recv(request(1, "a", "slow"), Some(1)),
+        "accepted"
+    );
+    wait_until(|| provider.io.polls.load(SeqCst) != 0);
+    let failure = thread::scope(|threads| {
+        let waiter = threads.spawn(|| event(&rt));
+        signal.quarantine();
+        waiter.join().unwrap()
+    });
+    assert_eq!(failure.outcome, "quarantined");
+    let cancelled = event(&rt);
+    assert_eq!(cancelled.outcome, "cancelled");
+    assert!(rt.ack(cancelled.op));
+    signal.quarantine();
+    assert_eq!(
+        rt.authorize_recv(request(2, "b", "fast"), Some(1)),
+        "closed"
+    );
+    wait_until(|| provider.io.abandons.load(SeqCst) != 0);
+    assert_eq!(provider.io.releases.load(SeqCst), 0);
+    assert_eq!(rt.close(Duration::ZERO), "quarantined");
+    provider.io.finish.store(true, SeqCst);
+    assert_eq!(rt.close(BOUND), "quarantined");
+    assert_eq!(provider.io.releases.load(SeqCst), 1);
+    assert_eq!(provider.io.abandons.load(SeqCst), 1);
+}
+
+#[test]
+fn host_notification_can_race_close_and_does_not_own_the_runtime() {
+    let provider = Arc::new(Script::default());
+    for _ in 0..12 {
+        let rt = start(&provider, 1);
+        let signal = rt.shutdown_handle();
+        thread::scope(|threads| {
+            threads.spawn(|| signal.quarantine());
+            assert!(matches!(rt.close(BOUND), "clean" | "quarantined"));
+            drop(rt);
+        });
+        signal.quarantine();
+        assert_eq!(Arc::strong_count(&provider), 1);
     }
 }
 
@@ -352,6 +425,53 @@ fn unknown_reads_are_terminal_and_quarantined_by_the_provider() {
     assert!(rt.ack(received.op));
     assert_eq!(provider.io.starts.load(SeqCst), 1);
     assert_eq!(rt.close(BOUND), "clean");
+}
+
+#[test]
+fn deferred_grants_are_one_shot_and_never_retargeted_to_another_attempt() {
+    let provider = Arc::new(Script {
+        deferred: true,
+        ..Script::default()
+    });
+    let rt = start(&provider, 1);
+    send(&rt, "retry");
+    assert_eq!(rt.wait_send((1, 1)).unwrap().0, "published");
+    assert_eq!(provider.writes.load(SeqCst), 2);
+    assert_eq!(rt.close(BOUND), "clean");
+    drop(rt);
+    for permit in provider.permits.lock().unwrap().iter() {
+        assert!(permit.begin().is_err());
+    }
+}
+
+#[test]
+fn stop_wakes_reserved_sender_and_denies_late_dispatch() {
+    let provider = Arc::new(Script {
+        deferred: true,
+        ..Script::default()
+    });
+    let rt = start(&provider, 1);
+    send(&rt, "stop");
+    wait_until(|| !provider.permits.lock().unwrap().is_empty());
+    assert_eq!(rt.close(Duration::from_secs(1)), "clean");
+    let permit = provider.permits.lock().unwrap()[0].clone();
+    assert!(permit.begin().is_err());
+    drop(rt);
+    assert!(permit.begin().is_err());
+}
+
+#[test]
+fn a_publication_without_a_grant_is_ambiguous() {
+    let provider = Arc::new(Script {
+        deferred: true,
+        ..Script::default()
+    });
+    let rt = start(&provider, 1);
+    send(&rt, "missing-begin");
+    assert_eq!(rt.wait_send((1, 1)).unwrap().0, "quarantined");
+    assert_eq!(rt.close(BOUND), "quarantined");
+    assert_eq!(provider.writes.load(SeqCst), 1);
+    assert!(provider.permits.lock().unwrap()[0].begin().is_err());
 }
 
 #[test]

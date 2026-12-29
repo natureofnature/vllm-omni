@@ -4,7 +4,7 @@
 //! Native store keys, retries, payloads and operation lifetimes. Services
 //! own eviction. Neither store consumes a key on read.
 
-mod sdk;
+pub(super) mod sdk;
 mod workers;
 
 use super::{permanent, Get, Put};

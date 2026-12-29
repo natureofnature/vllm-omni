@@ -185,10 +185,13 @@ impl Endpoint {
     /// Producer-facing mutations are called detached. Lock order is always
     /// receive state -> registry -> runtime. No callback or I/O wait here.
     pub(crate) fn activate(&self, req: &str, stream: &str) -> PyResult<u64> {
+        self.check_hosts()?;
         let mut rx = self
             .open_receiver()
             .ok_or_else(|| PyRuntimeError::new_err("rust_full endpoint is closed"))?;
-        lock(&self.registry).activate(&self.engine, &mut rx, req, stream, true)
+        let mut registry = lock(&self.registry);
+        self.check_hosts()?;
+        registry.activate(&self.engine, &mut rx, req, stream, true)
     }
 
     pub(crate) fn cancel(&self, req: &str, epoch: u64) -> PyResult<bool> {
@@ -283,6 +286,7 @@ impl Endpoint {
 
 impl Endpoint {
     pub(crate) fn prewarmed(&self, req: &str) -> PyResult<Option<(u64, String, usize, bool)>> {
+        self.check_hosts()?;
         let Some(rx) = self.open_receiver() else {
             return Ok(None);
         };
@@ -290,6 +294,7 @@ impl Endpoint {
             return Ok(None);
         };
         let mut registry = lock(&self.registry);
+        self.check_hosts()?;
         registry.check()?;
         if registry.stopping_senders {
             return Ok(None);
