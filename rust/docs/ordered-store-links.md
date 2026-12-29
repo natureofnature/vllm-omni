@@ -32,6 +32,43 @@ each adjacent edge, role, scope and [vendor configuration](native-endpoints.md).
 share one backend. Omit `runtime_links` for the original SHM constructor.
 No vendor clients or SDK threads are created for SHM.
 
+## Deployment
+
+Select `VLLM_OMNI_CONNECTOR_BACKEND=rust_full` and use ordinary
+`input_connectors` or `output_connectors` declarations. The loader adds
+one deployment scope and projects both incident edges into each transport
+worker. `runtime_links` is internal. Pure SHM keeps its original constructor,
+and engine-only stages create no worker endpoint.
+
+One side may specify the whole edge. If both declare it, each role is
+validated first. The loader compares native defaults, rejects duplicate
+claims by the same role and refuses to collapse conflicting settings.
+One shared spec cannot express different host-local settings or credentials
+on its two sides. The loader rejects such differences, including credentials
+in metadata URLs, without logging the values.
+
+One-sided worker limits and model policy options are preserved in the
+shared spec. Conflicting explicit values are rejected in either declaration
+order. The ordered Yuanrong adapter treats a zero client timeout as the
+SDK default on both modern and legacy installations.
+
+The current engine-only Higgs v2 graph has no adjacent transport edges.
+Hybrid graphs with an engine-only edge beside a worker store edge are
+unsupported. The worker rejects extra projected directions instead of
+opening a synthetic SHM endpoint.
+
+At startup, `describe_runtime_links` parses the same Rust settings as
+the live endpoint, without opening a client. Worker reports carry the
+provider name, physical edge, scope-bound shared configuration digest,
+local configuration digest and credential presence. Neither digest
+includes URL user information, queries, fragments or credential fields.
+Each report must match the engine's expectation for that worker, and
+the shared digest must agree across each pair. Matching identities do
+not test service connectivity. The `joined` counter confirms a store
+host was reaped, distinct from `stopped`, which marks the end of its
+Rust loop. Worker close remains retryable until all pumps and SDK
+threads have been joined.
+
 ## Wire and ownership
 
 The [ordered runtime](runtime-transport.md) supplies encoded frames and

@@ -255,7 +255,7 @@ impl Endpoint {
                     }
                     _ => {
                         return Err(PyRuntimeError::new_err(format!(
-                            "Rust SHM event: {}",
+                            "Rust connector event: {}",
                             event.outcome
                         )))
                     }

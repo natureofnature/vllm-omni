@@ -46,6 +46,7 @@ struct State {
     started: bool,
     sealed: bool,
     stopped: bool,
+    joined: bool,
     failure: Option<String>,
     queue: VecDeque<Arc<Ticket>>,
     running: Option<Arc<Ticket>>,
@@ -119,7 +120,11 @@ impl Lane {
         lock(&self.state).failure.clone()
     }
 
-    pub fn counters(&self) -> [(&'static str, u64); 10] {
+    pub fn joined(&self) {
+        lock(&self.state).joined = true;
+    }
+
+    pub fn counters(&self) -> [(&'static str, u64); 11] {
         let state = lock(&self.state);
         [
             ("capacity", self.capacity as u64),
@@ -131,6 +136,7 @@ impl Lane {
             ("misses", state.misses),
             ("abandoned", state.abandoned),
             ("stopped", u64::from(state.stopped)),
+            ("joined", u64::from(state.joined)),
             ("failed", u64::from(state.failure.is_some())),
         ]
     }

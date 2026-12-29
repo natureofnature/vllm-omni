@@ -5,11 +5,13 @@
 //! NativeEndpoint. This owner receives already encoded runtime frames.
 
 mod host;
+pub(super) mod identity;
 mod lane;
 
 use super::spec::{resolve_native_spec, Kind, Spec};
 use super::store::Config;
 use host::Host;
+use identity::Identity;
 use lane::{Adapter, Lane};
 use omni_connector_runtime::transport::{Claim, Error, Links, SendPermit, Transport};
 use omni_connector_runtime::{Request, Runtime, SendBytes, Shutdown};
@@ -82,6 +84,7 @@ struct Route {
     direction: &'static str,
     name: String,
     atomic: bool,
+    identity: Identity,
     lane: Option<Arc<Lane>>,
 }
 
@@ -100,6 +103,98 @@ fn stage(spec: &Bound<'_, PyDict>, key: &str) -> PyResult<u32> {
     Err(PyValueError::new_err(format!(
         "invalid ordered provider {key}"
     )))
+}
+
+fn parse_routes(
+    local: u32,
+    scope: &str,
+    specs: &Bound<'_, PyDict>,
+) -> PyResult<Vec<(Route, Spec)>> {
+    if scope.trim().is_empty() {
+        return Err(PyValueError::new_err("ordered links require wakeup_scope"));
+    }
+    if specs.is_empty()
+        || specs
+            .keys()
+            .iter()
+            .any(|k| !matches!(k.extract::<&str>(), Ok("inbound" | "outbound")))
+    {
+        return Err(PyValueError::new_err(
+            "expected inbound or outbound runtime_links",
+        ));
+    }
+    let mut routes = Vec::new();
+    for (direction, sending) in [("inbound", false), ("outbound", true)] {
+        let Some(route) = specs.get_item(direction)? else {
+            continue;
+        };
+        let route = route.cast::<PyDict>()?;
+        let name = required(route, "name")?.extract::<String>()?;
+        let source = stage(route, "source")?;
+        let target = stage(route, "target")?;
+        if source.checked_add(1) != Some(target) || (if sending { source } else { target }) != local
+        {
+            return Err(PyValueError::new_err(
+                "ordered provider must bind the adjacent local edge",
+            ));
+        }
+        let extra = required(route, "extra")?.cast_into::<PyDict>()?;
+        let spec = identity::claim(source, target, &name, &extra, sending)?;
+        if spec
+            .scope
+            .as_deref()
+            .is_some_and(|declared| declared != scope)
+        {
+            return Err(PyValueError::new_err("ordered provider scope mismatch"));
+        }
+        let link = Route {
+            source,
+            target,
+            direction,
+            identity: Identity::new(&name, source, target, scope, &spec, &extra)?,
+            name,
+            atomic: spec.atomic,
+            lane: None,
+        };
+        routes.push((link, spec));
+    }
+    Ok(routes)
+}
+
+#[pyfunction]
+pub(super) fn describe_runtime_links<'py>(
+    py: Python<'py>,
+    local: u32,
+    scope: &str,
+    specs: &Bound<'_, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let routes: Vec<_> = parse_routes(local, scope, specs)?
+        .into_iter()
+        .map(|(route, _)| route)
+        .collect();
+    report(py, &routes)
+}
+
+fn report<'py>(py: Python<'py>, routes: &[Route]) -> PyResult<Bound<'py, PyDict>> {
+    let report = PyDict::new(py);
+    for route in routes {
+        let edge = PyDict::new(py);
+        edge.set_item("source", route.source)?;
+        edge.set_item("target", route.target)?;
+        edge.set_item("name", &route.name)?;
+        edge.set_item("atomic", route.atomic)?;
+        edge.set_item("shared_sha256", &route.identity.shared)?;
+        edge.set_item("local_sha256", &route.identity.local)?;
+        edge.set_item("credentials_present", route.identity.credentials)?;
+        if let Some(lane) = &route.lane {
+            for (key, value) in lane.counters() {
+                edge.set_item(key, value)?;
+            }
+            edge.set_item("failure", lane.failure())?;
+        }
+        report.set_item(route.direction, edge)?;
+    }
+    Ok(report)
 }
 
 pub(crate) struct Bindings {
@@ -148,61 +243,16 @@ impl Bindings {
         slots: (usize, usize),
         specs: &Bound<'_, PyDict>,
     ) -> PyResult<(Runtime, Self)> {
-        if specs.is_empty()
-            || specs
-                .keys()
-                .iter()
-                .any(|k| !matches!(k.extract::<&str>(), Ok("inbound" | "outbound")))
-        {
-            return Err(PyValueError::new_err(
-                "expected inbound or outbound runtime_links",
-            ));
-        }
         let mut lanes = Vec::new();
         let mut routes = Vec::new();
         let mut clients = Vec::new();
         let mut shm: Option<(bool, bool, Arc<dyn Transport>)> = None;
         let mut links = Links::shared(Arc::new(Absent));
-        for (direction, sending) in [("inbound", false), ("outbound", true)] {
-            let Some(route) = specs.get_item(direction)? else {
-                continue;
-            };
-            let route = route.cast::<PyDict>()?;
-            let name = required(route, "name")?.extract::<String>()?;
-            let source = stage(route, "source")?;
-            let target = stage(route, "target")?;
-            if source.checked_add(1) != Some(target)
-                || (if sending { source } else { target }) != local
-            {
-                return Err(PyValueError::new_err(
-                    "ordered provider must bind the adjacent local edge",
-                ));
-            }
-            let extra = required(route, "extra")?.cast_into::<PyDict>()?;
-            let resolved = resolve_native_spec(
-                &name,
-                &extra,
-                Some(local),
-                Some(if sending { "sender" } else { "receiver" }),
-                Some(source),
-                Some(target),
-            )?;
-            let spec = Spec::parse(&name, &resolved)?;
-            if spec
-                .scope
-                .as_deref()
-                .is_some_and(|declared| declared != scope)
-            {
-                return Err(PyValueError::new_err("ordered provider scope mismatch"));
-            }
-            let mut link = Route {
-                source,
-                target,
-                direction,
-                name,
-                atomic: spec.atomic,
-                lane: None,
-            };
+        for (mut link, spec) in parse_routes(local, scope, specs)? {
+            let direction = link.direction;
+            let sending = direction == "outbound";
+            let source = link.source;
+            let target = link.target;
             let adapter: Arc<dyn Transport> = match spec.kind {
                 Kind::Shm => match &shm {
                     Some((mode, wake, owner)) if (*mode, *wake) == (spec.atomic, spec.wakeups) => {
@@ -223,11 +273,6 @@ impl Bindings {
                     }
                 },
                 Kind::Store(config) => {
-                    if extra.contains("atomic_chunk_shm")? {
-                        return Err(PyValueError::new_err(
-                            "atomic_chunk_shm applies only to SHM links",
-                        ));
-                    }
                     let separator = match config {
                         Config::Mooncake { .. } => '@',
                         Config::Yuanrong { .. } => ':',
@@ -325,22 +370,14 @@ impl Bindings {
     }
 
     pub fn report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let report = PyDict::new(py);
-        for route in &self.routes {
-            let edge = PyDict::new(py);
-            edge.set_item("source", route.source)?;
-            edge.set_item("target", route.target)?;
-            edge.set_item("name", &route.name)?;
-            edge.set_item("atomic", route.atomic)?;
-            if let Some(lane) = &route.lane {
-                for (key, value) in lane.counters() {
-                    edge.set_item(key, value)?;
-                }
-                edge.set_item("failure", lane.failure())?;
-            }
-            report.set_item(route.direction, edge)?;
-        }
-        Ok(report)
+        report(py, &self.routes)
+    }
+
+    pub fn outbound_name(&self) -> &str {
+        self.routes
+            .iter()
+            .find(|r| r.direction == "outbound")
+            .map_or("unbound", |r| &r.name)
     }
 
     pub fn seal(&self) {

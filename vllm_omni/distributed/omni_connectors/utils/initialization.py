@@ -293,8 +293,14 @@ def _check_edge_implementation(edge: tuple[str, str], existing: ConnectorSpec, i
     native = native_connector_requested(existing.extra)
     if native != native_connector_requested(incoming.extra):
         raise ValueError(f"Conflicting connector implementations for edge {edge}")
-    if native and existing.name == incoming.name == "SharedMemoryConnector":
-        if existing.extra.get("atomic_chunk_shm", False) != incoming.extra.get("atomic_chunk_shm", False):
+    if (
+        native
+        and existing.name == incoming.name
+        and (existing.name == "SharedMemoryConnector" or native_connector_requested(None))
+    ):
+        if existing.name == "SharedMemoryConnector" and existing.extra.get(
+            "atomic_chunk_shm", False
+        ) != incoming.extra.get("atomic_chunk_shm", False):
             raise ValueError(f"Conflicting atomic_chunk_shm formats for edge {edge}")
         scope = incoming.extra.get("wakeup_scope")
         if scope is not None:
@@ -521,6 +527,41 @@ def requires_native_transfer_config(config_dict: dict[str, Any] | None, config_p
     return _uses_non_python_declaration(named, stages)
 
 
+def _validate_ordered_claim(
+    edge: tuple[str, str],
+    sender: bool,
+    incoming: ConnectorSpec,
+    existing: ConnectorSpec | None,
+    claims: set[tuple[tuple[str, str], bool]],
+) -> None:
+    # Both endpoints share one ConnectorSpec. Never silently drop the
+    # opposite declaration's SDK settings, local options or credentials.
+    if (edge, sender) in claims:
+        raise ValueError(f"Duplicate rust_full connector declaration on the same side of edge {edge}")
+    claims.add((edge, sender))
+    if existing is not None and existing.name != incoming.name:
+        raise ValueError(f"Conflicting rust_full connector types for edge {edge}")
+    if "runtime_links" in incoming.extra:
+        raise ValueError("runtime_links is reserved for stage-local projection")
+    native_connector_requested(incoming.extra)
+    native = native_connector_module(incoming.name)
+    opposite = existing.extra if existing is not None else None
+    merged = native.validate_runtime_edge(
+        int(edge[0]),
+        int(edge[1]),
+        incoming.name,
+        incoming.extra if sender else opposite,
+        opposite if sender else incoming.extra,
+    )
+    # The typed parser checked the declaring role. The shared spec must
+    # remain neutral so a single claim also works on the opposite side.
+    for key in ("stage_id", "role", "from_stage", "to_stage"):
+        merged.pop(key, None)
+    incoming.extra = merged
+    if existing is not None:
+        existing.extra = merged
+
+
 def _build_transfer_config(
     runtime_config: dict[str, Any],
     global_connectors: dict[str, Any],
@@ -529,6 +570,8 @@ def _build_transfer_config(
 ) -> OmniTransferConfig:
     connectors: dict[tuple[str, str], ConnectorSpec] = {}
     expected_edges: set[tuple[str, str]] = set()
+    ordered = native_connector_requested(None)
+    claims: set[tuple[tuple[str, str], bool]] = set()
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
 
@@ -551,8 +594,11 @@ def _build_transfer_config(
                 connector = ConnectorSpec(name=conn_ref["name"], extra=extra)
 
             # Parse from_stage from key (e.g., "from_stage_0" -> "0")
-            from_stage = input_key.replace("from_stage_", "")
+            from_stage = str(input_key).removeprefix("from_stage_") if ordered else input_key.replace("from_stage_", "")
             edge_key = (from_stage, stage_id)
+            if ordered:
+                edge_key = (str(int(from_stage)), str(int(stage_id)))
+                _validate_ordered_claim(edge_key, False, connector, connectors.get(edge_key), claims)
             # Both sides of an edge may define the same connector reference;
             # verify consistency if already registered.
             if edge_key in connectors:
@@ -584,8 +630,11 @@ def _build_transfer_config(
                 connector = ConnectorSpec(name=conn_ref["name"], extra=extra)
 
             # Parse to_stage from key (e.g., "to_stage_1" -> "1")
-            to_stage = output_key.replace("to_stage_", "")
+            to_stage = str(output_key).removeprefix("to_stage_") if ordered else output_key.replace("to_stage_", "")
             edge_key = (stage_id, to_stage)
+            if ordered:
+                edge_key = (str(int(stage_id)), str(int(to_stage)))
+                _validate_ordered_claim(edge_key, True, connector, connectors.get(edge_key), claims)
             if edge_key in connectors:
                 existing = connectors[edge_key]
                 _check_edge_implementation(edge_key, existing, connector)
@@ -656,7 +705,7 @@ def _build_transfer_config(
         native = native_connector_requested(spec.extra)
         if native:
             spec.extra["implementation"] = "rust"
-        if spec.name == "SharedMemoryConnector":
+        if spec.name == "SharedMemoryConnector" or ordered:
             # An explicit null must not silently select legacy names on
             # a deployed native edge. Direct legacy construction remains
             # available, as does the original Python-only config behavior.

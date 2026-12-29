@@ -21,6 +21,13 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane, uses_native_resumable_speech
+from vllm_omni.distributed.omni_connectors.utils.ordered import (
+    SHM,
+    STORES,
+    check_peer_links,
+    check_provider_report,
+    describe_links,
+)
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_omni.worker.warmup import is_warmup_request
 
@@ -51,6 +58,7 @@ def _extension() -> Any:
         "StagePolicy",
         "InputPolicy",
         "check_topology",
+        "describe_runtime_links",
         "policy_hooks",
         "input_policy_counts",
         "engine_edge_counts",
@@ -69,6 +77,8 @@ def _extension() -> Any:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
     if getattr(native, "POLICY_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
+    if getattr(native, "RUNTIME_PROVIDER_API_VERSION", None) != 1:
+        raise RuntimeError("Incompatible rust_full extension (ordered provider ABI 1 required)")
     return native
 
 
@@ -90,12 +100,23 @@ def _connector_extra(config: Any, stage: int) -> dict[str, Any]:
             getattr(spec, "extra", None),
             getattr(spec, "rank_mapping", None),
         )
-    if name != "SharedMemoryConnector" or not isinstance(extra, dict) or not extra.get("wakeup_scope"):
-        raise ValueError("rust_full requires an explicit SharedMemoryConnector with wakeup_scope")
+    if not isinstance(extra, dict) or not extra.get("wakeup_scope"):
+        raise ValueError("rust_full requires an explicit provider with wakeup_scope")
+    if "runtime_links" in extra:
+        links = extra["runtime_links"]
+        if not isinstance(links, dict):
+            raise ValueError("Invalid rust_full runtime_links")
+        primary = links.get("inbound", links.get("outbound"))
+        if not isinstance(primary, dict) or primary.get("name") != name or (name not in STORES and name != SHM):
+            raise ValueError("rust_full primary provider does not match its worker edge")
+        if name != SHM and extra.get("atomic_chunk_shm"):
+            raise ValueError("atomic_chunk_shm applies only to SHM links")
+    elif name != SHM:
+        raise ValueError("rust_full store providers require explicit runtime_links")
     if ranks and any(int(ranks.get(attr, 1)) != 1 for attr in ("from_tp", "to_tp")):
         raise ValueError("rust_full requires TP=1 on both sides of each edge")
     if extra.get("implementation", "rust") != "rust":
-        raise ValueError("rust_full requires native SHM on every edge")
+        raise ValueError("rust_full requires native SHM or native store providers")
     if int(extra.get("stage_id", stage)) != stage:
         raise ValueError("rust_full connector stage_id does not match the worker")
     role = extra.get("role")
@@ -299,9 +320,11 @@ class RustFullDataPlane:
         self._digest = _digest(native)
         self._snapshot_abi = native.SNAPSHOT_API_VERSION
         self._policy_abi = native.POLICY_API_VERSION
+        self._provider_abi = native.RUNTIME_PROVIDER_API_VERSION
         self._route = _stage_route(native, model_config)
         self._transport = self._route.needs_transport
         extra = _connector_extra(model_config, stage) if self._transport else None
+        self._provider_links = describe_links(native, self._route, stage, extra) if extra is not None else {}
         self._can_send = self._route.outbound is not None
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
         self._drain_lock = threading.RLock()
@@ -370,6 +393,11 @@ class RustFullDataPlane:
                 pending_generation=bool(getattr(model_config, "supports_pending_generation", False)),
                 input_wait_timeout_s=DEFAULT_INPUT_WAIT_TIMEOUT_S,
             )
+            check_provider_report(
+                self._provider_links,
+                {"providers": self._endpoint.providers(), "provider_abi": self._provider_abi},
+                stage,
+            )
             self._producer = native.Producer(self._endpoint, vllm_config, model_config, extra, self._route.processor)
             for name, target in (("recv", self._endpoint.run), ("send", self._producer.run)):
                 thread = threading.Thread(
@@ -396,6 +424,11 @@ class RustFullDataPlane:
         except BaseException as error:
             self._endpoint.quarantine(str(error))
             logger.exception("Native rust_full pump failed")
+        finally:
+            # The producer can be parked without work when an SDK host
+            # exits. Its idempotent close wakes reservations without joining.
+            if self._provider_links:
+                self._producer.close()
 
     def report(self) -> tuple[int, str, str | None, bool | None]:
         if not self._transport:
@@ -411,12 +444,14 @@ class RustFullDataPlane:
         runtime = self.report()
         producer = self._producer.stats() if self._transport else None
         endpoint = self._endpoint.counters() if self._transport else None
+        providers = self._endpoint.providers() if self._transport else {}
         outstanding = (
             {}
             if producer is None or endpoint is None
             else {
                 **{key: producer[key] for key in ("active", "queued", "reserved", "processing", "pending_commits")},
                 "streams": endpoint["active"],
+                "provider_calls": sum(p.get("in_flight", 0) + p.get("queued", 0) for p in providers.values()),
                 "retiring": endpoint["retiring"],
                 "deferred_releases": endpoint["deferred_releases"],
             }
@@ -425,6 +460,8 @@ class RustFullDataPlane:
             "runtime": runtime,
             "owners": self._route.owners(),
             "policy_abi": self._policy_abi,
+            "provider_abi": self._provider_abi,
+            "providers": providers,
             "execution": _execution(self._route, producer, endpoint),
             "extension_sha256": self._digest,
             "snapshot_abi": self._snapshot_abi,
@@ -590,7 +627,14 @@ class RustFullDataPlane:
         return self._closed and self._materializer_join is None
 
     def pumps_alive(self) -> bool:
-        return any(thread.is_alive() for thread in self._threads)
+        if any(thread.is_alive() for thread in self._threads):
+            return True
+        endpoint = getattr(self, "_endpoint", None)
+        return bool(
+            self._provider_links
+            and endpoint is not None
+            and any(p.get("joined") != 1 for p in endpoint.providers().values() if p["name"] in STORES)
+        )
 
     def _join_materializer(self, worker: NativeOutputWorker) -> None:
         try:
@@ -653,7 +697,7 @@ class RustFullDataPlane:
                         thread.join(max(0.0, deadline - time.monotonic()))
                 self._close_probe_if_idle()
         if self.pumps_alive():
-            raise RuntimeError("rust_full shutdown left a running pump")
+            raise RuntimeError("rust_full shutdown left a running pump or unjoined SDK host")
         # Endpoint reports an earlier quarantine even after a successful
         # teardown. Surface that fault once, then permit idempotent close.
         # A new stop failure or a live pump above must remain retryable.
@@ -664,7 +708,12 @@ class RustFullDataPlane:
     def close(self) -> None:
         if self._closed:
             return
-        if self._stopping or self._startup is not None or not self._transport:
+        if (
+            self._stopping
+            or self._startup is not None
+            or not self._transport
+            or (self._provider_links and self._endpoint.counters()["quarantined"])
+        ):
             self._stop()
             return
         try:
@@ -758,24 +807,32 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
         sources.append(list(client.engine_input_source or ()))
         routes.append(_stage_route(native, pool.stage_vllm_config.model_config))
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
+    descriptions = []
     expected = None
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
         route = routes[stage]
         model = pool.stage_vllm_config.model_config
         runtime_expected: tuple[int, str, str | None, bool | None] = (stage, _BACKEND, None, None)
+        providers = {}
         if route.needs_transport:
             extra = _connector_extra(model, stage)
+            providers = describe_links(native, route, stage, extra)
             signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
+            # An atomic SHM link can be adjacent to a store link. Compare
+            # each provider below without imposing a global SHM mode.
+            deployment = (signature[0], None if providers else signature[1], signature[2])
             if expected is None:
-                expected = signature
-            if signature != expected:
+                expected = deployment
+            if deployment != expected:
                 raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
             runtime_expected = (stage, _BACKEND, *signature[:2])
+        descriptions.append(providers)
         reports = await pool.collective_rpc(replica_id=replicas[0], method="get_omni_connector_coverage", timeout=30.0)
         if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
             raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
         report = reports[0]
+        check_provider_report(providers, report, stage)
         runtime = report.get("runtime")
         producer, endpoint = report.get("producer"), report.get("endpoint")
         probe = report.get("tripwires")
@@ -794,4 +851,5 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
             or not _valid_probe(probe)
         ):
             raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
+    check_peer_links(descriptions)
     logger.info("Verified %d rust_full stages extension=%s", len(pools), digest)

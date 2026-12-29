@@ -324,10 +324,14 @@ def test_only_admitted_wire_streams_enter_worker():
 @pytest.mark.parametrize("streaming", [False, True])
 def test_three_stage_native_path_has_no_python_transport_callbacks(atomic, streaming):
     scope = uuid.uuid4().hex
+    _exercise_three_stages([_config(i, scope, atomic, streaming) for i in range(3)], streaming)
+
+
+def _exercise_three_stages(configs, streaming):
     with ExitStack() as stack:
         guard = WorkerTripwires(strict=True)
         stack.callback(guard.close)
-        source, talker, audio = [_plane(_config(i, scope, atomic, streaming), stack) for i in range(3)]
+        source, talker, audio = [_plane(config, stack) for config in configs]
         for downstream in (talker, audio):
             downstream.register_receivers([OmniChunkRecvHandle("r", "s")])
         source.register_request(_request())
@@ -389,6 +393,7 @@ def test_three_stage_native_path_has_no_python_transport_callbacks(atomic, strea
             assert tx["producer"]["encoded"] == tx["endpoint"]["submitted"] == tx["endpoint"]["sent"]
             assert tx["endpoint"]["sent"] == rx["endpoint"]["decoded"] == rx["endpoint"]["received"]
         assert not any(guard.snapshot()["counts"].values())
+        return [plane.coverage() for plane in (source, talker, audio)]
 
 
 def test_tripwire_positive_control_and_restore(monkeypatch):

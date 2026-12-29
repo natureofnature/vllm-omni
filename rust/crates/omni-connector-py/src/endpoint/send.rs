@@ -174,8 +174,12 @@ impl Endpoint {
             return Ok(Decision::Delivered);
         }
         self.stats.send_errors.fetch_add(1, Relaxed);
+        let provider = self
+            .providers
+            .as_ref()
+            .map_or("SharedMemoryConnector", |p| p.outbound_name());
         Ok(Decision::Failed(format!(
-            "Rust SHM {status} {}",
+            "Rust {provider} {status} {}",
             detail.unwrap_or_default()
         )))
     }

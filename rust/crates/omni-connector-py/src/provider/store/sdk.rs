@@ -9,6 +9,7 @@ use pyo3::exceptions::{PyModuleNotFoundError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict};
 
+#[derive(PartialEq)]
 pub(in crate::provider) enum Config {
     Mooncake {
         host: String,

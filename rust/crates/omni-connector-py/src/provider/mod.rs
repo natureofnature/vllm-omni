@@ -30,6 +30,11 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("RUNTIME_PROVIDER_API_VERSION", 1)?;
     module.add_class::<NativeEndpoint>()?;
     module.add_function(wrap_pyfunction!(spec::resolve_native_spec, module)?)?;
+    module.add_function(wrap_pyfunction!(ordered::describe_runtime_links, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        ordered::identity::validate_runtime_edge,
+        module
+    )?)?;
     Ok(())
 }
 

@@ -217,7 +217,11 @@ impl Host {
                 .min(Duration::from_secs(1));
             thread.call_method1("join", (remaining.as_secs_f64(),))?;
             if !thread.call_method0("is_alive")?.is_truthy()? {
-                return Ok(self.lane.is_stopped());
+                let stopped = self.lane.is_stopped();
+                if stopped {
+                    self.lane.joined();
+                }
+                return Ok(stopped);
             }
             if start.elapsed() >= budget {
                 return Ok(false);

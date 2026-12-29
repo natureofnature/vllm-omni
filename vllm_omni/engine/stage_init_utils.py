@@ -2127,6 +2127,13 @@ def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:
 def _get_stage_edge_spec(omni_transfer_config: Any, stage_id: int) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors import get_stage_connector_config
 
+    if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        from vllm_omni.distributed.omni_connectors.utils.ordered import project_stage_links
+
+        projected = project_stage_links(omni_transfer_config, stage_id)
+        if projected is not None:
+            return projected
+
     stage_connectors_cfg = get_stage_connector_config(omni_transfer_config, stage_id)
     for cfg in stage_connectors_cfg.values():
         connector_spec = dict(cfg.get("spec", {}))

@@ -268,6 +268,7 @@ def test_popped_but_undispatched_write_cannot_publish_or_quarantine(stalled_befo
             outcome = first.result(timeout=1)
             if action == "expire":
                 assert outcome[0][0] == "failed" and "expired" in outcome[0][1]
+                assert MC in outcome[0][1] and "SHM" not in outcome[0][1]
             else:
                 assert outcome[0][0] == "skipped"
             _eventually(lambda: endpoint.providers()["outbound"]["abandoned"] == 1)
