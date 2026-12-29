@@ -11,7 +11,7 @@ mod send;
 
 pub(crate) use send::{Decision, Delivery};
 
-use crate::provider::ordered::Bindings;
+use crate::provider::ordered::{Bindings, DirectShm};
 use crate::receiver::{Receiver, Signals};
 use crate::{parse_deadline, Backend};
 use config::Config;
@@ -76,6 +76,7 @@ pub(crate) struct Endpoint {
     config: Config,
     engine: Runtime,
     providers: Option<Bindings>,
+    direct_shm: DirectShm,
     registry: Mutex<Registry>,
     receiver: Mutex<Receiver>,
     sender: Mutex<()>,
@@ -218,6 +219,11 @@ impl Endpoint {
         route: Option<Py<crate::policy::StageRoute>>,
     ) -> PyResult<Self> {
         let config = Config::parse(stage, async_chunk, extra, max_active, input_wait_timeout_s)?;
+        let links = extra.get_item("runtime_links")?;
+        let direct_shm = match (&links, &route) {
+            (None, Some(route)) => DirectShm::new(route.get(), &config.scope, config.atomic),
+            _ => DirectShm::default(),
+        };
         let mut receiver = Receiver::new(
             py,
             stage,
@@ -227,7 +233,7 @@ impl Endpoint {
             pending_generation,
             route,
         )?;
-        let (engine, providers) = match extra.get_item("runtime_links")? {
+        let (engine, providers) = match links {
             Some(links) => {
                 let (engine, bindings) = Bindings::open(
                     py,
@@ -251,6 +257,7 @@ impl Endpoint {
             config,
             engine,
             providers,
+            direct_shm,
             registry: Mutex::default(),
             receiver: Mutex::new(receiver),
             sender: Mutex::new(()),
@@ -301,7 +308,7 @@ impl Endpoint {
     fn providers<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         match &self.providers {
             Some(providers) => providers.report(py),
-            None => Ok(PyDict::new(py)),
+            None => self.direct_shm.report(py),
         }
     }
 

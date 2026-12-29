@@ -5,7 +5,9 @@
 //! knows the resolved pipeline, so it verifies the complete directed graph
 //! before admission. Each worker also validates its local role independently.
 
+mod graph;
 use super::*;
+use graph::Projection;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 type Role = (&'static str, &'static str);
@@ -72,6 +74,9 @@ enum Carrier {
     Engine {
         input: &'static Input,
         context: Context,
+        target_mode: Mode,
+        distance: u32,
+        multimodal: bool,
     },
 }
 
@@ -85,6 +90,13 @@ struct Edge {
 }
 
 impl Edge {
+    fn target_mode(&self) -> Mode {
+        match self.carrier {
+            Carrier::Worker(_) => self.mode,
+            Carrier::Engine { target_mode, .. } => target_mode,
+        }
+    }
+
     fn worker(&self) -> Option<&Builder> {
         match &self.carrier {
             Carrier::Worker(builder) => Some(builder),
@@ -107,6 +119,8 @@ impl Edge {
     }
 }
 
+const QWEN3_STREAM: &str =
+    "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk";
 const THINKER: Role = ("thinker", "ar");
 const TALKER: Role = ("talker", "ar");
 const TTS: Role = ("qwen3_tts", "ar");
@@ -142,6 +156,9 @@ const fn engine_prompt(source: &'static str, target: &'static str, input: &'stat
         carrier: Carrier::Engine {
             input,
             context: Context::Stateless,
+            target_mode: Mode::Full,
+            distance: 1,
+            multimodal: false,
         },
         can_start: true,
         can_end: true,
@@ -230,7 +247,7 @@ static MUSIC3_INPUT: Input = Input::new(
     audio::music3_input,
 );
 
-const EDGES: &[Edge] = &[
+static EDGES: &[Edge] = &[
     engine_prompt("minimax_music3_ar", "minimax_music3_acoustic", &MUSIC3_INPUT),
     codec(
         Mode::Stream,
@@ -542,7 +559,7 @@ const EDGES: &[Edge] = &[
         can_start: true,
         can_end: false,
         carrier: Carrier::Worker(Builder {
-            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk",
+            path: QWEN3_STREAM,
             construct: omni::construct,
             input: None,
         }),
@@ -681,9 +698,9 @@ pub(super) fn resolve(
                 && matches(edge.from)
                 && ((stage == 0 && edge.can_start)
                     || (stage != 0
-                        && EDGES
-                            .iter()
-                            .any(|prior| prior.mode == edge.mode && prior.to == edge.from)))
+                        && EDGES.iter().any(|prior| {
+                            prior.target_mode() == edge.mode && prior.to == edge.from
+                        })))
             {
                 return Ok(edge.worker());
             }
@@ -723,6 +740,7 @@ pub(crate) struct StageRoute {
     worker: Option<&'static Builder>,
     engine_source: bool,
     engine_target: bool,
+    projection: Option<Projection>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -785,7 +803,8 @@ impl StageRoute {
 #[pymethods]
 impl StageRoute {
     #[new]
-    #[pyo3(signature=(stage,model_stage,worker_type,async_chunk,processor,*,requires_full_payload_input=None,has_downstream_stages=None))]
+    #[pyo3(signature=(stage,model_stage,worker_type,async_chunk,processor,*,requires_full_payload_input=None,has_downstream_stages=None,graph=None,session="turn"))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         stage: u32,
         model_stage: String,
@@ -794,7 +813,44 @@ impl StageRoute {
         processor: Option<&str>,
         requires_full_payload_input: Option<bool>,
         has_downstream_stages: Option<bool>,
+        graph: Option<&Bound<'_, PyList>>,
+        session: &str,
     ) -> PyResult<Self> {
+        if let Some(nodes) = graph {
+            let projection = Projection::resolve(nodes, stage)?;
+            let expected = &projection.node;
+            if expected.worker_type != worker_type
+                || expected.model_stage != model_stage
+                || expected.async_chunk != async_chunk
+                || expected.processor.as_deref() != processor
+                || expected.session != session
+                || requires_full_payload_input != Some(expected.full)
+                || has_downstream_stages != Some(expected.downstream)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "rust_full projection disagrees with local stage {stage}"
+                )));
+            }
+            return Ok(Self {
+                stage,
+                model_stage,
+                worker_type,
+                async_chunk,
+                worker: projection.outgoing.and_then(|link| link.edge.worker()),
+                engine_source: projection
+                    .outgoing
+                    .is_some_and(|link| link.edge.worker().is_none()),
+                engine_target: projection
+                    .incoming
+                    .is_some_and(|link| link.edge.worker().is_none()),
+                projection: Some(projection),
+            });
+        }
+        if session != "turn" {
+            return Err(PyValueError::new_err(
+                "rust_full requires resolved local peers for duplex",
+            ));
+        }
         let role = (model_stage.as_str(), worker_type.as_str());
         let engine_link = |e: &&Edge| e.context().is_some() && e.mode.streaming() == async_chunk;
         // A processor-less source is only a candidate. Admission requires
@@ -846,27 +902,66 @@ impl StageRoute {
             worker,
             engine_source,
             engine_target,
+            projection: None,
         })
+    }
+
+    #[staticmethod]
+    fn projected_role(graph: &Bound<'_, PyList>, stage: u32) -> PyResult<&'static str> {
+        Ok(Projection::resolve(graph, stage)?.role())
+    }
+
+    /// Physical edges only, after the same typed validation as each worker.
+    #[staticmethod]
+    fn physical_edges(graph: &Bound<'_, PyList>) -> PyResult<Vec<(u32, u32, bool)>> {
+        Ok(Projection::all(graph)?
+            .into_iter()
+            .filter_map(|stage| {
+                let link = stage.outgoing?;
+                link.edge
+                    .worker()
+                    .map(|_| (link.source, link.target, link.edge.mode.streaming()))
+            })
+            .collect())
+    }
+
+    fn topology<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.projection.as_ref().map(|p| p.report(py)).transpose()
     }
 
     #[getter]
     fn logical_inbound(&self) -> Option<(u32, u32)> {
+        if let Some(p) = &self.projection {
+            return p.incoming.map(|link| (link.source, link.target));
+        }
         self.stage.checked_sub(1).map(|src| (src, self.stage))
     }
 
     #[getter]
     fn logical_outbound(&self) -> Option<(u32, u32)> {
+        if let Some(p) = &self.projection {
+            return p.outgoing.map(|link| (link.source, link.target));
+        }
         (self.worker.is_some() || self.engine_source).then(|| (self.stage, self.stage + 1))
     }
 
     #[getter]
-    fn inbound(&self) -> Option<(u32, u32)> {
+    pub(crate) fn inbound(&self) -> Option<(u32, u32)> {
         self.logical_inbound().filter(|_| !self.engine_target)
     }
 
     #[getter]
-    fn outbound(&self) -> Option<(u32, u32)> {
+    pub(crate) fn outbound(&self) -> Option<(u32, u32)> {
         self.logical_outbound().filter(|_| !self.engine_source)
+    }
+
+    fn direct_shm_links<'py>(
+        &self,
+        py: Python<'py>,
+        scope: &str,
+        atomic: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::provider::ordered::DirectShm::new(self, scope, atomic).report(py)
     }
 
     #[getter]
@@ -935,6 +1030,14 @@ pub(super) fn check_topology(
         return Err(PyValueError::new_err(
             "rust_full requires complete multi-stage topology",
         ));
+    }
+    if routes.iter().any(|route| route.get().projection.is_some()) {
+        return graph::check(
+            &routes,
+            &sources,
+            &inputs,
+            requires_multimodal_data.as_deref(),
+        );
     }
     for (index, item) in routes.iter().enumerate() {
         let stage = item.get();

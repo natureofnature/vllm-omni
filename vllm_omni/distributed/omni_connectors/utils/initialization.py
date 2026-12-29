@@ -16,6 +16,7 @@ from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransfer
 from .env import expand_env_int
 from .local_rank import get_connector_local_rank
 from .logging import get_connector_logger
+from .topology import ResolvedEdges
 
 if TYPE_CHECKING:
     from ..connectors.base import OmniConnectorBase
@@ -327,6 +328,8 @@ def load_omni_transfer_config(
     config_path: str | Path | None = None,
     config_dict: dict[str, Any] | None = None,
     deployment_scope: str | None = None,
+    *,
+    native_edges: ResolvedEdges | None = None,
 ) -> OmniTransferConfig | None:
     """Load OmniTransferConfig from file or dict."""
     if config_path is None and config_dict is None:
@@ -355,7 +358,7 @@ def load_omni_transfer_config(
     if config_dict is None:
         return None
 
-    return _build_transfer_config(*_transfer_declarations(config_dict), deployment_scope)
+    return _build_transfer_config(*_transfer_declarations(config_dict), deployment_scope, native_edges)
 
 
 def _transfer_declarations(
@@ -580,10 +583,15 @@ def _build_transfer_config(
     global_connectors: dict[str, Any],
     stage_args: list[dict[str, Any]],
     deployment_scope: str | None,
+    native_edges: ResolvedEdges | None = None,
 ) -> OmniTransferConfig:
     connectors: dict[tuple[str, str], ConnectorSpec] = {}
     expected_edges: set[tuple[str, str]] = set()
     ordered = native_connector_requested(None)
+    if ordered:
+        from .topology import validate_declarations
+
+        validate_declarations(global_connectors, stage_args)
     claims: set[tuple[tuple[str, str], bool]] = set()
     for stage_config in stage_args:
         stage_id = str(stage_config["stage_id"])
@@ -661,8 +669,33 @@ def _build_transfer_config(
                 connectors[edge_key] = connector
             expected_edges.add(edge_key)
 
+    if ordered and native_edges is not None:
+        # Resolve omissions only after checking the explicit declarations.
+        # Logical input_sources may also denote transport-free engine bridges.
+        connectors = native_edges.checked_workers(connectors, complete=False)
+        declared = {(str(edge.get("from")), str(edge.get("to"))) for edge in runtime_config.get("edges") or ()}
+        declared.update(
+            (str(source), str(stage["stage_id"]))
+            for stage in stage_args
+            for source in stage.get("engine_input_source") or ()
+        )
+        unexpected = declared.difference(native_edges.logical)
+        if unexpected:
+            raise ValueError(f"Unexpected rust_full deployment edges {sorted(unexpected)}")
+        expected_edges.clear()
+        for source, target, streaming in native_edges.workers:
+            edge_key = str(source), str(target)
+            expected_edges.add(edge_key)
+            if edge_key not in connectors:
+                logger.info(
+                    "rust_full inferred SharedMemoryConnector for physical edge %s->%s (streaming=%s)",
+                    source,
+                    target,
+                    streaming,
+                )
+                connectors[edge_key] = ConnectorSpec(name="SharedMemoryConnector")
     # Auto-configure SharedMemoryConnector for missing edges based on runtime edges / engine_input_source
-    if stage_args:
+    elif stage_args:
         try:
             # Prefer explicit runtime edges if provided
             runtime_edges = runtime_config.get("edges", [])
@@ -699,6 +732,13 @@ def _build_transfer_config(
             ):
                 raise
             logger.warning(f"Failed to auto-configure SHM connectors: {e}")
+
+    if ordered and native_edges is None:
+        # No local resolver can vouch for a skip, fan-out or remote peer.
+        # Accept only the adjacent-stage keys used by the distributed ABI.
+        for src, dst in connectors:
+            if not (src.isdecimal() and str(int(src)) == src and str(int(src) + 1) == dst):
+                raise ValueError(f"Unresolved non-adjacent rust_full edge {src}->{dst}")
 
     # Fail fast if any expected edge is still missing a connector
     missing_edges = [edge for edge in expected_edges if edge not in connectors]

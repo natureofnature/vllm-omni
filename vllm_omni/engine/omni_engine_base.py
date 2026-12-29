@@ -61,6 +61,7 @@ from vllm_omni.engine.stage_client import StageClient
 from vllm_omni.engine.stage_init_utils import build_stage0_input_processor
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.engine.stage_runtime import (
+    DistStageRuntime,
     OmniClientConfig,
     StageRuntimeInfo,
     create_stage_runtime,
@@ -571,7 +572,10 @@ class OmniEngineBase:
             if backend == "rust_full":
                 from vllm_omni.worker.rust_full import verify_rust_full_stages
 
-                await verify_rust_full_stages(self.stage_pools)
+                await verify_rust_full_stages(
+                    self.stage_pools,
+                    local_stages=() if isinstance(self._runtime, DistStageRuntime) else self.stage_configs,
+                )
             elif backend == "rust":
                 from vllm_omni.worker.rust_connector import verify_rust_stages
 

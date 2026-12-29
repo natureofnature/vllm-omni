@@ -7,6 +7,8 @@
 mod host;
 pub(super) mod identity;
 mod lane;
+mod shm;
+pub(crate) use shm::DirectShm;
 
 use super::spec::{resolve_native_spec, Kind, Spec};
 use super::store::Config;

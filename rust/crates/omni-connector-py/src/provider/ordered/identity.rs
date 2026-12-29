@@ -278,6 +278,21 @@ fn address(raw: &str, credentials: &mut bool) -> PyResult<String> {
 }
 
 impl Identity {
+    pub(super) fn shared_memory(
+        source: u32,
+        target: u32,
+        scope: &str,
+        atomic: bool,
+        wakeups: bool,
+    ) -> Self {
+        let edge = (1u8, "SharedMemoryConnector", source, target, scope);
+        Self {
+            shared: digest((edge, atomic)),
+            local: digest((edge, wakeups)),
+            credentials: false,
+        }
+    }
+
     pub fn new(
         name: &str,
         source: u32,
@@ -291,7 +306,11 @@ impl Identity {
         let (shared, local) = match &spec.kind {
             #[cfg(feature = "control-zmq")]
             Kind::Nixl(_) => return Err(PyValueError::new_err("NIXL requires a direct endpoint")),
-            Kind::Shm => (digest((edge, spec.atomic)), digest((edge, spec.wakeups))),
+            Kind::Shm => {
+                let identity =
+                    Self::shared_memory(source, target, scope, spec.atomic, spec.wakeups);
+                (identity.shared, identity.local)
+            }
             Kind::Store(Config::Mooncake {
                 host,
                 metadata,

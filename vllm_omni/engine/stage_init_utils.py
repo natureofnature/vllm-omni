@@ -2074,6 +2074,8 @@ def load_omni_transfer_config_for_model(
     model: str,
     config_path: str | None,
     deployment_scope: str | None = None,
+    *,
+    local_stages: Sequence[Any] = (),
 ) -> Any:
     """Load omni transfer config from the resolver-selected deploy config.
 
@@ -2088,11 +2090,21 @@ def load_omni_transfer_config_for_model(
     try:
         if config_path is None:
             if requires_native_transfer_config(None):
-                raise ValueError("rust_full requires a deployment connector configuration")
+                raise ValueError(
+                    f"rust_full requires a deployment connector configuration for {model}. Set --deploy-config."
+                )
             return None
         from vllm_omni.config.stage_config import resolve_deploy_yaml
 
         resolved_dict = resolve_deploy_yaml(config_path)
+        if local_stages and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+            from vllm_omni.distributed.omni_connectors.utils.topology import physical_edges
+
+            return load_omni_transfer_config(
+                config_dict=resolved_dict,
+                deployment_scope=deployment_scope,
+                native_edges=physical_edges(local_stages),
+            )
         return load_omni_transfer_config(config_dict=resolved_dict, deployment_scope=deployment_scope)
     except Exception as e:
         if requires_native_transfer_config(resolved_dict, config_path):
@@ -2110,11 +2122,27 @@ def get_stage_connector_spec(
     local_stages: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Return the first connector spec for a stage data-plane edge."""
-    spec = _get_stage_edge_spec(omni_transfer_config, stage_id)
-    hook = _resolve_omni_metadata_hook(stage_pipeline_hook(stage_config, "first_frame_connector_spec_func"))
-    if hook is None:
-        return spec
-    return hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(omni_transfer_config, sid))
+    projected = None
+    if local_stages and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        from vllm_omni.distributed.omni_connectors.utils.topology import worker_transfer
+
+        projected = worker_transfer(omni_transfer_config, local_stages)
+    selected = projected if projected is not None else omni_transfer_config
+    spec = _get_stage_edge_spec(selected, stage_id)
+    hook_name = stage_pipeline_hook(stage_config, "first_frame_connector_spec_func")
+    hook = _resolve_omni_metadata_hook(hook_name)
+    if hook is not None:
+        original = copy.deepcopy((projected, spec)) if projected is not None else None
+        spec = hook(stage_config, spec, local_stages, lambda sid: _get_stage_edge_spec(selected, sid))
+        if original is not None:
+            from vllm_omni.distributed.omni_connectors.utils.topology import verify_stage_hook
+
+            verify_stage_hook(original, spec, omni_transfer_config, local_stages, hook_name)
+    if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        from vllm_omni.distributed.omni_connectors.utils.topology import project_stage_topology
+
+        return project_stage_topology(selected, spec, stage_id, stage_config, local_stages)
+    return spec
 
 
 def stage_pipeline_hook(stage_config: Any, name: str) -> str | None:

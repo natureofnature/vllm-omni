@@ -63,7 +63,7 @@ def project_stage_links(transfer: OmniTransferConfig | None, stage: int) -> dict
 def describe_links(native: Any, route: Any, stage: int, extra: dict[str, Any]) -> dict[str, Any]:
     """Use model policy for direction and the native parser for effective provider identity."""
     if "runtime_links" not in extra:
-        return {}
+        return route.direct_shm_links(extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")))
     expected = {"inbound": route.inbound, "outbound": route.outbound}
     links = extra["runtime_links"]
     if not isinstance(links, dict) or set(links) != {side for side, edge in expected.items() if edge is not None}:
@@ -94,7 +94,9 @@ def check_provider_report(expected: dict[str, Any], report: dict[str, Any], stag
         raise RuntimeError(f"Invalid rust_full provider report at stage {stage}")
     for side, identity in expected.items():
         live = observed[side]
-        if not isinstance(live, dict) or any(live.get(k) != v for k, v in identity.items()):
+        if not isinstance(live, dict) or any(
+            type(live.get(k)) is not type(v) or live[k] != v for k, v in identity.items()
+        ):
             raise RuntimeError(f"Unexpected rust_full {side} provider at stage {stage}")
         if identity["name"] in STORES and (
             live.get("failed") != 0

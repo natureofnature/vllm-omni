@@ -10,7 +10,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
 from copy import copy
 from dataclasses import dataclass, fields, replace
@@ -28,6 +28,7 @@ from vllm_omni.distributed.omni_connectors.utils.ordered import (
     check_provider_report,
     describe_links,
 )
+from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, verified_nodes, worker_graph
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_omni.worker.warmup import is_warmup_request
 
@@ -92,7 +93,7 @@ def _digest(native: Any) -> str:
     return digest.hexdigest()
 
 
-def _connector_extra(config: Any, stage: int) -> dict[str, Any]:
+def _connector_extra(config: Any, stage: int, route: Any) -> dict[str, Any]:
     spec = config.stage_connector_config
     if isinstance(spec, dict):
         name, extra, ranks = spec.get("name"), spec.get("extra"), spec.get("rank_mapping")
@@ -122,7 +123,7 @@ def _connector_extra(config: Any, stage: int) -> dict[str, Any]:
     if int(extra.get("stage_id", stage)) != stage:
         raise ValueError("rust_full connector stage_id does not match the worker")
     role = extra.get("role")
-    if role is not None and role != ("receiver" if stage else "sender"):
+    if role is not None and role != ("receiver" if route.inbound is not None else "sender"):
         raise ValueError(f"Invalid rust_full role {role!r} for stage {stage}")
     return extra
 
@@ -133,15 +134,15 @@ def _validate(vllm_config: Any, model: Any) -> tuple[int, str]:
         getattr(parallel, attr, 1) != 1 for attr in ("tensor_parallel_size", "pipeline_parallel_size")
     ):
         raise ValueError("rust_full requires Linux and TP=PP=1")
-    if not uses_native_mrv2_data_plane(model) or getattr(model, "session_mode", "turn") != "turn":
-        raise ValueError("rust_full requires the turn-mode native MRv2 data plane")
+    if not uses_native_mrv2_data_plane(model):
+        raise ValueError("rust_full requires the native MRv2 data plane")
     if not model.async_chunk and getattr(model, "scheduling_metadata_adapter", None) is not None:
         raise ValueError("rust_full supports only the default scheduling metadata adapter")
     stage, mode = int(model.stage_id), model.worker_type
     return stage, mode
 
 
-def _stage_route(native: Any, model: Any) -> Any:
+def _stage_route(native: Any, model: Any, graph: list[dict[str, Any]] | None = None) -> Any:
     return native.StageRoute(
         int(model.stage_id),
         model.model_stage,
@@ -150,6 +151,8 @@ def _stage_route(native: Any, model: Any) -> Any:
         getattr(model, "custom_process_next_stage_input_func", None),
         requires_full_payload_input=getattr(model, "requires_full_payload_input", None),
         has_downstream_stages=getattr(model, "has_downstream_stages", None),
+        graph=worker_graph(model) if graph is None else graph,
+        session=getattr(model, "session_mode", "turn"),
     )
 
 
@@ -325,7 +328,8 @@ class RustFullDataPlane:
         self._provider_abi = native.RUNTIME_PROVIDER_API_VERSION
         self._route = _stage_route(native, model_config)
         self._transport = self._route.needs_transport
-        extra = _connector_extra(model_config, stage) if self._transport else None
+        extra = _connector_extra(model_config, stage, self._route) if self._transport else None
+        self._ordered = extra is not None and "runtime_links" in extra
         self._provider_links = describe_links(native, self._route, stage, extra) if extra is not None else {}
         self._can_send = self._route.outbound is not None
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
@@ -430,7 +434,7 @@ class RustFullDataPlane:
         finally:
             # The producer can be parked without work when an SDK host
             # exits. Its idempotent close wakes reservations without joining.
-            if self._provider_links:
+            if self._ordered:
                 self._producer.close()
 
     def report(self) -> tuple[int, str, str | None, bool | None]:
@@ -462,6 +466,7 @@ class RustFullDataPlane:
         return {
             "runtime": runtime,
             "owners": self._route.owners(),
+            "topology": self._route.topology(),
             "policy_abi": self._policy_abi,
             "provider_abi": self._provider_abi,
             "providers": providers,
@@ -634,7 +639,7 @@ class RustFullDataPlane:
             return True
         endpoint = getattr(self, "_endpoint", None)
         return bool(
-            self._provider_links
+            self._ordered
             and endpoint is not None
             and any(p.get("joined") != 1 for p in endpoint.providers().values() if p["name"] in STORES)
         )
@@ -715,7 +720,7 @@ class RustFullDataPlane:
             self._stopping
             or self._startup is not None
             or not self._transport
-            or (self._provider_links and self._endpoint.counters()["quarantined"])
+            or (self._ordered and self._endpoint.counters()["quarantined"])
         ):
             self._stop()
             return
@@ -785,7 +790,7 @@ def _valid_transport(report: dict[str, Any], required: bool) -> bool:
     )
 
 
-async def verify_rust_full_stages(pools: list[Any]) -> None:
+async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[Any] = ()) -> None:
     """Validate the resolved model graph and installed workers before admission."""
     native = _extension()
     digest = _digest(native)
@@ -794,6 +799,7 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
     inputs = []
     requires_multimodal_data = []
     engine_hooks = native.engine_edge_counts()
+    graph = verified_nodes(pools, local_stages=local_stages)
     for pool in pools:
         if len(pool.live_replica_ids()) != 1 or pool.stage_type == "diffusion":
             raise ValueError("rust_full requires a dedicated local worker per stage")
@@ -808,10 +814,10 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
         inputs.append(processor.path if processor is not None else None)
         requires_multimodal_data.append(bool(getattr(client, "requires_multimodal_data", False)))
         sources.append(list(client.engine_input_source or ()))
-        routes.append(_stage_route(native, pool.stage_vllm_config.model_config))
+        routes.append(_stage_route(native, pool.stage_vllm_config.model_config, graph))
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     descriptions = []
-    expected = None
+    edges: dict[tuple[int, int], tuple[str, bool | None, bool]] = {}
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
         route = routes[stage]
@@ -819,16 +825,17 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
         runtime_expected: tuple[int, str, str | None, bool | None] = (stage, _BACKEND, None, None)
         providers = {}
         if route.needs_transport:
-            extra = _connector_extra(model, stage)
+            extra = _connector_extra(model, stage, route)
             providers = describe_links(native, route, stage, extra)
             signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
             # An atomic SHM link can be adjacent to a store link. Compare
             # each provider below without imposing a global SHM mode.
-            deployment = (signature[0], None if providers else signature[1], signature[2])
-            if expected is None:
-                expected = deployment
-            if deployment != expected:
-                raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
+            deployment = (signature[0], None if "runtime_links" in extra else signature[1], signature[2])
+            # Worker links agree at their two physical endpoints. Engine
+            # bridges may change modes without sharing a transport.
+            for edge in (route.inbound, route.outbound):
+                if edge is not None and edges.setdefault(edge, deployment) != deployment:
+                    raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
             runtime_expected = (stage, _BACKEND, *signature[:2])
         descriptions.append(providers)
         reports = await pool.collective_rpc(replica_id=replicas[0], method="get_omni_connector_coverage", timeout=30.0)
@@ -848,6 +855,7 @@ async def verify_rust_full_stages(pools: list[Any]) -> None:
             or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
             or report.get("sink_bound") is not True
             or report.get("owners") != route.owners()
+            or not same_topology(report.get("topology"), route.topology())
             or report.get("policy_abi") != 1
             or not _valid_transport(report, route.needs_transport)
             or report.get("execution") != _execution(route, producer, endpoint)

@@ -627,6 +627,10 @@ class OmniEngineArgs(EngineArgs):
             "extra": self.stage_connector_spec.get("extra", {}).copy(),
         }
         stage_connector_config["extra"]["stage_id"] = self.stage_id
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+            from vllm_omni.distributed.omni_connectors.utils.topology import attach_worker_graph
+
+            attach_worker_graph(self.stage_connector_spec, stage_connector_config)
 
         hf_overrides = cast(dict[str, Any] | Callable[[Any], Any] | None, getattr(self, "hf_overrides", None))
         # If model_arch is specified, inject it into hf_overrides so vLLM can

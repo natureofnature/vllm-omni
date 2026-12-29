@@ -757,10 +757,16 @@ class StageRuntime:
         # it to --headless. A local launch has neither and keeps one UUID for
         # the stages this call creates.
         deployment_scope = getattr(self, "_deployment_id", None) or None
+        # Only the local runtime owns every resolved stage. Distributed
+        # launches rely on explicit deploy edges and the registered scope.
+        local: dict[str, Any] = {}
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full" and not isinstance(self, DistStageRuntime):
+            local["local_stages"] = self._stage_configs
         omni_transfer_config = load_omni_transfer_config_for_model(
             self._model,
             self._config_path,
             deployment_scope=deployment_scope,
+            **local,
         )
         stage_plans = self._build_logical_stage_init_plans(
             omni_transfer_config,
