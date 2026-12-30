@@ -35,6 +35,9 @@ pub(in crate::provider) enum Device {
 }
 
 impl Device {
+    pub fn retained(&self) -> bool {
+        matches!(self, Self::Read(owner) if owner.retained())
+    }
     pub fn needs_callback(&self) -> bool {
         matches!(self, Self::Paired { sending: true, .. })
     }

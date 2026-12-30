@@ -1,0 +1,98 @@
+# Experimental local READs. See rust/docs/xgmi-supervision.md before launch.
+# Unverified on ROCm hardware. Requires the supervised rust_full worker.
+async_chunk: true
+
+connectors:
+  features:
+    name: MoriTransferEngineConnector
+    extra:
+      implementation: rust
+      experimental_read: true
+      backend_type: xgmi
+      protocol: xgmi
+      host: "127.0.0.1"
+      receiver_host: "127.0.0.1"
+      zmq_port: 50051
+      memory_pool_size: 536870912
+      memory_pool_device: "cuda:0"
+      xgmi_num_streams: 64
+      xgmi_num_events: 64
+      codec_chunk_frames: 25
+      codec_left_context_frames: 25
+      control_key_env: VLLM_OMNI_READ_KEY_FEATURES
+      sdk_version: "${oc.env:OMNI_XGMI_MORI_VERSION}"
+      sdk_sha256: "${oc.env:OMNI_XGMI_PYBINDS_SHA256}"
+      sdk_application_sha256: "${oc.env:OMNI_XGMI_APPLICATION_SHA256}"
+      sdk_io_sha256: "${oc.env:OMNI_XGMI_IO_SHA256}"
+      sdk_hip_sha256: "${oc.env:OMNI_XGMI_HIP_SHA256}"
+  audio:
+    name: MoriTransferEngineConnector
+    extra:
+      implementation: rust
+      experimental_read: true
+      backend_type: xgmi
+      protocol: xgmi
+      host: "127.0.0.1"
+      receiver_host: "127.0.0.1"
+      zmq_port: 50051
+      memory_pool_size: 536870912
+      memory_pool_device: "cuda:0"
+      xgmi_num_streams: 64
+      xgmi_num_events: 64
+      codec_chunk_frames: 25
+      codec_left_context_frames: 25
+      control_key_env: VLLM_OMNI_READ_KEY_AUDIO
+      sdk_version: "${oc.env:OMNI_XGMI_MORI_VERSION}"
+      sdk_sha256: "${oc.env:OMNI_XGMI_PYBINDS_SHA256}"
+      sdk_application_sha256: "${oc.env:OMNI_XGMI_APPLICATION_SHA256}"
+      sdk_io_sha256: "${oc.env:OMNI_XGMI_IO_SHA256}"
+      sdk_hip_sha256: "${oc.env:OMNI_XGMI_HIP_SHA256}"
+
+stages:
+  - stage_id: 0
+    gpu_memory_utilization: 0.9
+    enforce_eager: true               # ROCm override: avoid flashinfer autotune path
+    devices: "0"
+    output_connectors:
+      to_stage_1: features
+    default_sampling_params:
+      temperature: 0.4
+      top_p: 0.9
+      top_k: 1
+      max_tokens: 2048
+      seed: 42
+      repetition_penalty: 1.05
+
+  - stage_id: 1
+    gpu_memory_utilization: 0.9
+    enforce_eager: true
+    devices: "1"
+    input_connectors:
+      from_stage_0: features
+    output_connectors:
+      to_stage_2: audio
+    default_sampling_params:
+      temperature: 0.9
+      top_k: 50
+      max_tokens: 4096
+      seed: 42
+      repetition_penalty: 1.05
+
+  - stage_id: 2
+    gpu_memory_utilization: 0.3
+    max_num_seqs: 1
+    enforce_eager: true
+    async_scheduling: false
+    # Codec prefill length (Q * num_frames) exceeds 32k default;
+    # matches qwen3_omni_moe.yaml code2wav sizing.
+    max_num_batched_tokens: 51200
+    devices: "2"
+    input_connectors:
+      from_stage_1: audio
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      seed: 42
+      repetition_penalty: 1.1

@@ -116,6 +116,25 @@ mod runtime;
 mod snapshot;
 #[cfg(all(feature = "control-zmq", target_os = "linux"))]
 mod xgmi;
+#[cfg(all(feature = "control-zmq", not(target_os = "linux")))]
+mod xgmi {
+    use pyo3::{exceptions::PyRuntimeError, prelude::*};
+    pub(crate) fn live() -> bool {
+        false
+    }
+    pub(crate) fn exposed() -> bool {
+        false
+    }
+    pub(crate) fn expose() -> bool {
+        false
+    }
+    pub(crate) fn member(_: u32) -> PyResult<u32> {
+        Err(PyRuntimeError::new_err("supervised XGMI requires Linux"))
+    }
+    pub(crate) fn open(stage: u32, _: &str) -> PyResult<()> {
+        member(stage).map(|_| ())
+    }
+}
 
 #[pymodule]
 fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {

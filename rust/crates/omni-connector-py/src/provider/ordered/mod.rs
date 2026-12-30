@@ -187,6 +187,8 @@ fn stage(spec: &Bound<'_, PyDict>, key: &str) -> PyResult<u32> {
 struct Routes {
     specs: Vec<(Route, Spec)>,
     #[cfg(feature = "control-zmq")]
+    xgmi: bool,
+    #[cfg(feature = "control-zmq")]
     paired: Option<Arc<push::Plan>>,
 }
 
@@ -264,7 +266,22 @@ fn parse_routes(local: u32, scope: &str, specs: &Bound<'_, PyDict>) -> PyResult<
             a.pairing(b)?;
         }
     }
+    #[cfg(feature = "control-zmq")]
+    let xgmi = {
+        let count = routes
+            .iter()
+            .filter(|(_, spec)| matches!(&spec.kind, Kind::Read(cfg) if cfg.xgmi_hip.is_some()))
+            .count();
+        if count != 0 && (count != routes.len() || count != if local == 1 { 2 } else { 1 }) {
+            return Err(PyValueError::new_err(
+                "XGMI requires only the two supervised READ edges",
+            ));
+        }
+        count != 0
+    };
     Ok(Routes {
+        #[cfg(feature = "control-zmq")]
+        xgmi,
         specs: routes,
         #[cfg(feature = "control-zmq")]
         paired: projection.finish()?,
@@ -373,12 +390,23 @@ impl Drop for Startup<'_> {
 }
 
 impl Bindings {
+    pub fn retained(&self) -> bool {
+        #[cfg(feature = "control-zmq")]
+        return self
+            .group
+            .lanes
+            .iter()
+            .any(|lane| lane.device.get().is_some_and(|device| device.retained()));
+        #[cfg(not(feature = "control-zmq"))]
+        false
+    }
     pub fn open(
         py: Python<'_>,
         local: u32,
         scope: &str,
         slots: (usize, usize),
         specs: &Bound<'_, PyDict>,
+        _mode: (bool, &str),
     ) -> PyResult<(Runtime, Self)> {
         let mut lanes = Vec::new();
         let mut routes = Vec::new();
@@ -386,6 +414,15 @@ impl Bindings {
         let mut shm: Option<(bool, bool, Arc<dyn Transport>)> = None;
         let mut links = Links::shared(Arc::new(Absent));
         let parsed = parse_routes(local, scope, specs)?;
+        #[cfg(feature = "control-zmq")]
+        if parsed.xgmi {
+            if _mode != (true, if local == 2 { "generation" } else { "ar" }) {
+                return Err(PyValueError::new_err(
+                    "XGMI requires a streaming three-stage Omni worker",
+                ));
+            }
+            crate::xgmi::open(local, scope)?;
+        }
         #[cfg(feature = "control-zmq")]
         let mut previous_key = None;
         for (mut link, spec) in parsed.specs {

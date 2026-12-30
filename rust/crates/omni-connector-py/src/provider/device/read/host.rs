@@ -256,7 +256,8 @@ impl Service {
             return Err(self.hold(storage, error));
         }
         let claim = peer.prepare(offer).map_err(fail)?;
-        if !op.begin_claim() {
+        let live = || self.cfg.xgmi_hip.is_none() || crate::xgmi::live();
+        if !live() || !op.begin_claim() {
             return Ok(None);
         }
         let mut sent = false;
@@ -283,8 +284,8 @@ impl Service {
         }
 
         let mut submitted = false;
-        let result = engine.read(py, &self.cfg, &storage, &remote, || {
-            submitted = !self.stopping.load(Acquire) && op.submit();
+        let result = engine.read(py, &self.cfg, &storage, &remote, op.end, || {
+            submitted = !self.stopping.load(Acquire) && live() && op.submit();
             if submitted {
                 self.reads.fetch_add(1, Relaxed);
             }
@@ -399,8 +400,11 @@ impl Worker {
             )?;
             let channel = Channel::default();
             let control = source.clone();
+            let xgmi = cfg.xgmi_hip.is_some();
             let opened = py.detach(|| {
-                channel.listen(&cfg.host, cfg.port, move |frame| control.respond(frame))
+                channel.listen(&cfg.host, cfg.port, move |frame| {
+                    control.respond_if(frame, || !xgmi || crate::xgmi::expose())
+                })
             });
             let port = match opened {
                 Ok(port) => port,

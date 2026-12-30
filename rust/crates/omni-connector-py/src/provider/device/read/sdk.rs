@@ -6,7 +6,7 @@
 use super::{
     config::{Backend, Config},
     memory::Memory,
-    profile,
+    profile, xgmi,
 };
 use omni_connector_runtime::control::read::{Descriptor, Region, Registration};
 use omni_connector_runtime::control::transfer::Lease;
@@ -15,7 +15,7 @@ use pyo3::{
     prelude::*,
     types::{PyBool, PyBytes, PyDict, PyList},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 fn invalid() -> PyErr {
     PyRuntimeError::new_err(
@@ -32,7 +32,7 @@ fn yr_ok(module: &Bound<'_, PyModule>, value: &Bound<'_, PyAny>) -> PyResult<()>
     Ok(())
 }
 
-fn mori_ok(value: &Bound<'_, PyAny>) -> PyResult<()> {
+pub(super) fn mori_ok(value: &Bound<'_, PyAny>) -> PyResult<()> {
     // v06bfcfcb engine.hpp declares setup and teardown methods void.
     if value.is_none() {
         return Ok(());
@@ -47,11 +47,13 @@ fn describe(
     host: &str,
     key: &str,
     size: usize,
+    xgmi: bool,
 ) -> PyResult<usize> {
     let address = data.getattr("data")?.extract::<usize>()?;
     if engine.getattr("key")?.extract::<&str>()? != key
         || engine.getattr("host")?.extract::<&str>()? != host
-        || engine.getattr("port")?.extract::<u16>()? == 0
+        || engine.getattr("port")?.is_instance_of::<PyBool>()
+        || (engine.getattr("port")?.extract::<u16>()? == 0) != xgmi
         || data.getattr("engine_key")?.extract::<&str>()? != key
         || data.getattr("size")?.extract::<usize>()? != size
         || !data
@@ -82,6 +84,8 @@ struct Owner {
     local: Option<Py<PyAny>>,
     remote: Option<(Py<PyAny>, Py<PyAny>)>,
     status: Option<Py<PyAny>>,
+    device: Option<xgmi::Device>,
+    xgmi_exporter: bool,
 }
 
 pub(super) struct Engine {
@@ -93,6 +97,10 @@ impl Engine {
         let module = profile::sdk(py, cfg)?;
         let memory = Arc::new(Memory::allocate(py, cfg)?);
         let key = format!("omni-read-{epoch}");
+        let supervised = cfg.xgmi_hip.is_some();
+        if supervised {
+            xgmi::register_key(&key)?;
+        }
         let sdk = match cfg.backend {
             Backend::Yuanrong => module.call_method0("TransferEngine")?,
             Backend::Mori => {
@@ -119,6 +127,8 @@ impl Engine {
                 local: None,
                 remote: None,
                 status: None,
+                device: None,
+                xgmi_exporter: supervised && cfg.sender,
             }),
         };
 
@@ -151,25 +161,37 @@ impl Engine {
                 }
             }
             Backend::Mori => {
-                let rdma = module.getattr("BackendType")?.getattr("RDMA")?;
-                let mode = module.getattr("PollCqMode")?.getattr("POLLING")?;
-                let settings = module.call_method1("RdmaBackendConfig", (1, -1, 1, mode, false))?;
-                mori_ok(&sdk.call_method1("create_backend", (rdma, settings))?)?;
+                if supervised {
+                    xgmi::create(py, &module, &sdk)?;
+                } else {
+                    let rdma = module.getattr("BackendType")?.getattr("RDMA")?;
+                    let mode = module.getattr("PollCqMode")?.getattr("POLLING")?;
+                    let settings =
+                        module.call_method1("RdmaBackendConfig", (1, -1, 1, mode, false))?;
+                    mori_ok(&sdk.call_method1("create_backend", (rdma, settings))?)?;
+                }
                 let info = sdk.call_method0("get_engine_desc")?;
                 let port = info.getattr("port")?;
                 if info.getattr("key")?.extract::<&str>()? != key
                     || info.getattr("host")?.extract::<&str>()? != cfg.host
                     || port.is_instance_of::<PyBool>()
-                    || port.extract::<u16>()? == 0
+                    || (port.extract::<u16>()? == 0) != supervised
                 {
                     return Err(invalid());
                 }
                 let local = sdk.call_method1("register_torch_tensor", (memory.tensor.bind(py),))?;
                 engine.owner.as_mut().ok_or_else(invalid)?.local = Some(local.clone().unbind());
-                if describe(&module, &info, &local, &cfg.host, &key, cfg.size)? != memory.base
+                if describe(
+                    &module, &info, &local, &cfg.host, &key, cfg.size, supervised,
+                )? != memory.base
                     || local.getattr("device_id")?.extract::<usize>()? != cfg.device
                 {
                     return Err(invalid());
+                }
+                if supervised {
+                    let stage = if cfg.sender { cfg.source } else { cfg.target };
+                    engine.owner.as_mut().ok_or_else(invalid)?.device =
+                        Some(xgmi::validate(&info, &local, stage, None)?);
                 }
                 Descriptor::Mori {
                     engine: packed(&info)?,
@@ -222,7 +244,19 @@ impl Engine {
                     host,
                     &format!("omni-read-{epoch}"),
                     region.registration.capacity,
+                    owner.device.is_some(),
                 )?;
+                if let Some(device) = &owner.device {
+                    if region.registration.capacity != owner.memory.bytes {
+                        return Err(invalid());
+                    }
+                    xgmi::validate(
+                        &remote,
+                        &data,
+                        device.stage.checked_sub(1).ok_or_else(invalid)?,
+                        Some(device),
+                    )?;
+                }
                 owner.remote = Some((remote.clone().unbind(), data.unbind()));
                 mori_ok(
                     &owner
@@ -241,6 +275,7 @@ impl Engine {
         cfg: &Config,
         dst: &Lease,
         src: &Region,
+        end: Instant,
         grant: impl FnOnce() -> bool,
     ) -> PyResult<bool> {
         let owner = self.owner.as_mut().ok_or_else(invalid)?;
@@ -288,7 +323,11 @@ impl Engine {
                     return Err(invalid());
                 }
                 let status = statuses.get_item(0)?;
-                status.call_method0("Wait")?;
+                if owner.device.is_some() {
+                    xgmi::wait(&status, end)?;
+                } else {
+                    status.call_method0("Wait")?;
+                }
                 if status.call_method0("InProgress")?.extract::<bool>()?
                     || status.call_method0("Failed")?.extract::<bool>()?
                     || !status.call_method0("Succeeded")?.extract::<bool>()?
@@ -304,6 +343,12 @@ impl Engine {
 
     pub fn close(mut self, py: Python<'_>) -> PyResult<()> {
         let owner = self.owner.as_ref().ok_or_else(invalid)?;
+        if owner.xgmi_exporter && crate::xgmi::exposed() {
+            // Drop intentionally keeps the entire registration rooted.
+            // MoRI cannot prove remote HIP mappings were closed. Only
+            // the guard's process exit after every importer is safe.
+            return Ok(());
+        }
         let sdk = owner.sdk.bind(py);
         let module = owner.module.bind(py);
         match owner.backend {
@@ -320,8 +365,13 @@ impl Engine {
                 }
                 let local = owner.local.as_ref().ok_or_else(invalid)?;
                 mori_ok(&sdk.call_method1("deregister_memory", (local.bind(py),))?)?;
-                let rdma = module.getattr("BackendType")?.getattr("RDMA")?;
-                mori_ok(&sdk.call_method1("remove_backend", (rdma,))?)?;
+                let kind = if owner.device.is_some() {
+                    "XGMI"
+                } else {
+                    "RDMA"
+                };
+                let backend = module.getattr("BackendType")?.getattr(kind)?;
+                mori_ok(&sdk.call_method1("remove_backend", (backend,))?)?;
             }
         }
         drop(self.owner.take());

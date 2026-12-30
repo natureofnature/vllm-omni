@@ -21,7 +21,7 @@ const RIGHT: u8 = 0xa9;
 pub(super) struct Memory {
     pub tensor: Py<PyAny>,
     pub base: usize,
-    bytes: usize,
+    pub(super) bytes: usize,
     kind: &'static str,
     device: usize,
 }
@@ -37,10 +37,20 @@ impl Memory {
         let args = PyDict::new(py);
         args.set_item("dtype", torch.getattr("uint8")?)?;
         args.set_item("device", format!("{kind}:{}", cfg.device))?;
-        let storage = torch.call_method("empty", (cfg.size + PAGE - 1,), Some(&args))?;
+        let xgmi = cfg.xgmi_hip.as_deref();
+        let capacity = if xgmi.is_some() {
+            cfg.size
+        } else {
+            cfg.size + PAGE - 1
+        };
+        let storage = torch.call_method("empty", (capacity,), Some(&args))?;
         let address = storage.call_method0("data_ptr")?.extract::<usize>()?;
         let shift = address.wrapping_neg() % PAGE;
-        let tensor = storage.call_method1("narrow", (0, shift, cfg.size))?;
+        let tensor = if xgmi.is_some() {
+            storage
+        } else {
+            storage.call_method1("narrow", (0, shift, cfg.size))?
+        };
         let device = tensor.getattr("device")?;
         let base = tensor.call_method0("data_ptr")?.extract::<usize>()?;
         if device.getattr("type")?.extract::<&str>()? != kind
@@ -55,13 +65,21 @@ impl Memory {
         {
             return Err(invalid());
         }
-        Ok(Self {
+        if let Some(hash) = xgmi {
+            super::xgmi::allocation(py, cfg, &tensor, base, hash)?;
+            tensor.call_method0("zero_")?;
+        }
+        let arena = Self {
             tensor: tensor.unbind(),
             base,
             bytes: cfg.size,
             kind,
             device: cfg.device,
-        })
+        };
+        if xgmi.is_some() {
+            arena.sync(py)?;
+        }
+        Ok(arena)
     }
 
     pub fn sync(&self, py: Python<'_>) -> PyResult<()> {

@@ -22,6 +22,48 @@ const STEP: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(6);
 static STOP: AtomicBool = AtomicBool::new(false);
 static LIFETIME: OnceLock<Arc<Authority>> = OnceLock::new();
+static MEMBERS: OnceLock<[u32; 3]> = OnceLock::new();
+static OPENED: AtomicBool = AtomicBool::new(false);
+static EXPOSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn live() -> bool {
+    LIFETIME.get().is_some_and(|g| {
+        g.owner == std::process::id() && g.phase.load(Acquire) == ACTIVE && !STOP.load(Acquire)
+    })
+}
+
+pub(crate) fn open(stage: u32, scope: &str) -> PyResult<()> {
+    if !live()
+        || !LIFETIME
+            .get()
+            .is_some_and(|g| g.stage == stage && g.scope == scope)
+        || OPENED.swap(true, AcqRel)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn member(stage: u32) -> PyResult<u32> {
+    MEMBERS
+        .get()
+        .and_then(|pids| pids.get(stage as usize))
+        .copied()
+        .filter(|_| live())
+        .ok_or_else(invalid)
+}
+
+pub(crate) fn expose() -> bool {
+    if !live() {
+        return false;
+    }
+    EXPOSED.store(true, Release);
+    true
+}
+
+pub(crate) fn exposed() -> bool {
+    EXPOSED.load(Acquire)
+}
 
 struct Authority {
     owner: u32,
@@ -115,24 +157,50 @@ fn wait_importer(peer: &OwnedFd, channel: &mut UnixStream) {
 }
 
 impl Authority {
-    fn watch(&self, mut socket: UnixStream, parent: OwnedFd, downstream: Vec<OwnedFd>) -> ! {
+    fn grant(&self, socket: &mut UnixStream, seen: &[u32]) -> bool {
+        // G, then the supervisor's three verified pidfd identities, in
+        // stage order. A trailing byte detects oversized SEQPACKETs.
+        let mut data = [0u8; 14];
+        if socket.read(&mut data).ok() != Some(13) || data[0] != b'G' {
+            return false;
+        }
+        let members: [u32; 3] = std::array::from_fn(|index| {
+            let i = index * 4 + 1;
+            u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
+        });
+        members
+            .iter()
+            .enumerate()
+            .all(|(i, p)| *p > 1 && *p != seen[1] && !members[..i].contains(p))
+            && members[self.stage as usize] == self.owner
+            && members[self.stage as usize + 1..]
+                .iter()
+                .rev()
+                .eq(seen[2..].iter())
+            && MEMBERS.set(members).is_ok()
+    }
+
+    fn watch(
+        &self,
+        mut socket: UnixStream,
+        parent: OwnedFd,
+        downstream: Vec<OwnedFd>,
+        seen: &[u32],
+    ) -> ! {
         while !STOP.load(Acquire)
             && events(&parent) == 0
             && downstream.iter().all(|p| events(p) == 0)
         {
             let ready = events(&socket);
-            if ready != 0 {
-                let mut command = [0u8; 2];
-                if ready != libc::POLLIN
-                    || socket.read(&mut command).ok() != Some(1)
-                    || command[0] != b'G'
+            if ready != 0
+                && (ready != libc::POLLIN
+                    || !self.grant(&mut socket, seen)
                     || self
                         .phase
                         .compare_exchange(PREPARED, ACTIVE, AcqRel, Acquire)
-                        .is_err()
-                {
-                    break;
-                }
+                        .is_err())
+            {
+                break;
             }
             thread::sleep(STEP);
         }
@@ -275,6 +343,6 @@ pub(crate) fn _attest_xgmi(
     let watch = state.clone();
     thread::Builder::new()
         .name("omni-xgmi-guard".into())
-        .spawn(move || watch.watch(socket, parent_fd, downstream))?;
+        .spawn(move || watch.watch(socket, parent_fd, downstream, &seen))?;
     Ok(Guard(state))
 }

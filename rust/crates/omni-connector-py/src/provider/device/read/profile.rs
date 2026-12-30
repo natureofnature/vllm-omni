@@ -122,7 +122,7 @@ pub(super) fn sdk<'py>(py: Python<'py>, cfg: &Config) -> PyResult<Bound<'py, PyM
             // In the pinned SDK a leading '0' permits an XGMI-only
             // substitution when no RDMA interface is active.
             if std::env::var_os("MORI_DISABLE_AUTO_XGMI")
-                .is_some_and(|v| v.as_encoded_bytes().starts_with(b"0"))
+                .is_some_and(|v| cfg.xgmi_hip.is_some() || v.as_encoded_bytes().starts_with(b"0"))
             {
                 return Err(invalid());
             }
@@ -176,7 +176,14 @@ pub(super) fn sdk<'py>(py: Python<'py>, cfg: &Config) -> PyResult<Bound<'py, PyM
                 application,
             )?;
             mapped(py, maps.as_bytes(), &root.join("libmori_io.so"), io)?;
-            callable(&sdk, &["IOEngine", "IOEngineConfig", "RdmaBackendConfig"])?;
+            let backend = if cfg.xgmi_hip.is_some() {
+                callable(&library.getattr("IOEngine")?, &["CreateBackend"])?;
+                callable(&library.getattr("TransferStatus")?, &["WaitFor"])?;
+                "XgmiBackendConfig"
+            } else {
+                "RdmaBackendConfig"
+            };
+            callable(&sdk, &["IOEngine", "IOEngineConfig", backend])?;
             callable(
                 &sdk.getattr("IOEngine")?,
                 &[

@@ -28,6 +28,7 @@ pub(crate) struct Config {
     pub(super) device: usize,
     pub(super) binary: String,
     pub(super) mori_libraries: Option<[String; 2]>,
+    pub(in crate::provider) xgmi_hip: Option<String>,
     pub(super) version: String,
     scope: Option<String>,
     pub(super) source: u32,
@@ -93,6 +94,14 @@ impl Config {
         }
         let origin = host(extra, "host")?;
         let destination = host(extra, "receiver_host")?;
+        if extra.contains("backend_type")?
+            && field(extra, "backend_type")? == "xgmi"
+            && (origin != "127.0.0.1" || destination != "127.0.0.1")
+        {
+            return Err(PyValueError::new_err(
+                "XGMI requires local loopback contacts",
+            ));
+        }
         extra.del_item("receiver_host")?;
         match field(extra, "role")?.as_str() {
             "sender" => extra.set_item("zmq_port", port)?,
@@ -117,6 +126,7 @@ impl Config {
         extra: &Bound<'_, PyDict>,
         backend: Backend,
         ordered: bool,
+        xgmi: bool,
     ) -> PyResult<()> {
         for (name, _) in extra.iter() {
             let allowed = match name.extract::<&str>()? {
@@ -142,6 +152,7 @@ impl Config {
                 | "wakeup_scope"
                 | "sdk_sha256" => true,
                 "buffer_ttl_seconds" => !ordered,
+                "sdk_hip_sha256" | "xgmi_num_streams" | "xgmi_num_events" => xgmi,
                 "delivery_timeout_s"
                 | "max_send_retries"
                 | "rust_send_slots"
@@ -183,7 +194,11 @@ impl Config {
                 ))
             }
         };
-        Self::validate_options(extra, backend, ordered)?;
+        let xgmi = ordered
+            && backend == Backend::Mori
+            && extra.contains("backend_type")?
+            && field(extra, "backend_type")? == "xgmi";
+        Self::validate_options(extra, backend, ordered, xgmi)?;
         let local = host(extra, "host")?;
         let (origin, port) = if sender {
             if extra.contains("sender_host")? || extra.contains("sender_zmq_port")? {
@@ -215,6 +230,7 @@ impl Config {
         }
         let (protocol, kind) = match backend {
             Backend::Yuanrong => ("ascend", "npu"),
+            Backend::Mori if xgmi => ("xgmi", "cuda"),
             Backend::Mori => ("rdma", "cuda"),
         };
         let label = field(extra, "memory_pool_device")?;
@@ -249,6 +265,29 @@ impl Config {
             64 << 20,
             isize::MAX as usize - PAGE,
         )?;
+        let xgmi_hip = if xgmi {
+            let hip = field(extra, "sdk_hip_sha256")?;
+            if !cfg!(target_os = "linux")
+                || hip.len() != 64
+                || !hip.bytes().all(|b| b.is_ascii_hexdigit())
+                || label != "cuda:0"
+                || size <= 10 << 20
+                || !size.is_multiple_of(2 << 20)
+                || origin != "127.0.0.1"
+                || local != "127.0.0.1"
+                || number(extra, "xgmi_num_streams", 64, 64)? != 64
+                || number(extra, "xgmi_num_events", 64, 64)? != 64
+                || source > 1
+                || target != source + 1
+            {
+                return Err(PyValueError::new_err(
+                    "invalid supervised XGMI device profile",
+                ));
+            }
+            Some(hip)
+        } else {
+            None
+        };
         let (mori_libraries, version) = if backend == Backend::Mori {
             let libs = [
                 field(extra, "sdk_application_sha256")?,
@@ -261,7 +300,7 @@ impl Config {
                 || version == "unknown"
             {
                 return Err(PyValueError::new_err(
-                    "MoRI requires pinned RDMA libraries and version",
+                    "MoRI requires pinned libraries and version",
                 ));
             }
             (Some(libs), version)
@@ -302,6 +341,7 @@ impl Config {
             device,
             binary,
             mori_libraries,
+            xgmi_hip,
             version,
             // Ordered authentication binds the worker's authoritative
             // scope via the shared identity. Its per-edge spec omits it.
@@ -345,6 +385,7 @@ impl Config {
             || self.binary != other.binary
             || self.version != other.version
             || self.mori_libraries != other.mori_libraries
+            || self.xgmi_hip != other.xgmi_hip
             || self.key_env == other.key_env
             || (self.origin == other.origin && self.port == other.port)
         {

@@ -199,6 +199,12 @@ impl Sources {
     }
 
     pub fn respond(&self, frame: &[u8]) -> Vec<u8> {
+        self.respond_if(frame, || true)
+    }
+    /// Invoke the nonblocking exposure hook only at the authenticated
+    /// claim boundary and before publishing a registration. RELEASE
+    /// remains available during shutdown.
+    pub fn respond_if(&self, frame: &[u8], expose: impl FnOnce() -> bool) -> Vec<u8> {
         if self.ordered {
             if let Some(reply) = self.auth.respond_challenge(frame, |sender, receiver| {
                 let mut state = self.state();
@@ -210,10 +216,10 @@ impl Sources {
                 return reply;
             }
         }
-        self.auth.respond(frame, |body| self.handle(body))
+        self.auth.respond(frame, |body| self.handle(body, expose))
     }
 
-    fn handle(&self, body: &[u8]) -> io::Result<Vec<u8>> {
+    fn handle(&self, body: &[u8], expose: impl FnOnce() -> bool) -> io::Result<Vec<u8>> {
         let (&kind, input) = body.split_first().ok_or_else(packet::malformed)?;
         let mut state = self.state();
         if state.stopping && kind != packet::RELEASE {
@@ -269,7 +275,7 @@ impl Sources {
                     state.released += 1;
                     return Ok(vec![packet::ACK]);
                 }
-                if entry.expired(Instant::now()) {
+                if entry.expired(Instant::now()) || !expose() {
                     return Ok(vec![packet::REJECTED]);
                 }
                 let offset = entry.storage.offset();

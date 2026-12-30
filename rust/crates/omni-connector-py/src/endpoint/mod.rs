@@ -250,6 +250,7 @@ impl Endpoint {
                     &config.scope,
                     (config.send_slots, config.recv_slots),
                     links.cast::<PyDict>()?,
+                    (async_chunk, model_mode),
                 )?;
                 receiver.host_fault = Some(bindings.fault_signal());
                 (engine, Some(bindings))
@@ -608,6 +609,8 @@ impl Endpoint {
         }
         Ok(if state.fault.is_some() {
             "quarantined"
+        } else if self.providers.as_ref().is_some_and(Bindings::retained) {
+            "retained_until_exit"
         } else {
             "clean"
         })

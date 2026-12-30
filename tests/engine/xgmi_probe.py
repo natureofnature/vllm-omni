@@ -105,6 +105,11 @@ def _group(scenario, path, report):
     os.setsid()
     launch = _launcher()
     ctx = mp.get_context("spawn")
+    if scenario == "exposed":
+        from tests.distributed.omni_connectors.test_xgmi_device import _exposed_owner
+
+        _exposed_owner(path, report)
+        return
     if scenario.startswith("pre_h_"):
         _pre_hello(launch, ctx, scenario)
         report.send(("ok", scenario))
@@ -225,7 +230,7 @@ def _exercise(path, scenario):
     owner.start()
     write.close()
     try:
-        assert read.poll(45)
+        assert read.poll(120 if scenario == "exposed" else 45)
         result = read.recv()
         if result[0] == "kill":
             _, children, holder = result

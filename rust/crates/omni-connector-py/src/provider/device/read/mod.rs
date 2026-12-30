@@ -11,6 +11,7 @@ mod profile;
 mod release;
 mod request;
 mod sdk;
+mod xgmi;
 pub(crate) use config::Config;
 
 use super::buffer;
@@ -302,7 +303,13 @@ impl super::Registered for ReadEndpoint {
         metrics.set_item("guards_verified", srv.verified.load(Relaxed))?;
         metrics.set_item("pending_releases", srv.pending_releases.load(Relaxed))?;
         metrics.set_item("release_errors", srv.lost_release.load(Relaxed))?;
-        metrics.set_item("drained", self.drain(py, Duration::ZERO)?)?;
+        let retained = self.retained();
+        if let Some(hash) = &srv.cfg.xgmi_hip {
+            metrics.set_item("sdk_hip_sha256", hash)?;
+            metrics.set_item("retained_until_exit", retained)?;
+            metrics.set_item("retained_bytes", if retained { srv.cfg.size } else { 0 })?;
+        }
+        metrics.set_item("drained", !retained && self.drain(py, Duration::ZERO)?)?;
         Ok(())
     }
 }

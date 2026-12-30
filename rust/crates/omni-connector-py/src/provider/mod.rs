@@ -67,6 +67,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add("NATIVE_MOONCAKE_TRANSFER_API_VERSION", 1)?;
         module.add("NATIVE_DEVICE_READ_API_VERSION", 1)?;
         module.add("NATIVE_DEVICE_READ_ORDERED_API_VERSION", 1)?;
+        #[cfg(target_os = "linux")]
+        module.add("NATIVE_XGMI_ORDERED_API_VERSION", 1)?;
         module.add("NATIVE_MOONCAKE_ORDERED_API_VERSION", 1)?;
         module.add_class::<device::push::OwnedBuffer>()?;
     }

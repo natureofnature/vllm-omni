@@ -106,7 +106,12 @@ class XgmiLaunchGroup:
     def __init__(self, scope: str, timeout: float) -> None:
         import _omni_shm as native
 
-        if not (scope and timeout > 0 and callable(getattr(native, "_attest_xgmi", None))):
+        if not (
+            scope
+            and timeout > 0
+            and callable(getattr(native, "_attest_xgmi", None))
+            and getattr(native, "NATIVE_XGMI_ORDERED_API_VERSION", None) == 1
+        ):
             raise RuntimeError("a Linux XGMI supervision build and a fresh deployment scope are required")
         self.scope = scope
         self.owner = os.getpid()
@@ -213,8 +218,9 @@ class XgmiLaunchGroup:
     def _grant(self) -> None:
         with self._lock:
             if not self._stop.is_set():
+                grant = b"G" + b"".join(_pid(self._handles[i]).to_bytes(4, "little") for i in range(3))
                 for sock in self._sockets.values():
-                    sock.sendall(b"G")
+                    sock.sendall(grant)
 
     def _supervise(self) -> None:
         try:

@@ -377,7 +377,10 @@ impl Identity {
                     .get_item("receiver_host")?
                     .ok_or_else(|| PyValueError::new_err("missing ordered READ receiver"))?
                     .extract::<String>()?;
-                let id = digest((edge, "ordered-read-v1", cfg.settings(), receiver));
+                let id = match &cfg.xgmi_hip {
+                    Some(hash) => digest((edge, "ordered-xgmi-v1", cfg.settings(), receiver, hash)),
+                    None => digest((edge, "ordered-read-v1", cfg.settings(), receiver)),
+                };
                 (id.clone(), id)
             }
             #[cfg(feature = "control-zmq")]

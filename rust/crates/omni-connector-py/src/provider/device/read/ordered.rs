@@ -43,6 +43,7 @@ impl ReadEndpoint {
     pub fn ready(&self) -> bool {
         let srv = &self.host.service;
         !self.unavailable()
+            && (srv.cfg.xgmi_hip.is_none() || crate::xgmi::live())
             && (srv.sources.get().is_some_and(|s| s.authorized())
                 || srv.peer.get().is_some_and(|p| p.authorized()))
     }
@@ -52,6 +53,11 @@ impl ReadEndpoint {
         srv.sources
             .get()
             .map(|_| (srv.cfg.host.as_str(), srv.cfg.port, srv.epoch.as_str()))
+    }
+
+    pub fn retained(&self) -> bool {
+        let cfg = &self.host.service.cfg;
+        cfg.sender && cfg.xgmi_hip.is_some() && crate::xgmi::exposed()
     }
 
     pub fn authorize(&self, py: Python<'_>, host: &str, port: u16, epoch: &str) -> PyResult<()> {
@@ -114,7 +120,10 @@ impl ReadEndpoint {
             // A private staged frame becomes visible once. Ordered
             // sources retire only on withdrawal, shutdown or RELEASE.
             reservation
-                .publish(false, digest, None, || dispatch.permit.publishable())
+                .publish(false, digest, None, || {
+                    (self.host.service.cfg.xgmi_hip.is_none() || crate::xgmi::live())
+                        && dispatch.permit.publishable()
+                })
                 .map_err(|error| {
                     if error.kind() == io::ErrorKind::Interrupted {
                         Error::Expired

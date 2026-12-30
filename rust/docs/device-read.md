@@ -187,8 +187,9 @@ The sender binds the base port plus the source stage ID. Set distinct
 fixed contacts and a different credential for each leg. A middle rank
 checks that its two decoded keys differ before any device registration.
 The launcher must enforce this across nonadjacent legs as well. Each
-worker needs only the keys for its incident links. An ordered MoRI link
-uses the RDMA profile and exact pins described above.
+worker needs only the keys for its incident links. Ordered MoRI RDMA
+uses the exact pins described above. For the separate, Linux-only
+three-stage XGMI experiment, see [supervised XGMI](xgmi-supervision.md).
 
 Each direction has its own SDK owner, engine and registered pool.
 Startup opens the local links before peer authorization. The controller

@@ -831,8 +831,11 @@ class RustFullDataPlane:
         # Endpoint reports an earlier quarantine even after a successful
         # teardown. Surface that fault once, then permit idempotent close.
         # A new stop failure or a live pump above must remain retryable.
-        self._closed = status == "clean" or was_quarantined
-        if status != "clean":
+        # A supervised XGMI exporter joins its threads here. Its HIP arena
+        # remains registered until the guard proves importer process exit.
+        joined = status in ("clean", "retained_until_exit")
+        self._closed = joined or was_quarantined
+        if not joined:
             raise RuntimeError("rust_full shutdown did not complete cleanly")
 
     def close(self) -> None:
