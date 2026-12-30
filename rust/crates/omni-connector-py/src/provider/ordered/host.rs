@@ -11,7 +11,7 @@ use crate::codec::MAX_FRAME_BYTES;
 use crate::provider::device::{
     nixl,
     ordered::{Device, Dispatch},
-    push,
+    push, read,
 };
 use crate::provider::store::sdk::{Client, Config as StoreConfig};
 use omni_connector_runtime::transport::Error;
@@ -30,6 +30,11 @@ pub(super) enum Config {
     Nixl(nixl::Config, String),
     #[cfg(feature = "control-zmq")]
     Paired(Arc<push::Plan>, bool),
+    #[cfg(feature = "control-zmq")]
+    Read(
+        Box<read::Config>,
+        omni_connector_runtime::control::read::Credential,
+    ),
 }
 
 enum Session {
@@ -66,6 +71,11 @@ impl Session {
             Config::Paired(plan, sending) => {
                 let owner = plan.open(py)?;
                 Self::install(Device::Paired { owner, sending }, lane)
+            }
+            #[cfg(feature = "control-zmq")]
+            Config::Read(cfg, auth) => {
+                let owner = read::ReadEndpoint::open_ordered(py, *cfg, auth)?;
+                Self::install(Device::Read(owner), lane)
             }
         }
     }

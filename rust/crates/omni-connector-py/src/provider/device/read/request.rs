@@ -5,9 +5,10 @@
 //! and the final decode. A cancelled queue entry never starts a claim.
 use omni_connector_runtime::control::read::Offer;
 use omni_connector_runtime::kv::lease::{Grant, ReadLease, Waiter};
+use omni_connector_runtime::transport::ReceivePermit;
 use pyo3::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 pub(super) struct Output {
     pub value: Py<PyAny>,
     pub raw: bool,
@@ -31,13 +32,22 @@ struct State {
     result: Option<ReadResult>,
 }
 
+pub(super) enum Access {
+    Direct(Option<Arc<ReadLease>>),
+    Ordered {
+        permit: ReceivePermit,
+        expected: Option<usize>,
+        deadline: Duration,
+    },
+}
+
 pub(super) struct Read {
     pub key: String,
     pub wire: String,
     pub end: Instant,
     pub receipt: Option<Offer>,
     pub managed: bool,
-    lease: Option<Arc<ReadLease>>,
+    pub access: Access,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -65,7 +75,7 @@ impl Read {
         end: Instant,
         receipt: Option<Offer>,
         managed: bool,
-        lease: Option<Arc<ReadLease>>,
+        access: Access,
     ) -> Arc<Self> {
         Arc::new(Self {
             key: key.to_owned(),
@@ -73,7 +83,7 @@ impl Read {
             end,
             receipt,
             managed,
-            lease,
+            access,
             state: Mutex::default(),
             wake: Condvar::new(),
         })
@@ -91,10 +101,16 @@ impl Read {
         self.wake.notify_all();
     }
     pub fn observe(self: &Arc<Self>) -> bool {
-        self.lease.as_ref().is_none_or(|l| l.observe(self))
+        match &self.access {
+            Access::Direct(Some(lease)) => lease.observe(self),
+            _ => true,
+        }
     }
-    fn revoked(&self) -> bool {
-        self.lease.as_ref().is_some_and(|l| l.revoked())
+    pub fn revoked(&self) -> bool {
+        match &self.access {
+            Access::Direct(lease) => lease.as_ref().is_some_and(|l| l.revoked()),
+            Access::Ordered { permit, .. } => permit.withdrawn(),
+        }
     }
     fn live(&self, state: &State) -> bool {
         !state.cancelled && Instant::now() < self.end && !self.revoked()
@@ -103,39 +119,50 @@ impl Read {
         self.live(&self.lock())
     }
 
-    fn advance(&self, state: &mut State) -> bool {
-        if let Some(lease) = &self.lease {
+    pub fn claimed(&self) -> bool {
+        self.lock().claimed
+    }
+
+    fn advance(&self, state: &mut State, submit: bool) -> bool {
+        if !self.live(state) || state.claimed != submit || state.submitted {
+            return false;
+        }
+        let phase = if submit {
+            &mut state.submitted
+        } else {
+            &mut state.claimed
+        };
+        if let Access::Ordered { permit, .. } = &self.access {
+            return permit.begin_phase(phase);
+        }
+        if let Access::Direct(Some(lease)) = &self.access {
             let Some(grant) = lease.grant() else {
                 return false;
             };
             state.grant = Some(grant);
         }
+        *phase = true;
         true
     }
 
     pub fn begin_claim(&self) -> bool {
-        let mut state = self.lock();
-        if !self.live(&state) || state.claimed || !self.advance(&mut state) {
-            return false;
-        }
-        state.claimed = true;
-        true
+        self.advance(&mut self.lock(), false)
     }
 
     pub fn declined(&self) {
-        let grant = self.lock().grant.take();
+        let grant = {
+            let mut state = self.lock();
+            debug_assert!(!state.submitted);
+            state.claimed = false;
+            state.grant.take()
+        };
         if let Some(grant) = grant {
             grant.miss();
         }
     }
 
     pub fn submit(&self) -> bool {
-        let mut state = self.lock();
-        if !self.live(&state) || !state.claimed || state.submitted || !self.advance(&mut state) {
-            return false;
-        }
-        state.submitted = true;
-        true
+        self.advance(&mut self.lock(), true)
     }
 
     pub fn finish(&self, result: ReadResult) {
@@ -157,7 +184,7 @@ impl Read {
                 return s.result.take().expect("a terminal result is present");
             }
             if self.revoked() {
-                return Err(Failure::Terminal("native KV READ cancelled".into()));
+                return Err(Failure::Terminal("native device READ cancelled".into()));
             }
             if !self.live(&s) {
                 s.cancelled = true;

@@ -77,7 +77,15 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     match kind {
         Kind::Shm => false,
         #[cfg(feature = "control-zmq")]
-        Kind::Read(_) => false,
+        Kind::Read(_) => matches!(
+            key,
+            "zmq_port"
+                | "memory_pool_size"
+                | "max_pending_transfers"
+                | "transfer_timeout_ms"
+                | "control_timeout_ms"
+                | "shutdown_grace_ms"
+        ),
         #[cfg(feature = "control-zmq")]
         Kind::Push(_) => matches!(
             key,
@@ -109,6 +117,10 @@ pub(super) fn claim(
     extra: &Bound<'_, PyDict>,
     sending: bool,
 ) -> PyResult<Spec> {
+    #[cfg(feature = "control-zmq")]
+    if crate::provider::is_device_read(name) {
+        return crate::provider::spec::ordered_read(source, target, name, extra, sending);
+    }
     #[cfg(feature = "control-zmq")]
     let normalized;
     #[cfg(feature = "control-zmq")]
@@ -182,7 +194,12 @@ pub(in crate::provider) fn validate_runtime_edge<'py>(
         };
         let merged = primary.copy()?;
         if let (Some(a), Some(b), Some(left), Some(right)) = (&tx, &rx, sender, receiver) {
-            if a.kind != b.kind
+            let identical = match (&a.kind, &b.kind) {
+                #[cfg(feature = "control-zmq")]
+                (Kind::Read(sender), Kind::Read(receiver)) => sender.same_edge(receiver),
+                (a, b) => a == b,
+            };
+            if !identical
                 || a.atomic != b.atomic
                 || a.wakeups != b.wakeups
                 || a.scope
@@ -354,10 +371,14 @@ impl Identity {
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
             #[cfg(feature = "control-zmq")]
-            Kind::Read(_) => {
-                return Err(PyValueError::new_err(
-                    "device READ currently supports direct endpoints only",
-                ))
+            Kind::Read(cfg) => {
+                credentials = true;
+                let receiver = extra
+                    .get_item("receiver_host")?
+                    .ok_or_else(|| PyValueError::new_err("missing ordered READ receiver"))?
+                    .extract::<String>()?;
+                let id = digest((edge, "ordered-read-v1", cfg.settings(), receiver));
+                (id.clone(), id)
             }
             #[cfg(feature = "control-zmq")]
             Kind::Push(cfg) => {

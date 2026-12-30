@@ -260,6 +260,9 @@ fn parse_routes(local: u32, scope: &str, specs: &Bound<'_, PyDict>) -> PyResult<
         if let (Kind::Nixl(a), Kind::Nixl(b)) = (&left.kind, &right.kind) {
             a.check_disjoint(b)?;
         }
+        if let (Kind::Read(a), Kind::Read(b)) = (&left.kind, &right.kind) {
+            a.pairing(b)?;
+        }
     }
     Ok(Routes {
         specs: routes,
@@ -383,6 +386,8 @@ impl Bindings {
         let mut shm: Option<(bool, bool, Arc<dyn Transport>)> = None;
         let mut links = Links::shared(Arc::new(Absent));
         let parsed = parse_routes(local, scope, specs)?;
+        #[cfg(feature = "control-zmq")]
+        let mut previous_key = None;
         for (mut link, spec) in parsed.specs {
             let direction = link.direction;
             let sending = direction == "outbound";
@@ -408,10 +413,17 @@ impl Bindings {
             };
             let adapter: Arc<dyn Transport> = match spec.kind {
                 #[cfg(feature = "control-zmq")]
-                Kind::Read(_) => {
-                    return Err(PyValueError::new_err(
-                        "device READ currently supports direct endpoints only",
-                    ))
+                Kind::Read(config) => {
+                    let key = config.key()?;
+                    if previous_key.as_ref() == Some(&key) {
+                        return Err(PyValueError::new_err(
+                            "ordered READ requires distinct per-edge credentials",
+                        ));
+                    }
+                    let auth =
+                        key.bind(&[b"omni.ordered.read.v1", link.identity.shared.as_bytes()]);
+                    previous_key = Some(key);
+                    sdk(host::Config::Read(config, auth))
                 }
                 #[cfg(feature = "control-zmq")]
                 Kind::Push(_) => sdk(host::Config::Paired(

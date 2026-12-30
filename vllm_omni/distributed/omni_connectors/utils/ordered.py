@@ -11,7 +11,8 @@ from .config import OmniTransferConfig
 SHM = "SharedMemoryConnector"
 STORES = frozenset({"MooncakeStoreConnector", "YuanrongConnector"})
 PAIRED = frozenset({"MooncakeTransferEngineConnector"})
-SDK_PROVIDERS = STORES | PAIRED | {"NixlConnector"}
+READ = frozenset({"MoriTransferEngineConnector", "YuanrongTransferEngineConnector"})
+SDK_PROVIDERS = STORES | PAIRED | READ | {"NixlConnector"}
 
 
 def project_stage_links(transfer: OmniTransferConfig | None, stage: int) -> dict[str, Any] | None:
@@ -76,6 +77,9 @@ def describe_links(native: Any, route: Any, stage: int, extra: dict[str, Any]) -
     if any(isinstance(link, dict) and link.get("name") in PAIRED for link in links.values()):
         if getattr(native, "NATIVE_MOONCAKE_ORDERED_API_VERSION", None) != 1:
             raise ValueError("paired transfer requires control-zmq and native ordered API version 1")
+    if any(isinstance(link, dict) and link.get("name") in READ for link in links.values()):
+        if getattr(native, "NATIVE_DEVICE_READ_ORDERED_API_VERSION", None) != 1:
+            raise ValueError("device READ requires control-zmq and native ordered API version 1")
     resolved = native.describe_runtime_links(stage, extra["wakeup_scope"], links)
     for side, binding in resolved.items():
         if (binding["source"], binding["target"]) != expected[side]:
@@ -121,7 +125,7 @@ async def authorize_ordered_peers(pools: list[Any], providers: list[dict[str, An
     grants = []
     for source, links in enumerate(providers):
         sender = links.get("outbound")
-        if not sender or (sender["name"] != "NixlConnector" and sender["name"] not in PAIRED):
+        if not sender or sender["name"] not in PAIRED | READ | {"NixlConnector"}:
             continue
         bound = sender.get("bound")
         target = sender["target"]

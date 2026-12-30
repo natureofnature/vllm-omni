@@ -381,18 +381,30 @@ def test_incompatible_middle_pair_rejected_before_open(native, sdk, fault):
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_real_three_stage_policy_from_named_runtime_declarations(sdk, monkeypatch, streaming):
+    from tests.worker import test_rust_full as worker
+
+    reports = _exercise_workers(worker, monkeypatch, streaming, _edges())
+    assert len(sdk.engines) == 3
+    for i in range(2):
+        tx = reports[i]["providers"]["outbound"]
+        rx = reports[i + 1]["providers"]["inbound"]
+        assert tx["name"] == rx["name"] == mc.NAME
+        assert tx["shared_sha256"] == rx["shared_sha256"]
+        assert tx["transfer"]["writes"] == rx["transfer"]["guards_verified"] > 0
+
+
+def _exercise_workers(worker, monkeypatch, streaming, edges):
     import uuid
 
-    from tests.worker import test_rust_full as worker
     from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
     monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "rust_full")
     monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "0")
     declarations = {}
-    for name, spec in zip(("first", "second"), _edges()):
+    for name, spec in zip(("first", "second"), edges):
         options = {**spec["extra"], "codec_chunk_frames": 1, "memory_pool_size": 1 << 20, "max_pending_transfers": 8}
-        declarations[name] = {"name": mc.NAME, "extra": options}
+        declarations[name] = {"name": spec["name"], "extra": options}
     raw = {
         "connectors": declarations,
         "stages": [
@@ -415,14 +427,7 @@ def test_real_three_stage_policy_from_named_runtime_declarations(sdk, monkeypatc
         config.model_config.stage_connector_config = spec
         models.append(config)
 
-    reports = worker._exercise_three_stages(models, streaming, authorize=_authorize)
-    assert len(sdk.engines) == 3
-    for i in range(2):
-        tx = reports[i]["providers"]["outbound"]
-        rx = reports[i + 1]["providers"]["inbound"]
-        assert tx["name"] == rx["name"] == mc.NAME
-        assert tx["shared_sha256"] == rx["shared_sha256"]
-        assert tx["transfer"]["writes"] == rx["transfer"]["guards_verified"] > 0
+    return worker._exercise_three_stages(models, streaming, authorize=_authorize)
 
 
 def test_closing_sender_retains_status_through_active_write(setup, sdk, native):

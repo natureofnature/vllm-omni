@@ -104,15 +104,22 @@ pub(super) fn source<'py>(
         if bytes.is_empty() {
             return Ok(None);
         }
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("dtype", torch.getattr("uint8")?)?;
-        torch.call_method("frombuffer", (PyByteArray::new(py, bytes),), Some(&kwargs))?
+        from_bytes(py, &torch, bytes)?
     };
     let size = value.getattr("nbytes")?.extract::<usize>()?;
     if size == 0 {
         return Ok(None);
     }
     Ok(Some((value, size, raw)))
+}
+pub(super) fn from_bytes<'py>(
+    py: Python<'py>,
+    torch: &Bound<'py, PyModule>,
+    bytes: &[u8],
+) -> PyResult<Bound<'py, PyAny>> {
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("dtype", torch.getattr("uint8")?)?;
+    torch.call_method("frombuffer", (PyByteArray::new(py, bytes),), Some(&kwargs))
 }
 pub(super) fn view<'py>(
     py: Python<'py>,

@@ -1,11 +1,11 @@
 # Experimental one-way accelerator reads
 
 **Contract-tested with CPU doubles. Hardware unverified.** This profile
-covers direct and cache-only `YuanrongTransferEngineConnector` and
+covers direct, cache-only and ordered worker `YuanrongTransferEngineConnector` and
 `MoriTransferEngineConnector` pairs. It requires a supervised rank on
 each end, a preconfigured trusted network and a pinned accelerator
 stack. The regular Python backend is unchanged. Diffusion payload
-handoffs and ordered worker routes currently refuse these profiles.
+handoffs refuse these profiles.
 
 Build the [registered-memory extension](registered-memory.md) with
 `--features control-zmq` and verify `NATIVE_DEVICE_READ_API_VERSION == 1`.
@@ -154,6 +154,77 @@ An individual poll timing out does not revoke sibling attempts.
 Run `pytest tests/distributed/omni_connectors/test_read_kv.py` for the
 CPU doubles. No shipped model configuration enables the profile.
 
+## Ordered worker links
+
+Use `VLLM_OMNI_CONNECTOR_BACKEND=rust_full` with one worker rank and
+replica zero per stage. Verify `NATIVE_DEVICE_READ_ORDERED_API_VERSION == 1`.
+For each edge, both stages reference the same named connector. For
+example, this Yuanrong declaration uses an explicit device index in
+each rank's visible devices.
+
+```python
+connectors = {
+    "first": {
+        "name": "YuanrongTransferEngineConnector",
+        "extra": {
+            "implementation": "rust",
+            "experimental_read": True,
+            "role": "auto",
+            "host": sender_ip,
+            "receiver_host": receiver_ip,
+            "zmq_port": 52001,
+            "control_key_env": "VLLM_OMNI_READ_KEY_FIRST",
+            "protocol": "ascend",
+            "memory_pool_device": "npu:0",
+            "memory_pool_size": 64 << 20,
+            "max_pending_transfers": 8,
+        },
+    }
+}
+```
+
+The sender binds the base port plus the source stage ID. Set distinct
+fixed contacts and a different credential for each leg. A middle rank
+checks that its two decoded keys differ before any device registration.
+The launcher must enforce this across nonadjacent legs as well. Each
+worker needs only the keys for its incident links. An ordered MoRI link
+uses the RDMA profile and exact pins described above.
+
+Each direction has its own SDK owner, engine and registered pool.
+Startup opens the local links before peer authorization. The controller
+checks both edge reports and the bound sender. A separate authenticated
+challenge pins both endpoint incarnations to the deployment, stages and
+SDK settings. Preparation proves peer identity and liveness only. If a
+second engine fails to open, the worker retires the first.
+
+Publication uses the normal ordered ticket and sequence number. It
+becomes visible when the sender commits a staged frame. The receiver
+reserves its destination and release capacity before CLAIM. It checks
+the live receive permit again at SDK submission. Cancellation between
+the checks releases the exact claim without posting a read. Ambiguous
+completion holds the buffers and fails the lane. Verified bytes leave
+registered storage before the worker decodes them. RELEASE progresses
+independently of outbound capacity and scheduler readiness. Exhausting
+the release retry window fails the ordered lane.
+
+An unclaimed attempt that reaches its own transfer timeout leaves the
+receive credit live until its original deadline or cancellation. One
+read-only discovery may finish after the local attempt, with its slot
+held until it returns. Its control timeout is capped by the credit
+deadline. Only a full discovery timeout or a definite peer error
+establishes loss of the source. There is no receiver heartbeat at the
+sender. If a receiver dies holding a claim, the supervisor must retire
+the group. A timeout alone never releases that registration.
+
+Ordered publications have no TTL. They retire on withdrawal, shutdown
+or the matching RELEASE. A live claim outlasts withdrawal. Do not set
+`buffer_ttl_seconds` on an ordered route. The CPU checks in
+`tests/distributed/omni_connectors/test_ordered_read.py` cover full and
+streaming policies, stalls, cancellation, restart, failed opens and
+lost release. Two real engines on one device and the effect of a
+blocking SDK call on other Python threads remain unverified. Use a
+supervisor with a deadline outside the process.
+
 ## Read and release
 
 Publish with `endpoint.put(0, 1, key, value)`. The return tuple contains a
@@ -173,7 +244,7 @@ Each response also covers a digest of the exact nonce-bearing request.
 Only the authenticated claim unlocks the bounded source descriptor. An
 accepted claim pins its generation until the holder releases it. The
 default 300-second `buffer_ttl_seconds` applies only to unclaimed
-publications. A receiver checks lengths, offsets, guards, digest and
+direct and cache publications. A receiver checks lengths, offsets, guards, digest and
 the completion of its single SDK operation. A late result cannot be
 published to a cancelled caller. A queued read that expires before
 dispatch gives up its queue slot. Only a verified release or confirmed

@@ -12,7 +12,7 @@ use super::{
 };
 use omni_connector_runtime::control::{
     identifier,
-    read::{Peer, Sources},
+    read::{Credential, Peer, Sources},
     transfer::{Arena, Lease},
     Channel, Listener,
 };
@@ -52,6 +52,8 @@ pub(super) struct Service {
     pub epoch: String,
     pub pool: Arc<Arena>,
     pub sources: OnceLock<Arc<Sources>>,
+    pub peer: OnceLock<Peer>,
+    pub ordered: bool,
     pub memory: OnceLock<Weak<Memory>>,
     queue: Mutex<Queue>,
     wake: Condvar,
@@ -202,12 +204,44 @@ impl Service {
             return Ok(None);
         }
         let control = || op.end.min(Instant::now() + self.cfg.control);
-        let offer = match py.detach(|| peer.discover(&op.wire, control())) {
+        // Only the read-only discovery probe may outlive a *local*
+        // attempt. Its single owner holds the entry through completion.
+        // Never extend the runtime credit or the deadline for CLAIM.
+        let (discovery_end, full_budget) = match &op.access {
+            super::request::Access::Ordered { deadline, .. } => {
+                let now = Instant::now();
+                let remaining = deadline
+                    .saturating_sub(omni_connector_runtime::transport::monotonic().map_err(fail)?);
+                (
+                    now + remaining.min(self.cfg.control),
+                    remaining >= self.cfg.control,
+                )
+            }
+            _ => (control(), false),
+        };
+        let offer = match py.detach(|| peer.discover(&op.wire, discovery_end)) {
             Ok(Some(offer)) => offer,
             Ok(None) => return Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) if !full_budget && e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) if self.ordered => {
+                // A truncated request budget cannot establish peer loss.
+                // A full control timeout or invalid proof ends the lane.
+                self.stopping.store(true, Release);
+                return Err(fail(e));
+            }
             Err(e) => return Err(fail(e)),
         };
+        if !op.active() {
+            return Ok(None);
+        }
+        if let super::request::Access::Ordered { expected, .. } = &op.access {
+            if offer.raw
+                || offer.size > crate::codec::MAX_FRAME_BYTES
+                || expected.is_some_and(|n| n != offer.size)
+            {
+                return Err(fail("invalid ordered READ frame envelope"));
+            }
+        }
         if op.receipt.as_ref().is_some_and(|v| *v != offer) {
             return Err(fail("READ receipt does not match the live generation"));
         }
@@ -311,6 +345,10 @@ impl Service {
             }
             if let Some(remote) = peer {
                 py.detach(|| releases.progress(self, remote));
+                if self.ordered && self.lost_release.load(Acquire) != 0 {
+                    self.stop();
+                    break;
+                }
                 if releases.full(self) {
                     py.detach(|| std::thread::sleep(Duration::from_millis(5)));
                     continue;
@@ -340,6 +378,7 @@ impl Service {
 #[pyclass(frozen)]
 struct Worker {
     service: Arc<Service>,
+    auth: Credential,
     main: Py<PyAny>,
     ready: mpsc::SyncSender<PyResult<()>>,
 }
@@ -348,14 +387,15 @@ impl Worker {
     fn start(&self, py: Python<'_>) -> PyResult<()> {
         let srv = &self.service;
         let cfg = &srv.cfg;
-        let credential = cfg.auth()?;
+        let credential = self.auth.clone();
         let (mut engine, registration) = Engine::open(py, cfg, &srv.epoch)?;
-        let (mut listener, peer) = if cfg.sender {
-            let source = Sources::new(
+        let mut listener = if cfg.sender {
+            let source = Sources::with_binding(
                 credential,
                 srv.epoch.clone(),
                 registration,
                 srv.pool.clone(),
+                srv.ordered,
             )?;
             let channel = Channel::default();
             let control = source.clone();
@@ -370,12 +410,12 @@ impl Worker {
                 }
             };
             let _ = srv.sources.set(source);
-            (Some(port), None)
+            Some(port)
         } else {
-            (
-                None,
-                Some(Peer::new(credential, cfg.origin.clone(), cfg.port)?),
-            )
+            let remote =
+                Peer::with_receiver(credential, cfg.origin.clone(), cfg.port, srv.epoch.clone())?;
+            let _ = srv.peer.set(remote);
+            None
         };
         let _ = srv.memory.set(Arc::downgrade(engine.memory()));
         if self.ready.try_send(Ok(())).is_err() {
@@ -386,7 +426,7 @@ impl Worker {
             self.main.bind(py),
             &mut engine,
             listener.as_ref(),
-            peer.as_ref(),
+            srv.peer.get(),
         );
         srv.stop();
         // Allow already-authorized readers to acknowledge quiescence.
@@ -431,12 +471,19 @@ pub(super) struct Host {
 }
 
 impl Host {
-    pub fn start(py: Python<'_>, cfg: Config) -> PyResult<Self> {
+    pub fn start(py: Python<'_>, cfg: Config, credential: Option<Credential>) -> PyResult<Self> {
+        let ordered = credential.is_some();
+        let auth = match credential {
+            Some(value) => value,
+            None => cfg.auth()?,
+        };
         let service = Arc::new(Service {
             epoch: identifier()?,
             pool: Arena::new(cfg.size, cfg.slots)?,
             cfg,
             sources: OnceLock::new(),
+            peer: OnceLock::new(),
+            ordered,
             memory: OnceLock::new(),
             queue: Mutex::default(),
             wake: Condvar::new(),
@@ -455,6 +502,7 @@ impl Host {
             py,
             Worker {
                 service: service.clone(),
+                auth,
                 main: threading.call_method0("main_thread")?.unbind(),
                 ready: tx,
             },

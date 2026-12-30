@@ -6,6 +6,7 @@
 mod config;
 mod host;
 mod memory;
+mod ordered;
 mod profile;
 mod release;
 mod request;
@@ -41,7 +42,7 @@ pub(crate) struct ReadEndpoint {
 impl ReadEndpoint {
     pub fn open(py: Python<'_>, cfg: Config) -> PyResult<Arc<Self>> {
         Ok(Arc::new(Self {
-            host: Host::start(py, cfg)?,
+            host: Host::start(py, cfg, None)?,
         }))
     }
     fn check(&self, wire: &str) -> PyResult<&Config> {
@@ -57,6 +58,32 @@ impl ReadEndpoint {
             ));
         }
         Ok(cfg)
+    }
+
+    fn stage(
+        &self,
+        py: Python<'_>,
+        reserved: &omni_connector_runtime::control::read::Reservation,
+        bytes: Bound<'_, PyAny>,
+    ) -> PyResult<[u8; 32]> {
+        let srv = &self.host.service;
+        let memory = srv
+            .memory
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| PyRuntimeError::new_err("READ registration retired"))?;
+
+        match memory.stage(py, reserved.lease(), &bytes) {
+            Ok(v) => Ok(v),
+            Err(error) => {
+                // Staging may have enqueued device work before raising.
+                if memory.sync(py).is_err() {
+                    std::mem::forget(bytes.unbind());
+                }
+                srv.poison();
+                Err(error)
+            }
+        }
     }
 
     fn receipt<'py>(&self, py: Python<'py>, offer: &Offer) -> PyResult<Bound<'py, PyDict>> {
@@ -152,23 +179,7 @@ impl super::Registered for ReadEndpoint {
             Err(error) => return Err(error.into()),
         };
         let bytes = buffer::view(py, &value, size)?;
-        let memory = srv
-            .memory
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| PyRuntimeError::new_err("READ registration retired"))?;
-
-        let digest = match memory.stage(py, reserved.lease(), &bytes) {
-            Ok(v) => v,
-            Err(error) => {
-                // Staging may have enqueued device work before raising.
-                if memory.sync(py).is_err() {
-                    std::mem::forget(bytes.unbind());
-                }
-                srv.poison();
-                return Err(error);
-            }
-        };
+        let digest = self.stage(py, &reserved, bytes)?;
         let published = reserved.publish(raw, digest, Some(Instant::now() + cfg.ttl), || {
             !srv.stopping.load(Acquire)
         })?;
@@ -202,7 +213,7 @@ impl super::Registered for ReadEndpoint {
             start + wait,
             receipt,
             options.managed,
-            options.lease.cloned(),
+            request::Access::Direct(options.lease.cloned()),
         ))?;
         let reply = py.detach(|| caller.op.wait());
         let output = match reply {

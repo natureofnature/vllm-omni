@@ -5,7 +5,7 @@
 //! prepares an immutable frame before taking its single publication grant.
 
 use super::Registered;
-use super::{nixl, push};
+use super::{nixl, push, read};
 use omni_connector_runtime::control::transfer::Publication;
 use omni_connector_runtime::transport::{Error, ReceivePermit, SendPermit};
 use pyo3::prelude::*;
@@ -20,12 +20,14 @@ pub(in crate::provider) struct Dispatch {
 
 pub(in crate::provider) enum Frame {
     Nixl(nixl::Frame),
+    Read(omni_connector_runtime::control::read::Reservation),
     Paired(Publication),
 }
 
 #[derive(Clone)]
 pub(in crate::provider) enum Device {
     Nixl(Arc<nixl::Nixl>),
+    Read(Arc<read::ReadEndpoint>),
     Paired {
         owner: Arc<push::Push>,
         sending: bool,
@@ -40,6 +42,7 @@ impl Device {
     pub fn ready(&self) -> bool {
         match self {
             Self::Nixl(owner) => owner.ready(),
+            Self::Read(owner) => owner.ready(),
             Self::Paired { owner, sending } => owner.ready(*sending),
         }
     }
@@ -47,6 +50,7 @@ impl Device {
     pub fn unavailable(&self) -> bool {
         match self {
             Self::Nixl(owner) => owner.unavailable(),
+            Self::Read(owner) => owner.unavailable(),
             Self::Paired { owner, .. } => owner.unavailable(),
         }
     }
@@ -54,6 +58,7 @@ impl Device {
     pub fn bound(&self) -> Option<(&str, u16, &str)> {
         match self {
             Self::Nixl(owner) => owner.bound(),
+            Self::Read(owner) => owner.bound(),
             Self::Paired { owner, .. } => Some(owner.bound()),
         }
     }
@@ -63,17 +68,19 @@ impl Device {
         py: Python<'_>,
         report: &Bound<'_, pyo3::types::PyDict>,
     ) -> PyResult<()> {
-        if let Self::Paired { owner, .. } = self {
-            let details = pyo3::types::PyDict::new(py);
-            owner.health(py, &details)?;
-            report.set_item("transfer", details)?;
+        let details = pyo3::types::PyDict::new(py);
+        match self {
+            Self::Paired { owner, .. } => owner.health(py, &details)?,
+            Self::Read(owner) => owner.health(py, &details)?,
+            Self::Nixl(_) => return Ok(()),
         }
-        Ok(())
+        report.set_item("transfer", details)
     }
 
     pub fn authorize(&self, py: Python<'_>, host: String, port: u16, epoch: &str) -> PyResult<()> {
         match self {
             Self::Nixl(owner) => owner.authorize(py, host, port, epoch),
+            Self::Read(owner) => owner.authorize(py, &host, port, epoch),
             Self::Paired { owner, sending } => owner.authorize(py, *sending, &host, port, epoch),
         }
     }
@@ -89,6 +96,9 @@ impl Device {
             Self::Nixl(owner) => owner
                 .reserve_frame(key, size, stream, generation)
                 .map(Frame::Nixl),
+            Self::Read(owner) => owner
+                .reserve_frame(key, size, stream, generation)
+                .map(Frame::Read),
             Self::Paired {
                 owner,
                 sending: true,
@@ -114,6 +124,9 @@ impl Device {
             (Self::Nixl(owner), Frame::Nixl(reserved)) => {
                 owner.send_frame(py, key, bytes, reserved, deadline, dispatch)
             }
+            (Self::Read(owner), Frame::Read(reserved)) => {
+                owner.send_frame(py, bytes, reserved, deadline, dispatch)
+            }
             (
                 Self::Paired {
                     owner,
@@ -137,6 +150,7 @@ impl Device {
     ) -> Result<Vec<u8>, Error> {
         match self {
             Self::Nixl(owner) => owner.receive_frame(py, key, expected, deadline, permit),
+            Self::Read(owner) => owner.receive_frame(py, key, expected, deadline, permit),
             Self::Paired {
                 owner,
                 sending: false,
@@ -150,6 +164,7 @@ impl Device {
     pub fn retire_stream(&self, stream: &str, generation: u64) -> usize {
         match self {
             Self::Nixl(owner) => owner.retire_stream(stream, generation),
+            Self::Read(owner) => owner.retire_stream(stream, generation),
             Self::Paired {
                 owner,
                 sending: true,
@@ -161,6 +176,7 @@ impl Device {
     pub fn stop(&self) {
         match self {
             Self::Nixl(owner) => owner.stop(),
+            Self::Read(owner) => owner.stop(),
             Self::Paired { owner, .. } => owner.stop(),
         }
     }
@@ -168,6 +184,7 @@ impl Device {
     pub fn drain(&self, py: Python<'_>, budget: Duration) -> PyResult<bool> {
         match self {
             Self::Nixl(owner) => owner.drain(py, budget),
+            Self::Read(owner) => owner.drain(py, budget),
             Self::Paired { owner, .. } => owner.drain(py, budget),
         }
     }

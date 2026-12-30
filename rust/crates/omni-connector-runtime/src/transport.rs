@@ -70,19 +70,36 @@ impl ReceivePermit {
     }
 
     pub fn withdrawn(&self) -> bool {
+        !self.active(None)
+    }
+
+    /// Mark claim or submission under the same lock as withdrawal.
+    /// No provider logic runs under this lock.
+    pub fn begin_phase(&self, begun: &mut bool) -> bool {
+        !*begun && self.active(Some(begun))
+    }
+
+    fn active(&self, begun: Option<&mut bool>) -> bool {
         let (owner, op) = match &self.0 {
-            Authority::Cache(grant) => return grant.revoked(),
+            Authority::Cache(grant) => return begun.is_none() && !grant.revoked(),
             Authority::Runtime { owner, op } => (owner, *op),
         };
         let Some(owner) = owner.upgrade() else {
-            return true;
+            return false;
         };
         let state = owner.lock();
-        state.stopped
+        if state.stopped
             || state.closing
             || !state.receives.iter().any(|r| {
                 r.req.op == op && r.running && r.outcome.is_none() && now() < r.req.deadline
             })
+        {
+            return false;
+        }
+        if let Some(slot) = begun {
+            *slot = true;
+        }
+        true
     }
 }
 

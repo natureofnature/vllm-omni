@@ -21,6 +21,7 @@ struct Entry {
     storage: Arc<Lease>,
     offer: Option<Offer>,
     claim: Option<Claim>,
+    retiring: bool,
     expires: Option<Instant>,
 }
 
@@ -54,6 +55,7 @@ pub struct Sources {
     registration: Registration,
     arena: Arc<Arena>,
     state: Mutex<State>,
+    ordered: bool,
 }
 
 impl Sources {
@@ -62,6 +64,16 @@ impl Sources {
         incarnation: String,
         registration: Registration,
         arena: Arc<Arena>,
+    ) -> io::Result<Arc<Self>> {
+        Self::with_binding(auth, incarnation, registration, arena, false)
+    }
+
+    pub fn with_binding(
+        auth: Credential,
+        incarnation: String,
+        registration: Registration,
+        arena: Arc<Arena>,
+        ordered: bool,
     ) -> io::Result<Arc<Self>> {
         registration.validate()?;
         if registration.capacity != arena.capacity()
@@ -76,11 +88,16 @@ impl Sources {
             registration,
             arena,
             state: Mutex::default(),
+            ordered,
         }))
     }
 
     pub fn incarnation(&self) -> &str {
         &self.incarnation
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.state().peer.is_some()
     }
     pub fn stats(&self) -> Activity {
         let state = self.state();
@@ -122,6 +139,8 @@ impl Sources {
         if let Some(entry) = state.entries.get(key) {
             if entry.expired(Instant::now()) {
                 state.entries.remove(key);
+            } else if entry.retiring {
+                return Err(io::ErrorKind::WouldBlock.into());
             } else {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
@@ -133,6 +152,7 @@ impl Sources {
             storage: storage.clone(),
             offer: None,
             claim: None,
+            retiring: false,
             expires: None,
         };
         state.entries.insert(key.to_owned(), entry);
@@ -148,9 +168,15 @@ impl Sources {
     fn retire(&self, select: impl Fn(&str, &Entry) -> bool) -> usize {
         let mut state = self.state();
         let before = state.entries.len();
-        state
-            .entries
-            .retain(|key, e| e.claim.is_some() || !select(key, e));
+        state.entries.retain(|key, entry| {
+            if !select(key, entry) {
+                return true;
+            }
+            // Withdrawal shares the CLAIM lock. An existing claim
+            // exclusively retains the exact allocation until RELEASE.
+            entry.retiring = true;
+            entry.claim.is_some()
+        });
         before - state.entries.len()
     }
     pub fn cleanup(&self, key: &str, prefix: bool) -> usize {
@@ -173,6 +199,17 @@ impl Sources {
     }
 
     pub fn respond(&self, frame: &[u8]) -> Vec<u8> {
+        if self.ordered {
+            if let Some(reply) = self.auth.respond_challenge(frame, |sender, receiver| {
+                let mut state = self.state();
+                !state.stopping
+                    && sender == self.incarnation
+                    && sender != receiver
+                    && state.peer.get_or_insert_with(|| receiver.to_owned()) == receiver
+            }) {
+                return reply;
+            }
+        }
         self.auth.respond(frame, |body| self.handle(body))
     }
 
@@ -181,6 +218,9 @@ impl Sources {
         let mut state = self.state();
         if state.stopping && kind != packet::RELEASE {
             return Ok(vec![packet::CLOSED]);
+        }
+        if self.ordered && state.peer.is_none() {
+            return Ok(vec![packet::REJECTED]);
         }
         match kind {
             packet::HELLO if input.is_empty() => packet::hello(&self.incarnation),

@@ -64,9 +64,9 @@ impl Spec {
             "MooncakeStoreConnector" => Kind::Store(store::Config::mooncake(extra)?),
             "YuanrongConnector" => Kind::Store(store::Config::yuanrong(extra)?),
             #[cfg(feature = "control-zmq")]
-            "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector" => {
-                Kind::Read(Box::new(super::device::read::Config::parse(name, extra)?))
-            }
+            "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector" => Kind::Read(
+                Box::new(super::device::read::Config::parse(name, extra, false)?),
+            ),
             #[cfg(not(feature = "control-zmq"))]
             "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector" => {
                 return Err(PyValueError::new_err(
@@ -97,6 +97,10 @@ impl Spec {
                 )))
             }
         };
+        Self::validated(kind, extra)
+    }
+
+    fn validated(kind: Kind, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
         if let Some(value) = extra.get_item("implementation")? {
             if !value.eq("rust")? {
                 return Err(PyValueError::new_err(
@@ -156,6 +160,39 @@ pub(crate) fn resolve_native_spec<'py>(
     replica_id: u32,
     request_scoped: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let out = bind_direction(extra, stage_id, role, from_stage, to_stage)?;
+    #[cfg(feature = "control-zmq")]
+    if is_device_read(name) {
+        if let Some(purpose) = purpose {
+            super::device::route::project_read(&out, purpose, local_rank, replica_id)?;
+        }
+    }
+    #[cfg(feature = "control-zmq")]
+    if name == "NixlConnector" {
+        if let Some(purpose) = purpose {
+            super::device::route::project(&out, purpose, local_rank, replica_id, request_scoped)?;
+        }
+    }
+    #[cfg(feature = "control-zmq")]
+    if name == "MooncakeTransferEngineConnector" {
+        if let Some(purpose) = purpose {
+            super::device::route::project_pair(&out, purpose, local_rank, replica_id)?;
+        }
+    }
+    #[cfg(not(feature = "control-zmq"))]
+    let _ = (purpose, local_rank, replica_id, request_scoped);
+    Spec::parse(name, &out)?;
+    out.set_item("implementation", "rust")?;
+    Ok(out)
+}
+
+fn bind_direction<'py>(
+    extra: &Bound<'py, PyDict>,
+    stage_id: Option<u32>,
+    role: Option<&str>,
+    from_stage: Option<u32>,
+    to_stage: Option<u32>,
+) -> PyResult<Bound<'py, PyDict>> {
     let out = extra.copy()?;
     for (field, id) in [
         ("stage_id", stage_id),
@@ -199,27 +236,25 @@ pub(crate) fn resolve_native_spec<'py>(
         }
         out.set_item("role", role)?;
     }
-    #[cfg(feature = "control-zmq")]
-    if is_device_read(name) {
-        if let Some(purpose) = purpose {
-            super::device::route::project_read(&out, purpose, local_rank, replica_id)?;
-        }
-    }
-    #[cfg(feature = "control-zmq")]
-    if name == "NixlConnector" {
-        if let Some(purpose) = purpose {
-            super::device::route::project(&out, purpose, local_rank, replica_id, request_scoped)?;
-        }
-    }
-    #[cfg(feature = "control-zmq")]
-    if name == "MooncakeTransferEngineConnector" {
-        if let Some(purpose) = purpose {
-            super::device::route::project_pair(&out, purpose, local_rank, replica_id)?;
-        }
-    }
-    #[cfg(not(feature = "control-zmq"))]
-    let _ = (purpose, local_rank, replica_id, request_scoped);
-    Spec::parse(name, &out)?;
-    out.set_item("implementation", "rust")?;
     Ok(out)
+}
+
+#[cfg(feature = "control-zmq")]
+pub(super) fn ordered_read(
+    source: u32,
+    target: u32,
+    name: &str,
+    extra: &Bound<'_, PyDict>,
+    sending: bool,
+) -> PyResult<Spec> {
+    let out = bind_direction(
+        extra,
+        Some(if sending { source } else { target }),
+        None,
+        Some(source),
+        Some(target),
+    )?;
+    super::device::route::project_ordered_read(&out)?;
+    let config = super::device::read::Config::parse(name, &out, true)?;
+    Spec::validated(Kind::Read(Box::new(config)), &out)
 }

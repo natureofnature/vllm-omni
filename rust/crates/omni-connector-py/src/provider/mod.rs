@@ -44,7 +44,10 @@ pub(crate) fn physical_key(
         "YuanrongConnector" => ':',
         "MooncakeStoreConnector" => '@',
         #[cfg(feature = "control-zmq")]
-        "NixlConnector" | "MooncakeTransferEngineConnector" => '@',
+        "NixlConnector"
+        | "MooncakeTransferEngineConnector"
+        | "MoriTransferEngineConnector"
+        | "YuanrongTransferEngineConnector" => '@',
         _ => return Err("unsupported ordered provider key format"),
     };
     let mut hash = Sha256::new();
@@ -63,6 +66,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     {
         module.add("NATIVE_MOONCAKE_TRANSFER_API_VERSION", 1)?;
         module.add("NATIVE_DEVICE_READ_API_VERSION", 1)?;
+        module.add("NATIVE_DEVICE_READ_ORDERED_API_VERSION", 1)?;
         module.add("NATIVE_MOONCAKE_ORDERED_API_VERSION", 1)?;
         module.add_class::<device::push::OwnedBuffer>()?;
     }

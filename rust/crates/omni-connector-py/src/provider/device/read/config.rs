@@ -3,7 +3,10 @@
 
 //! Strict one-way profile for an explicitly configured accelerator pair.
 //! No process-global device or network settings are modified.
-use omni_connector_runtime::control::{read::Credential, transfer::PAGE};
+use omni_connector_runtime::control::{
+    read::{Credential, EdgeKey},
+    transfer::PAGE,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};
@@ -26,7 +29,7 @@ pub(crate) struct Config {
     pub(super) binary: String,
     pub(super) mori_libraries: Option<[String; 2]>,
     pub(super) version: String,
-    pub(super) scope: String,
+    scope: Option<String>,
     pub(super) source: u32,
     pub(super) target: u32,
     pub(super) size: usize,
@@ -110,7 +113,11 @@ impl Config {
 
     // This profile makes memory lifetime and network contacts explicit.
     // A typo in a timeout, credential or device field must not select a default.
-    fn validate_options(extra: &Bound<'_, PyDict>, backend: Backend) -> PyResult<()> {
+    fn validate_options(
+        extra: &Bound<'_, PyDict>,
+        backend: Backend,
+        ordered: bool,
+    ) -> PyResult<()> {
         for (name, _) in extra.iter() {
             let allowed = match name.extract::<&str>()? {
                 "implementation"
@@ -131,10 +138,16 @@ impl Config {
                 | "transfer_timeout_ms"
                 | "control_timeout_ms"
                 | "shutdown_grace_ms"
-                | "buffer_ttl_seconds"
                 | "control_key_env"
                 | "wakeup_scope"
                 | "sdk_sha256" => true,
+                "buffer_ttl_seconds" => !ordered,
+                "delivery_timeout_s"
+                | "max_send_retries"
+                | "rust_send_slots"
+                | "rust_recv_slots"
+                | "codec_chunk_frames"
+                | "codec_left_context_frames" => ordered,
                 "sdk_version" | "sdk_application_sha256" | "sdk_io_sha256" => {
                     backend == Backend::Mori
                 }
@@ -147,7 +160,7 @@ impl Config {
         Ok(())
     }
 
-    pub(crate) fn parse(name: &str, extra: &Bound<'_, PyDict>) -> PyResult<Self> {
+    pub(crate) fn parse(name: &str, extra: &Bound<'_, PyDict>, ordered: bool) -> PyResult<Self> {
         let backend = match name {
             "YuanrongTransferEngineConnector" => Backend::Yuanrong,
             "MoriTransferEngineConnector" => Backend::Mori,
@@ -170,7 +183,7 @@ impl Config {
                 ))
             }
         };
-        Self::validate_options(extra, backend)?;
+        Self::validate_options(extra, backend, ordered)?;
         let local = host(extra, "host")?;
         let (origin, port) = if sender {
             if extra.contains("sender_host")? || extra.contains("sender_zmq_port")? {
@@ -290,7 +303,11 @@ impl Config {
             binary,
             mori_libraries,
             version,
-            scope: field(extra, "wakeup_scope")?,
+            // Ordered authentication binds the worker's authoritative
+            // scope via the shared identity. Its per-edge spec omits it.
+            scope: (!ordered)
+                .then(|| field(extra, "wakeup_scope"))
+                .transpose()?,
             source,
             target,
             size,
@@ -310,11 +327,56 @@ impl Config {
         }
     }
 
+    pub(in crate::provider) fn key(&self) -> PyResult<EdgeKey> {
+        Ok(EdgeKey::from_env(&self.key_env)?)
+    }
+
+    pub(in crate::provider) fn same_edge(&self, other: &Self) -> bool {
+        // The shared declaration includes both hosts. Each role projects
+        // the corresponding local one before comparison.
+        let mut same_role = self.clone();
+        same_role.sender = other.sender;
+        same_role.host.clone_from(&other.host);
+        same_role == *other
+    }
+
+    pub(in crate::provider) fn pairing(&self, other: &Self) -> PyResult<()> {
+        if self.backend != other.backend
+            || self.binary != other.binary
+            || self.version != other.version
+            || self.mori_libraries != other.mori_libraries
+            || self.key_env == other.key_env
+            || (self.origin == other.origin && self.port == other.port)
+        {
+            return Err(PyValueError::new_err(
+                "ordered READ requires independent contacts and credentials on one SDK profile",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::provider) fn settings(&self) -> impl serde::Serialize + '_ {
+        (
+            (&self.origin, self.port, self.device, self.torch_device()),
+            (&self.version, &self.binary, &self.mori_libraries),
+            (
+                self.size,
+                self.slots,
+                self.timeout,
+                self.control,
+                self.shutdown_grace,
+            ),
+        )
+    }
+
     pub(super) fn auth(&self) -> PyResult<Credential> {
         Ok(Credential::from_env(
             &self.key_env,
             &[
-                self.scope.as_bytes(),
+                self.scope
+                    .as_deref()
+                    .ok_or_else(|| PyValueError::new_err("missing direct READ scope"))?
+                    .as_bytes(),
                 &self.source.to_be_bytes(),
                 &self.target.to_be_bytes(),
                 self.origin.as_bytes(),

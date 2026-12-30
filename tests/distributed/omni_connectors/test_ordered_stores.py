@@ -54,14 +54,23 @@ def setup(native, monkeypatch):
     scope = uuid.uuid4().hex
     owned = []
 
-    def start(stage, *, rx=None, tx=None, failure=False, streaming=True, scope=scope, **options):
+    def start(
+        stage, *, rx=None, tx=None, failure=False, streaming=True, scope=scope, input_wait_timeout_s=0.0, **options
+    ):
         links = {}
         if rx is not None:
             links["inbound"] = rx
         if tx is not None:
             links["outbound"] = tx
         extra = {"wakeup_scope": scope, "runtime_links": links, "rust_recv_slots": 4, **options}
-        endpoint = native.Endpoint(stage, "generation" if stage == 2 else "ar", streaming, extra, 4)
+        endpoint = native.Endpoint(
+            stage,
+            "generation" if stage == 2 else "ar",
+            streaming,
+            extra,
+            4,
+            input_wait_timeout_s=input_wait_timeout_s,
+        )
         errors = []
 
         def run():

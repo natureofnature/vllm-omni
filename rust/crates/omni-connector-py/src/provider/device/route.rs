@@ -233,6 +233,17 @@ pub(in crate::provider) fn project_read(
             "device READ requires a single-rank cache edge",
         ));
     }
+    read_contact(extra, Purpose::KvTransfer)
+}
+
+pub(in crate::provider) fn project_ordered_read(extra: &Bound<'_, PyDict>) -> PyResult<()> {
+    if std::env::var("VLLM_OMNI_REPLICA_ID").is_ok_and(|id| id.parse::<u32>() != Ok(0)) {
+        return Err(PyValueError::new_err("ordered READ requires replica zero"));
+    }
+    read_contact(extra, Purpose::RequestForwarding)
+}
+
+fn read_contact(extra: &Bound<'_, PyDict>, purpose: Purpose) -> PyResult<()> {
     if !extra.contains("zmq_port")? || base(extra)? == 0 {
         return Err(PyValueError::new_err(
             "device READ requires a fixed source port",
@@ -244,9 +255,9 @@ pub(in crate::provider) fn project_read(
         .transpose()?
         .ok_or_else(|| PyValueError::new_err("missing device READ source stage"))?;
     let port = Route {
-        purpose: Purpose::KvTransfer,
-        rank,
-        replica,
+        purpose,
+        rank: 0,
+        replica: 0,
         stage,
     }
     .port(extra)?;

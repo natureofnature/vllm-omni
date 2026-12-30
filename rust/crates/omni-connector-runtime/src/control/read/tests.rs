@@ -144,3 +144,94 @@ fn only_an_authorized_generation_can_be_released_or_retired() {
     assert_eq!(source.retire_stream("stream", 1), 0);
     assert_eq!(source.retire_stream("stream", 2), 1);
 }
+
+#[test]
+fn ordered_binding_and_claim_retirement_are_incarnation_scoped() {
+    let pool = Arena::new(PAGE * 2, 1).unwrap();
+    let source = Sources::with_binding(
+        auth(),
+        identifier().unwrap(),
+        Registration {
+            capacity: PAGE * 2,
+            descriptor: Descriptor::Yuanrong {
+                rpc_port: 1001,
+                base: 0x10000,
+            },
+        },
+        pool.clone(),
+        true,
+    )
+    .unwrap();
+    let receiver = identifier().unwrap();
+    let offer = source
+        .reserve("frame", 31, Some(("s", 4)))
+        .unwrap()
+        .publish(false, [19; 32], None, || true)
+        .unwrap();
+    let claim = Claim::new(offer, &receiver).unwrap();
+    assert_eq!(request(&source, &claim, packet::CLAIM), [packet::REJECTED]);
+    let credential = auth();
+    let challenge = credential
+        .challenge(source.incarnation(), &receiver)
+        .unwrap();
+    let old = credential
+        .challenge(&identifier().unwrap(), &receiver)
+        .unwrap();
+    assert!(source.respond(&old).is_empty());
+    let other_scope = Credential::sample(&[b"other", b"read-v1", b"0", b"1"]);
+    let wrong_scope = other_scope
+        .challenge(source.incarnation(), &receiver)
+        .unwrap();
+    assert!(source.respond(&wrong_scope).is_empty());
+    assert!(!source.authorized());
+    let reply = source.respond(&challenge);
+    assert!(other_scope.verify_peer(&challenge, &reply).is_err());
+    credential.verify_peer(&challenge, &reply).unwrap();
+    assert!(credential.answer(&challenge, &reply).is_err());
+    let replay = credential
+        .challenge(source.incarnation(), &receiver)
+        .unwrap();
+    assert!(credential.verify_peer(&replay, &reply).is_err());
+    credential
+        .verify_peer(&replay, &source.respond(&replay))
+        .unwrap();
+
+    let other = identifier().unwrap();
+    let restart = credential.challenge(source.incarnation(), &other).unwrap();
+    assert!(source.respond(&restart).is_empty());
+    let grant = request(&source, &claim, packet::CLAIM);
+    assert!(Region::decode(&grant, 31).is_ok());
+    assert_eq!(source.retire_stream("s", 4), 0);
+    assert_eq!(pool.usage().buffers, 1);
+    assert_eq!(
+        source
+            .reserve("frame", 31, Some(("s", 5)))
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let foreign = Claim::new(claim.offer.clone(), &other).unwrap();
+    assert_eq!(
+        request(&source, &foreign, packet::RELEASE),
+        [packet::REJECTED]
+    );
+    assert_eq!(request(&source, &claim, packet::RELEASE), [packet::ACK]);
+    let next = source
+        .reserve("frame", 31, Some(("s", 5)))
+        .unwrap()
+        .publish(false, [24; 32], None, || true)
+        .unwrap();
+    assert_eq!(request(&source, &claim, packet::RELEASE), [packet::ACK]);
+    assert_eq!(source.stats().ready, 1);
+    assert_eq!(source.retire_stream("s", 5), 1);
+    assert_eq!(
+        request(
+            &source,
+            &Claim::new(next, &receiver).unwrap(),
+            packet::CLAIM
+        ),
+        [packet::REJECTED]
+    );
+    assert_eq!(pool.usage().buffers, 0);
+}

@@ -9,7 +9,7 @@ mod packet;
 mod sources;
 
 use super::{identifier, Channel};
-pub use auth::Credential;
+pub use auth::{Credential, EdgeKey};
 pub use packet::{Claim, Descriptor, Offer, Region, Registration};
 pub use sources::{Activity, Reservation, Sources};
 use std::io;
@@ -30,14 +30,23 @@ pub struct Peer {
 
 impl Peer {
     pub fn new(auth: Credential, host: String, port: u16) -> io::Result<Self> {
+        Self::with_receiver(auth, host, port, identifier()?)
+    }
+
+    pub fn with_receiver(
+        auth: Credential,
+        host: String,
+        port: u16,
+        receiver: String,
+    ) -> io::Result<Self> {
         super::address(&host, port)?;
-        if port == 0 {
+        if port == 0 || receiver.len() != 32 || !receiver.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(packet::malformed());
         }
         Ok(Self {
             channel: Channel::default(),
             auth,
-            receiver: identifier()?,
+            receiver,
             host,
             port,
             producer: OnceLock::new(),
@@ -76,6 +85,25 @@ impl Peer {
             return Err(packet::malformed());
         }
         Ok(pinned)
+    }
+
+    /// The peer contact is fixed at construction. A bind authorizes
+    /// exactly one producer incarnation and one local receiver.
+    pub fn authorize(&self, producer: &str, end: Instant) -> io::Result<()> {
+        if producer == self.receiver || self.producer.get().is_some_and(|p| p != producer) {
+            return Err(packet::malformed());
+        }
+        let request = self.auth.challenge(producer, &self.receiver)?;
+        let reply = self.channel.request(&self.host, self.port, &request, end)?;
+        self.auth.verify_peer(&request, &reply)?;
+        if self.producer.get_or_init(|| producer.to_owned()) != producer {
+            return Err(packet::malformed());
+        }
+        Ok(())
+    }
+
+    pub fn authorized(&self) -> bool {
+        self.producer.get().is_some()
     }
 
     pub fn discover(&self, key: &str, end: Instant) -> io::Result<Option<Offer>> {

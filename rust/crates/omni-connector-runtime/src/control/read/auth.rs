@@ -11,6 +11,8 @@ type Key = Hmac<Sha256>;
 const VERSION: &[u8] = b"\xc1OMNI_READ\x01";
 const QUERY: u8 = 1;
 const REPLY: u8 = 2;
+const CHALLENGE: u8 = 3;
+const PROOF: u8 = 4;
 const TAG: usize = 32;
 const NONCE: usize = 16;
 const LIMIT: usize = 512 * 1024;
@@ -32,10 +34,15 @@ fn sized(mac: &mut Key, bytes: &[u8]) {
     mac.update(bytes);
 }
 
-impl Credential {
+/// Compared only inside the worker before either leg opens. Do not make
+/// this type printable or put its contents into route fingerprints.
+#[derive(PartialEq, Eq)]
+pub struct EdgeKey([u8; 32]);
+
+impl EdgeKey {
     /// Only a variable name is part of the serialized stage configuration.
     /// The value is never included in a route digest, diagnostic or receipt.
-    pub fn from_env(variable: &str, binding: &[&[u8]]) -> io::Result<Self> {
+    pub fn from_env(variable: &str) -> io::Result<Self> {
         if !variable.starts_with("VLLM_OMNI_READ_KEY_")
             || variable.len() > 96
             || !variable
@@ -64,7 +71,17 @@ impl Credential {
         if raw.iter().all(|b| *b == raw[0]) {
             return Err(missing());
         }
-        Ok(Self::new(&raw, binding))
+        Ok(Self(raw))
+    }
+
+    pub fn bind(&self, binding: &[&[u8]]) -> Credential {
+        Credential::new(&self.0, binding)
+    }
+}
+
+impl Credential {
+    pub fn from_env(variable: &str, binding: &[&[u8]]) -> io::Result<Self> {
+        Ok(EdgeKey::from_env(variable)?.bind(binding))
     }
 
     fn new(raw: &[u8; 32], binding: &[&[u8]]) -> Self {
@@ -119,6 +136,54 @@ impl Credential {
 
     pub(super) fn request(&self, data: &[u8]) -> io::Result<Vec<u8>> {
         self.seal(QUERY, &[], data)
+    }
+
+    /// Handshake requests and replies have distinct MAC domains. The
+    /// clear routing byte only selects the verifier, never an operation.
+    pub(super) fn challenge(&self, producer: &str, receiver: &str) -> io::Result<Vec<u8>> {
+        if ![producer, receiver]
+            .iter()
+            .all(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(invalid());
+        }
+        let mut request = self.seal(
+            CHALLENGE,
+            &[],
+            &[producer.as_bytes(), receiver.as_bytes()].concat(),
+        )?;
+        request.insert(0, CHALLENGE);
+        Ok(request)
+    }
+
+    pub(super) fn verify_peer(&self, request: &[u8], reply: &[u8]) -> io::Result<()> {
+        if self.verify(PROOF, request, reply)? != b"bound" {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub(super) fn respond_challenge(
+        &self,
+        request: &[u8],
+        accept: impl FnOnce(&str, &str) -> bool,
+    ) -> Option<Vec<u8>> {
+        let frame = request.strip_prefix(&[CHALLENGE])?;
+        let reply = || -> io::Result<Vec<u8>> {
+            let data = self.verify(CHALLENGE, &[], frame)?;
+            if data.len() != 64 || !data.iter().all(u8::is_ascii_hexdigit) {
+                return Err(invalid());
+            }
+            let (sender, receiver) = data.split_at(32);
+            if !accept(
+                std::str::from_utf8(sender).map_err(|_| invalid())?,
+                std::str::from_utf8(receiver).map_err(|_| invalid())?,
+            ) {
+                return Err(invalid());
+            }
+            self.seal(PROOF, request, b"bound")
+        };
+        Some(reply().unwrap_or_default())
     }
     pub(super) fn answer<'a>(&self, request: &[u8], reply: &'a [u8]) -> io::Result<&'a [u8]> {
         self.verify(REPLY, request, reply)
