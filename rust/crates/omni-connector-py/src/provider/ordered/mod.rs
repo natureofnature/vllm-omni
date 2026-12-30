@@ -408,6 +408,12 @@ impl Bindings {
             };
             let adapter: Arc<dyn Transport> = match spec.kind {
                 #[cfg(feature = "control-zmq")]
+                Kind::Read(_) => {
+                    return Err(PyValueError::new_err(
+                        "device READ currently supports direct endpoints only",
+                    ))
+                }
+                #[cfg(feature = "control-zmq")]
                 Kind::Push(_) => sdk(host::Config::Paired(
                     parsed.paired.clone().ok_or_else(|| {
                         PyValueError::new_err("missing paired transfer projection")

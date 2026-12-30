@@ -168,6 +168,20 @@ impl KVTransfer {
             groups.tp.rank,
             groups.tp.size,
         )?;
+        // Also check manually supplied endpoints. An inactive cache session
+        // can otherwise bypass projection and attach a diffusion payload.
+        if cfg
+            .connector
+            .as_deref()
+            .is_some_and(crate::provider::is_device_read)
+            || connector.as_ref().is_some_and(|endpoint| {
+                crate::provider::is_device_read(endpoint.get().provider_name())
+            })
+        {
+            return Err(invalid(
+                "device READ currently supports direct endpoints only",
+            ));
+        }
         if cfg.connector.is_some() != connector.is_some()
             && (connector.is_some() || cfg.send || cfg.recv || groups.world.rank == 0)
         {

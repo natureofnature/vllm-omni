@@ -17,6 +17,8 @@ pub(super) enum Kind {
     Nixl(super::device::nixl::Config),
     #[cfg(feature = "control-zmq")]
     Push(super::device::push::Config),
+    #[cfg(feature = "control-zmq")]
+    Read(Box<super::device::read::Config>),
 }
 
 pub(super) struct Spec {
@@ -25,6 +27,13 @@ pub(super) struct Spec {
     pub scope: Option<String>,
     pub atomic: bool,
     pub wakeups: bool,
+}
+
+pub(crate) fn is_device_read(name: &str) -> bool {
+    matches!(
+        name,
+        "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector"
+    )
 }
 
 fn stage_id(value: &Bound<'_, PyAny>) -> PyResult<i64> {
@@ -54,6 +63,16 @@ impl Spec {
             "SharedMemoryConnector" => Kind::Shm,
             "MooncakeStoreConnector" => Kind::Store(store::Config::mooncake(extra)?),
             "YuanrongConnector" => Kind::Store(store::Config::yuanrong(extra)?),
+            #[cfg(feature = "control-zmq")]
+            "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector" => {
+                Kind::Read(Box::new(super::device::read::Config::parse(name, extra)?))
+            }
+            #[cfg(not(feature = "control-zmq"))]
+            "YuanrongTransferEngineConnector" | "MoriTransferEngineConnector" => {
+                return Err(PyValueError::new_err(
+                    "native device READ requires a build with --features control-zmq",
+                ))
+            }
             #[cfg(feature = "control-zmq")]
             "NixlConnector" => Kind::Nixl(super::device::nixl::Config::parse(extra)?),
             #[cfg(feature = "control-zmq")]
@@ -137,6 +156,11 @@ pub(crate) fn resolve_native_spec<'py>(
     replica_id: u32,
     request_scoped: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    if purpose.is_some() && is_device_read(name) {
+        return Err(PyValueError::new_err(
+            "device READ currently supports direct endpoints only",
+        ));
+    }
     let out = extra.copy()?;
     for (field, id) in [
         ("stage_id", stage_id),

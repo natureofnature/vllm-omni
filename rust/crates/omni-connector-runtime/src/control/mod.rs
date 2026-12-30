@@ -10,6 +10,7 @@
 
 mod lease;
 mod metadata;
+pub mod read;
 mod socket;
 pub mod transfer;
 mod wire;

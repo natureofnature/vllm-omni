@@ -77,6 +77,8 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     match kind {
         Kind::Shm => false,
         #[cfg(feature = "control-zmq")]
+        Kind::Read(_) => false,
+        #[cfg(feature = "control-zmq")]
         Kind::Push(_) => matches!(
             key,
             "zmq_port"
@@ -351,6 +353,12 @@ impl Identity {
         let edge = (1u8, name, source, target, scope);
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
+            #[cfg(feature = "control-zmq")]
+            Kind::Read(_) => {
+                return Err(PyValueError::new_err(
+                    "device READ currently supports direct endpoints only",
+                ))
+            }
             #[cfg(feature = "control-zmq")]
             Kind::Push(cfg) => {
                 let peer = cfg

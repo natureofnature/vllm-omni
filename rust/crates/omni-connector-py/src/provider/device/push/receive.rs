@@ -104,7 +104,7 @@ fn pull(srv: &Service, op: &Operation, end: Instant, sent: &mut bool) -> io::Res
 }
 
 impl Push {
-    pub fn abandon(&self, key: &str) {
+    pub(super) fn abandon_impl(&self, key: &str) {
         if !self.host.current() {
             return;
         }
@@ -186,7 +186,7 @@ impl Push {
         Ok(())
     }
 
-    pub fn get(
+    pub(super) fn get_impl(
         &self,
         py: Python<'_>,
         key: &str,

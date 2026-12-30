@@ -4,6 +4,7 @@
 //! The ordered runtime reserves capacity without Python. A worker then
 //! prepares an immutable frame before taking its single publication grant.
 
+use super::Registered;
 use super::{nixl, push};
 use omni_connector_runtime::control::transfer::Publication;
 use omni_connector_runtime::transport::{Error, ReceivePermit, SendPermit};

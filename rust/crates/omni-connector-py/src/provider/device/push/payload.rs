@@ -4,89 +4,19 @@
 //! CPU staging is private. The public buffer owns detached bytes and
 //! cannot alias a registration, even if kept after release or close.
 
+use super::super::buffer::{self, owned_bytes, OwnedBuffer};
 use crate::codec;
 use omni_connector_runtime::control::transfer::{
     Lease, Operation, Request, Transfers, GUARD, PAGE,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const LEFT: u8 = 0x69;
 const RIGHT: u8 = 0xd3;
-
-#[pyclass(module = "_omni_shm")]
-pub(crate) struct OwnedBuffer {
-    bytes: Option<Py<PyAny>>,
-    #[pyo3(get)]
-    size: usize,
-}
-
-#[pymethods]
-impl OwnedBuffer {
-    #[getter]
-    fn tensor(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.bytes
-            .as_ref()
-            .map(|v| v.clone_ref(py))
-            .ok_or_else(|| PyRuntimeError::new_err("released transfer buffer"))
-    }
-
-    fn to_bytes(&self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
-        Ok(owned_bytes(self.tensor(py)?.bind(py))?.unbind())
-    }
-
-    fn as_tensor(
-        &self,
-        py: Python<'_>,
-        dtype: &Bound<'_, PyAny>,
-        shape: &Bound<'_, PyTuple>,
-    ) -> PyResult<Py<PyAny>> {
-        if !dtype.is_instance(&py.import("torch")?.getattr("dtype")?)? {
-            return Err(PyValueError::new_err("expected torch.dtype"));
-        }
-        let tensor = self.tensor(py)?;
-        let view = tensor.bind(py).call_method1("view", (dtype,))?;
-        let mut size = view.call_method0("element_size")?.extract::<usize>()?;
-        for value in shape.iter() {
-            size = value
-                .extract::<usize>()
-                .ok()
-                .and_then(|n| size.checked_mul(n))
-                .ok_or_else(|| PyValueError::new_err("invalid transfer buffer shape"))?;
-        }
-        if size != self.size {
-            return Err(PyValueError::new_err(
-                "shape and dtype must match buffer size",
-            ));
-        }
-        Ok(view.call_method1("reshape", (shape,))?.unbind())
-    }
-
-    fn release(&mut self) {
-        self.bytes = None;
-    }
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-    fn __exit__(
-        &mut self,
-        _ty: &Bound<'_, PyAny>,
-        _value: &Bound<'_, PyAny>,
-        _trace: &Bound<'_, PyAny>,
-    ) {
-        self.release();
-    }
-}
-
-fn owned_bytes<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
-    Ok(value
-        .call_method0("numpy")?
-        .call_method0("tobytes")?
-        .cast_into()?)
-}
 
 pub(super) struct Memory {
     tensor: Py<PyAny>,
@@ -177,35 +107,9 @@ impl Memory {
         transfers: &Transfers,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<Option<(Arc<Lease>, bool)>> {
-        let torch = py.import("torch")?;
-        let raw;
-        let value = if let Ok(buffer) = data.cast::<OwnedBuffer>() {
-            raw = true;
-            buffer.try_borrow()?.tensor(py)?.into_bound(py)
-        } else if data.is_instance(&torch.getattr("Tensor")?)? {
-            raw = true;
-            data.clone()
-        } else {
-            let object;
-            let bytes = if let Ok(bytes) = data.cast::<PyBytes>() {
-                raw = true;
-                bytes.as_bytes()
-            } else {
-                raw = false;
-                object = codec::encode(py, data)?;
-                &object
-            };
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            let kwargs = PyDict::new(py);
-            kwargs.set_item("dtype", torch.getattr("uint8")?)?;
-            torch.call_method("frombuffer", (PyByteArray::new(py, bytes),), Some(&kwargs))?
-        };
-        let size = value.getattr("nbytes")?.extract::<usize>()?;
-        if size == 0 {
+        let Some((value, size, raw)) = buffer::source(py, data)? else {
             return Ok(None);
-        }
+        };
         let lease = match transfers.allocate(size) {
             Ok(v) => v,
             Err(err)
@@ -218,21 +122,7 @@ impl Memory {
             }
             Err(err) => return Err(err.into()),
         };
-        let mut flat = value
-            .call_method0("detach")?
-            .call_method0("resolve_conj")?
-            .call_method0("resolve_neg")?
-            .call_method0("contiguous")?
-            .call_method1("reshape", (-1,))?;
-        if flat.call_method1("stride", (0,))?.extract::<usize>()? != 1 {
-            let kw = PyDict::new(py);
-            kw.set_item("memory_format", torch.getattr("contiguous_format")?)?;
-            flat = flat.call_method("clone", (), Some(&kw))?;
-        }
-        let bytes = flat.call_method1("view", (torch.getattr("uint8")?,))?;
-        if bytes.call_method0("numel")?.extract::<usize>()? != size {
-            return Err(PyValueError::new_err("invalid raw transfer size"));
-        }
+        let bytes = buffer::view(py, &value, size)?;
         self.guard(py, &lease)?;
         // Synchronous copy on the caller's current stream, before publication.
         self.slice(py, lease.offset(), size)?

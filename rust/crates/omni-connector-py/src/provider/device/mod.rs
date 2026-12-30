@@ -4,14 +4,50 @@
 //! Registered-memory endpoints share a budget across producers, receivers,
 //! pending work and resources retained after ambiguous SDK outcomes.
 
+mod binary;
+mod buffer;
 pub(super) mod nixl;
 pub(super) mod ordered;
 pub(super) mod push;
+pub(super) mod read;
 pub(super) mod route;
 
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use std::sync::{Arc, Mutex};
+
+use super::{Get, Put};
+use omni_connector_shm::transfer::Deadline;
+use pyo3::types::PyDict;
+use std::time::Duration;
+
+/// A registered direct endpoint. Every raw receive returns independent
+/// storage, even if the caller outlives the SDK registration.
+pub(in crate::provider) trait Registered: Send + Sync {
+    fn put(&self, py: Python<'_>, key: &str, data: &Bound<'_, PyAny>) -> PyResult<Put>;
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        wire: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Deadline,
+        managed: bool,
+    ) -> PyResult<Get>;
+    fn abandon(&self, key: &str);
+    fn stop(&self);
+    fn drain(&self, py: Python<'_>, budget: Duration) -> PyResult<bool>;
+    fn cleanup(&self, key: &str, prefix: bool) -> PyResult<usize>;
+    fn reap(&self);
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>>;
+    fn health(&self, py: Python<'_>, metrics: &Bound<'_, PyDict>) -> PyResult<()>;
+    fn sender(&self) -> Option<(String, u16)> {
+        None
+    }
+    fn paired_config(&self) -> Option<&push::Config> {
+        None
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 struct Usage {

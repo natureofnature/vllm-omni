@@ -12,9 +12,9 @@ mod payload;
 mod profile;
 mod receive;
 
+pub(crate) use super::buffer::OwnedBuffer;
 pub(crate) use config::Config;
 pub(in crate::provider) use ordered::{Plan, Projection};
-pub(crate) use payload::OwnedBuffer;
 
 use super::super::Put;
 use host::Host;
@@ -39,7 +39,40 @@ impl Push {
         }))
     }
 
-    pub fn sender(&self) -> Option<(String, u16)> {
+    fn receipt<'py>(
+        py: Python<'py>,
+        offer: &Offer,
+        contact: &config::Contact,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let data = PyDict::new(py);
+        data.set_item("request_id", &offer.key)?;
+        data.set_item("source_host", &contact.host)?;
+        data.set_item("source_port", contact.port)?;
+        data.set_item("producer_incarnation", &offer.producer)?;
+        data.set_item("generation", &offer.generation)?;
+        data.set_item("native_protocol", offer.protocol.name())?;
+        data.set_item("sdk_sha256", offer.protocol.sdk_sha256())?;
+        data.set_item("data_size", offer.size)?;
+        data.set_item("is_fast_path", offer.raw)?;
+        Ok(data)
+    }
+}
+impl super::Registered for Push {
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        wire: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: omni_connector_shm::transfer::Deadline,
+        managed: bool,
+    ) -> PyResult<crate::provider::Get> {
+        self.get_impl(py, key, wire, metadata, deadline, managed)
+    }
+    fn abandon(&self, key: &str) {
+        self.abandon_impl(key)
+    }
+    fn sender(&self) -> Option<(String, u16)> {
         self.host
             .service
             .cfg
@@ -48,11 +81,11 @@ impl Push {
             .map(|peer| (peer.host.clone(), peer.port))
     }
 
-    pub fn config(&self) -> &Config {
-        &self.host.service.cfg
+    fn paired_config(&self) -> Option<&Config> {
+        Some(&self.host.service.cfg)
     }
 
-    pub fn put(&self, py: Python<'_>, key: &str, data: &Bound<'_, PyAny>) -> PyResult<Put> {
+    fn put(&self, py: Python<'_>, key: &str, data: &Bound<'_, PyAny>) -> PyResult<Put> {
         self.host.check()?;
         let service = &self.host.service;
         if service.cfg.receiver.is_none() {
@@ -76,7 +109,7 @@ impl Push {
         }
     }
 
-    pub fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         self.host.check()?;
         let cfg = &self.host.service.cfg;
         let data = PyDict::new(py);
@@ -87,44 +120,26 @@ impl Push {
         Ok(data)
     }
 
-    fn receipt<'py>(
-        py: Python<'py>,
-        offer: &Offer,
-        contact: &config::Contact,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let data = PyDict::new(py);
-        data.set_item("request_id", &offer.key)?;
-        data.set_item("source_host", &contact.host)?;
-        data.set_item("source_port", contact.port)?;
-        data.set_item("producer_incarnation", &offer.producer)?;
-        data.set_item("generation", &offer.generation)?;
-        data.set_item("native_protocol", offer.protocol.name())?;
-        data.set_item("sdk_sha256", offer.protocol.sdk_sha256())?;
-        data.set_item("data_size", offer.size)?;
-        data.set_item("is_fast_path", offer.raw)?;
-        Ok(data)
-    }
-
-    pub fn cleanup(&self, key: &str, prefix: bool) -> PyResult<usize> {
+    fn cleanup(&self, key: &str, prefix: bool) -> PyResult<usize> {
         self.host.check()?;
         Ok(self.host.service.transfers.cleanup(key, prefix))
     }
 
-    pub fn reap(&self) {
+    fn reap(&self) {
         if self.host.current() {
             self.host.service.transfers.reap();
         }
     }
 
-    pub fn stop(&self) {
+    fn stop(&self) {
         self.host.stop();
     }
 
-    pub fn drain(&self, py: Python<'_>, budget: Duration) -> PyResult<bool> {
+    fn drain(&self, py: Python<'_>, budget: Duration) -> PyResult<bool> {
         self.host.join(py, budget)
     }
 
-    pub fn health(&self, py: Python<'_>, metrics: &Bound<'_, PyDict>) -> PyResult<()> {
+    fn health(&self, py: Python<'_>, metrics: &Bound<'_, PyDict>) -> PyResult<()> {
         if !self.host.current() {
             return Err(PyRuntimeError::new_err(
                 "transfer endpoint inherited across fork",
