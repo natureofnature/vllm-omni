@@ -36,9 +36,19 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<InputPolicy>()?;
     module.add_function(wrap_pyfunction!(registry::check_topology, module)?)?;
     module.add_function(wrap_pyfunction!(registry::policy_hooks, module)?)?;
+    module.add_function(wrap_pyfunction!(connector_hook_inventory, module)?)?;
     module.add_function(wrap_pyfunction!(registry::input_policy_counts, module)?)?;
     module.add_function(wrap_pyfunction!(registry::engine_edge_counts, module)?)?;
     Ok(())
+}
+
+/// Diagnostic snapshot of implemented hooks, independent of route selection.
+/// The KV collector is selected by KV admission, never by the input registry.
+#[pyfunction]
+fn connector_hook_inventory() -> HashMap<&'static str, &'static str> {
+    let mut hooks = registry::policy_hooks();
+    hooks.insert(crate::kv::BAGEL_COLLECTOR, "cfg_kv_collect_func");
+    hooks
 }
 
 type Payload<'py> = Option<Bound<'py, PyDict>>;
