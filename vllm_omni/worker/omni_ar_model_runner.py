@@ -603,11 +603,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         # --- Omni: pooler_output ---
         engine_output_type = getattr(self.vllm_config.model_config, "engine_output_type", "text")
-        need_pooler = engine_output_type != "text"
+        # All H3 ranks participate in the model computation. Only its
+        # component leader owns the resulting conditioning and host copy.
+        follower = getattr(getattr(self, "_omni_data_plane", None), "tp_follower", False) is True
+        need_pooler = engine_output_type != "text" and not follower
         client_output_keys = _client_multimodal_output_keys(self.model)
         # A text stage still publishes model-declared client keys without
         # hidden states or an inter-stage payload.
-        publish_multimodal = need_pooler or bool(client_output_keys)
+        publish_multimodal = need_pooler or (not follower and bool(client_output_keys))
         # The model's output contract applies independently of the sampler.
         # Keep text_hidden for logits above even when downstream only needs codes.
         include_hidden = sampling_output.include_hidden_states and bool(
@@ -638,11 +641,18 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         # --- Async D2H via OmniAsyncOutput ---
         materialize_native = self._uses_native_output_materializer()
+        plane = getattr(self, "_omni_data_plane", None)
+        mp_sender = (
+            plane is not None
+            and getattr(plane, "tp_sender", False) is True
+            and not follower
+            and not plane.awaiting_start
+        )
         get_request_errors = getattr(self.model_state, "get_request_errors", None)
         async_chunk = bool(getattr(self.model_config, "async_chunk", False))
         finalize_output = self._prefix_cache_output_finalizer(
             prefix_cache_rewrite,
-            None if materialize_native else self._finalize_native_data_plane_output,
+            None if materialize_native or mp_sender else self._finalize_native_data_plane_output,
             mergeable=finalize_multimodal is None and streaming_audio is None,
         )
         if mooncake_rewrite is not None:
@@ -766,7 +776,16 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        result = self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False))
+        if mp_sender:
+            from vllm_omni.worker.rust_sender import sender_output
+
+            result = sender_output(
+                plane,
+                model_runner_output,
+                lambda: self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False)),
+            )
+        else:
+            result = self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False))
         self._pending_duplex_draft = pending_draft
         return result
 

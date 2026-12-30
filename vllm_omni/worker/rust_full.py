@@ -33,6 +33,7 @@ from vllm_omni.distributed.omni_connectors.utils.ordered import (
 )
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, verified_nodes, worker_graph
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
+from vllm_omni.worker.rust_sender import sender_rank
 from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
@@ -96,7 +97,7 @@ def _digest(native: Any) -> str:
     return digest.hexdigest()
 
 
-def _connector_extra(config: Any, stage: int, route: Any) -> dict[str, Any]:
+def _connector_extra(config: Any, stage: int, route: Any, sender_tp: int = 1) -> dict[str, Any]:
     spec = config.stage_connector_config
     if isinstance(spec, dict):
         name, extra, ranks = spec.get("name"), spec.get("extra"), spec.get("rank_mapping")
@@ -119,8 +120,9 @@ def _connector_extra(config: Any, stage: int, route: Any) -> dict[str, Any]:
             raise ValueError("atomic_chunk_shm applies only to SHM links")
     elif name != SHM:
         raise ValueError("rust_full store providers require explicit runtime_links")
-    if ranks and any(int(ranks.get(attr, 1)) != 1 for attr in ("from_tp", "to_tp")):
-        raise ValueError("rust_full requires TP=1 on both sides of each edge")
+    allowed_width = sender_tp if route.worker_to_diffusion else 1
+    if ranks and (int(ranks.get("from_tp", allowed_width)) != allowed_width or int(ranks.get("to_tp", 1)) != 1):
+        raise ValueError("rust_full connector rank mapping disagrees with the stage")
     if extra.get("implementation", "rust") != "rust":
         raise ValueError("rust_full requires native SHM or native store providers")
     if int(extra.get("stage_id", stage)) != stage:
@@ -133,9 +135,7 @@ def _connector_extra(config: Any, stage: int, route: Any) -> dict[str, Any]:
 
 def _validate(vllm_config: Any, model: Any) -> tuple[int, str]:
     parallel = vllm_config.parallel_config
-    if sys.platform != "linux" or any(
-        getattr(parallel, attr, 1) != 1 for attr in ("tensor_parallel_size", "pipeline_parallel_size")
-    ):
+    if sys.platform != "linux" or getattr(parallel, "pipeline_parallel_size", 1) != 1:
         raise ValueError("rust_full requires Linux and TP=PP=1")
     if not uses_native_mrv2_data_plane(model):
         raise ValueError("rust_full requires the native MRv2 data plane")
@@ -348,11 +348,14 @@ class RustFullDataPlane:
         self._policy_abi = native.POLICY_API_VERSION
         self._provider_abi = native.RUNTIME_PROVIDER_API_VERSION
         self._route = _stage_route(native, model_config)
-        self._transport = self._route.needs_transport
-        extra = _connector_extra(model_config, stage, self._route) if self._transport else None
+        self._rank, self._width = sender_rank(vllm_config.parallel_config, self._route)
+        self.tp_sender = self._width > 1
+        self.tp_follower = self._rank != 0
+        self._transport = self._route.needs_transport and not self.tp_follower
+        extra = _connector_extra(model_config, stage, self._route, self._width) if self._transport else None
         self._ordered = extra is not None and "runtime_links" in extra
         self._provider_links = describe_links(native, self._route, stage, extra) if extra is not None else {}
-        self._can_send = self._route.outbound is not None
+        self._can_send = self._route.outbound is not None and not self.tp_follower
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
         self._drain_lock = threading.RLock()
         self._closed = False
@@ -408,7 +411,13 @@ class RustFullDataPlane:
 
                 self._probe = WorkerTripwires(strict=True, processor=self._route.processor)
             if not self._transport:
-                logger.info("MRv2 engine input only stage=%s extension=%s", stage, self._digest)
+                logger.info(
+                    "MRv2 %s stage=%s rank=%s extension=%s",
+                    "TP follower" if self.tp_follower else "engine input only",
+                    stage,
+                    self._rank,
+                    self._digest,
+                )
                 return
             self._endpoint = native.Endpoint(
                 stage,
@@ -426,7 +435,14 @@ class RustFullDataPlane:
                 {"providers": self._endpoint.providers(), "provider_abi": self._provider_abi},
                 stage,
             )
-            self._producer = native.Producer(self._endpoint, vllm_config, model_config, extra, self._route.processor)
+            self._producer = native.Producer(
+                self._endpoint,
+                vllm_config,
+                model_config,
+                extra,
+                self._route.processor,
+                sender=(self._route, self._rank) if self.tp_sender else None,
+            )
             for name, target in (("recv", self._endpoint.run), ("send", self._producer.run)):
                 thread = threading.Thread(
                     target=self._pump, args=(target,), name=f"omni-rust-full-{name}-{stage}", daemon=False
@@ -473,6 +489,9 @@ class RustFullDataPlane:
         producer = self._producer.stats() if self._transport else None
         endpoint = self._endpoint.counters() if self._transport else None
         providers = self._endpoint.providers() if self._transport else {}
+        owners = self._route.owners()
+        if self.tp_follower:
+            owners = {name: "none" for name in owners}
         outstanding = (
             {}
             if producer is None or endpoint is None
@@ -486,12 +505,18 @@ class RustFullDataPlane:
         )
         return {
             "runtime": runtime,
-            "owners": self._route.owners(),
+            "owners": owners,
+            "rank": self._rank,
+            "tp_size": self._width,
+            "pumps": sum(thread.is_alive() for thread in self._threads),
+            "worker_source": self._endpoint.worker_source()
+            if self._route.worker_to_diffusion and self._transport
+            else None,
             "topology": self._route.topology(),
             "policy_abi": self._policy_abi,
             "provider_abi": self._provider_abi,
             "providers": providers,
-            "execution": _execution(self._route, producer, endpoint),
+            "execution": None if self.tp_follower else _execution(self._route, producer, endpoint),
             "extension_sha256": self._digest,
             "snapshot_abi": self._snapshot_abi,
             "async_chunk": self._route.async_chunk,
@@ -599,6 +624,10 @@ class RustFullDataPlane:
             raise RuntimeError("rust_full stage cannot reserve output before startup or during shutdown")
         token = self._producer.reserve_outputs(output.req_ids) if self._transport else 0
         try:
+            if self.tp_sender and self._transport:
+                # Bind terminal decisions to this schedule before MP hands
+                # the output to its independent materialization thread.
+                output.omni_connector_output = self.get_omni_connector_output()
             output._rust_full_reservation = token
         except BaseException as error:
             if self._transport:
@@ -627,7 +656,15 @@ class RustFullDataPlane:
             self._producer.reset_request_checkpoint(req_id, target_tokens)
 
     def request_terminal(self, req_ids: set[str]) -> int:
-        return self._producer.request_terminal(req_ids) if self._transport else 0
+        if not self._transport:
+            return 0
+        try:
+            return self._producer.request_terminal(req_ids)
+        except TimeoutError as error:
+            if self.tp_sender:
+                self._endpoint.quarantine(str(error))
+                self._producer.close()
+            raise
 
     def abort_requests(self, req_ids: set[str]) -> None:
         if self._transport:
@@ -741,7 +778,7 @@ class RustFullDataPlane:
             self._stopping
             or self._startup is not None
             or not self._transport
-            or (self._ordered and self._endpoint.counters()["quarantined"])
+            or ((self._ordered or self.tp_sender) and self._endpoint.counters()["quarantined"])
         ):
             self._stop()
             return

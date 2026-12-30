@@ -486,6 +486,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             discarded_req_ids
         )
         aborted_req_ids = set(getattr(scheduler_output, "finished_req_ids", set())).difference(natural_terminal_req_ids)
+        if aborted_req_ids and isinstance(plane, RustFullDataPlane) and plane.tp_sender:
+            # A terminal on the TP leader waits for its MP host copies. A
+            # discarded copy must no longer own any rows when that wait begins.
+            plane.abort_requests(aborted_req_ids)
+            aborted_req_ids = set()
         if natural_terminal_req_ids:
             plane.request_terminal(natural_terminal_req_ids)
         if aborted_req_ids:
@@ -542,7 +547,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None or output is None:
             return output
-        if isinstance(plane, RustFullDataPlane) and getattr(output, "_rust_full_warmup", False):
+        if isinstance(plane, RustFullDataPlane) and (plane.tp_follower or getattr(output, "_rust_full_warmup", False)):
             return output
         # MRv2's data plane consumes the host-materialized token lists from
         # the runner output.  Do not let a future connector path fall back to
@@ -554,7 +559,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     plane.cohort(output).fail(reason)
                 raise RuntimeError(reason)
         plane.publish_output(output)
-        output.omni_connector_output = plane.get_omni_connector_output()
+        if not isinstance(plane, RustFullDataPlane) or not plane.tp_sender:
+            output.omni_connector_output = plane.get_omni_connector_output()
         return output
 
     def release_omni_shm_resources(self, request_ids: list[str]) -> int:
@@ -567,6 +573,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             plane.check_warmup_ids(output.req_ids)
             # A warmup output may be materialized after the scheduler binds.
             output._rust_full_warmup = True
+            return
+        if isinstance(plane, RustFullDataPlane) and plane.tp_follower:
             return
         if plane is not None:
             # The materializer and transport can run after the next scheduler

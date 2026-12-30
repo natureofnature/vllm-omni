@@ -925,6 +925,10 @@ pub(crate) enum Readiness {
 }
 
 impl StageRoute {
+    pub(crate) fn permits_sender(&self, stage: u32, processor: Option<&str>) -> bool {
+        self.worker_to_diffusion() && self.stage == stage && self.processor() == processor
+    }
+
     pub(crate) fn readiness(
         &self,
         py: Python<'_>,
@@ -1145,6 +1149,18 @@ impl StageRoute {
     #[getter]
     fn needs_transport(&self) -> bool {
         self.inbound().is_some() || self.outbound().is_some()
+    }
+
+    /// H3 assembles complete conditioning only on TP rank zero. Other
+    /// worker models need a separately verified gather or receive fanout.
+    #[getter]
+    fn worker_to_diffusion(&self) -> bool {
+        self.inbound().is_none()
+            && !self.async_chunk
+            && self
+                .worker
+                .and_then(|builder| builder.input)
+                .is_some_and(|input| std::ptr::eq(input, &H3_ENCODER))
     }
 
     #[getter]

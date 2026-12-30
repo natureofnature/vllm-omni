@@ -11,7 +11,7 @@ mod output;
 mod pump;
 
 use crate::endpoint::Endpoint;
-use crate::policy::{Compiled, Counts};
+use crate::policy::{Compiled, Counts, StageRoute};
 use omni_connector_runtime::producer::{Epoch, Order, Registration, Work};
 use omni_connector_shm::transfer::monotonic;
 use output::{Batch, Commit, Request};
@@ -42,6 +42,7 @@ fn strings(items: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
 #[derive(Clone, Copy)]
 struct Role {
     stage: u32,
+    synchronous_terminal: bool,
     streaming: bool,
     resumable: bool,
     sender: bool,
@@ -62,6 +63,29 @@ enum Command {
     Reset(Epoch, usize, u64),
     Commit(Epoch, Commit),
     Terminal(Vec<Terminal>),
+}
+
+impl Command {
+    /// A stale row is excluded both from a terminal's dependencies and
+    /// from the actual send, under the same generation/revision checks.
+    fn live_owners(&self, order: &Order<Batch, Self>, ids: &mut Vec<u64>) -> bool {
+        match self {
+            Self::Register(e, _) | Self::Replay(e) | Self::Reset(e, ..) | Self::Commit(e, _) => {
+                if order.matches(e) {
+                    ids.push(e.id);
+                }
+                false
+            }
+            Self::Terminal(ts) => {
+                ids.extend(
+                    ts.iter()
+                        .filter(|t| order.terminal_matches(&t.epoch, t.revision))
+                        .map(|t| t.epoch.id),
+                );
+                true
+            }
+        }
+    }
 }
 
 struct Signals {
@@ -250,8 +274,20 @@ impl Producer {
         py: Python<'_>,
         update: impl FnOnce(&mut Shared) -> PyResult<T> + Send,
     ) -> PyResult<T> {
+        self.edit_until(py, None, update)
+    }
+
+    fn edit_until<T: Send>(
+        &self,
+        py: Python<'_>,
+        start: Option<Instant>,
+        update: impl FnOnce(&mut Shared) -> PyResult<T> + Send,
+    ) -> PyResult<T> {
         py.detach(|| {
-            let mut shared = self.lock();
+            let mut shared = match start {
+                Some(start) => self.bounded_wait(start, self.delivery, |_| true)?,
+                None => self.lock(),
+            };
             self.check_open()?;
             shared.check()?;
             self.endpoint.get().check()?;
@@ -259,6 +295,33 @@ impl Producer {
             self.notify();
             result
         })
+    }
+
+    fn bounded_wait(
+        &self,
+        start: Instant,
+        budget: Duration,
+        done: impl Fn(&Shared) -> bool,
+    ) -> PyResult<MutexGuard<'_, Shared>> {
+        // Include acquiring the queue guard in the budget. The caller
+        // fences the endpoint on timeout without waiting for a stuck pump.
+        loop {
+            self.check_open()?;
+            if let Ok(shared) = self.shared.try_lock() {
+                shared.check()?;
+                if done(&shared) {
+                    self.endpoint.get().check()?;
+                    return Ok(shared);
+                }
+            }
+            let remaining = budget.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(pyo3::exceptions::PyTimeoutError::new_err(
+                    "rust_full output queue timed out",
+                ));
+            }
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
     }
 
     fn is_live(&self, py: Python<'_>, epoch: &Epoch) -> bool {
@@ -299,7 +362,11 @@ impl Producer {
             if self.stopping.load(Ordering::Acquire) || shared.closed || shared.fault.is_some() {
                 return Ok(None);
             }
-            let work = shared.order.pop();
+            let work = if self.role.synchronous_terminal {
+                shared.order.pop_terminal(Command::live_owners)
+            } else {
+                shared.order.pop()
+            };
             self.changed.notify_all();
             if let Some(work) = work {
                 self.endpoint.get().check()?;
@@ -381,7 +448,7 @@ impl Producer {
 #[pymethods]
 impl Producer {
     #[new]
-    #[pyo3(signature=(endpoint, vllm_config, model_config, extra, processor, capacity=8))]
+    #[pyo3(signature=(endpoint, vllm_config, model_config, extra, processor, capacity=8, *, sender=None))]
     fn new(
         endpoint: Py<Endpoint>,
         vllm_config: &Bound<'_, PyAny>,
@@ -389,21 +456,32 @@ impl Producer {
         extra: &Bound<'_, PyDict>,
         processor: Option<&str>,
         capacity: usize,
+        sender: Option<(Py<StageRoute>, usize)>,
     ) -> PyResult<Self> {
         if capacity == 0 {
             return Err(PyValueError::new_err("producer capacity must be positive"));
         }
         let py = extra.py();
+        let stage = model_config.getattr("stage_id")?.extract::<u32>()?;
         let parallel = attr(vllm_config, "parallel_config")?;
+        let mut synchronous_terminal = false;
         for axis in ["tensor_parallel_size", "pipeline_parallel_size"] {
             let width = attr(&parallel, axis)?;
             if !width.is_none() && !width.eq(1)? {
+                if axis == "tensor_parallel_size"
+                    && width.extract::<usize>()? > 1
+                    && sender.as_ref().is_some_and(|(route, rank)| {
+                        *rank == 0 && route.get().permits_sender(stage, processor)
+                    })
+                {
+                    synchronous_terminal = true;
+                    continue;
+                }
                 return Err(PyValueError::new_err(
                     "rust_full requires one materializing rank (TP=PP=1)",
                 ));
             }
         }
-        let stage = model_config.getattr("stage_id")?.extract::<u32>()?;
         let streaming = attr(model_config, "async_chunk")?.is_truthy()?;
         let session = attr(model_config, "session_mode")?;
         let resumable = streaming
@@ -412,6 +490,7 @@ impl Producer {
         let policy = Compiled::select(processor, vllm_config, model_config, extra)?;
         let role = Role {
             stage,
+            synchronous_terminal,
             streaming,
             resumable,
             sender: policy.is_some(),
@@ -647,14 +726,21 @@ impl Producer {
     fn request_terminal(&self, py: Python<'_>, req_ids: &Bound<'_, PyAny>) -> PyResult<usize> {
         let mut ids = strings(req_ids)?;
         ids.sort_unstable();
-        self.edit(py, |shared| {
+        let start = self.role.synchronous_terminal.then(Instant::now);
+        let (count, wait) = self.edit_until(py, start, |shared| {
             let mut terminals = Vec::new();
+            let mut wait = Vec::new();
             for req in ids {
                 let mut prewarmed = None;
                 // A receiver can start a successor stream before an old
                 // producer's last host copy has returned. Check the endpoint
                 // first; a claimed receiver-only terminal supersedes that copy.
-                if let Some((id, stream, client, skip)) = self.endpoint.get().prewarmed(&req)? {
+                let receiver = if self.role.synchronous_terminal {
+                    None // The validated H3 TP sender has no inbound edge.
+                } else {
+                    self.endpoint.get().prewarmed(&req)?
+                };
+                if let Some((id, stream, client, skip)) = receiver {
                     if let Some(previous) = shared.order.current(&req).cloned() {
                         shared.order.invalidate(&previous);
                     }
@@ -673,13 +759,31 @@ impl Producer {
                         prewarmed,
                     });
                 }
+                if self.role.synchronous_terminal {
+                    if let Some((epoch, revision)) = shared.order.closing(&req) {
+                        wait.push((epoch.clone(), revision));
+                    }
+                }
             }
             let n = terminals.len();
             if n != 0 {
                 shared.order.command(Command::Terminal(terminals));
             }
-            Ok(n)
-        })
+            Ok((n, wait))
+        })?;
+        if let Some(start) = start.filter(|_| !wait.is_empty()) {
+            // MP drains signals on this scheduler step. Wait only for these
+            // exact terminals, including one claimed by a prior invocation.
+            py.detach(|| {
+                self.bounded_wait(start, self.delivery, |s| {
+                    wait.iter().all(|(epoch, revision)| {
+                        s.order.closing(&epoch.request) != Some((epoch, *revision))
+                    })
+                })
+                .map(drop)
+            })?;
+        }
+        Ok(count)
     }
 
     fn abort_requests(&self, py: Python<'_>, req_ids: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -737,24 +841,9 @@ impl Producer {
         if let Some(timeout) = timeout {
             let budget = Duration::try_from_secs_f64(timeout)
                 .map_err(|_| PyValueError::new_err("invalid producer drain timeout"))?;
-            // A shutdown budget includes waiting to acquire the queue
-            // guard itself. Do not run quarantine callbacks synchronously
-            // on timeout; the caller fences the endpoint with its remaining
-            // budget and then signals close().
-            return py.detach(|| loop {
-                if let Ok(shared) = self.shared.try_lock() {
-                    shared.check()?;
-                    if shared.order.pending() == 0 && !shared.processing {
-                        return self.endpoint.get().check();
-                    }
-                }
-                let remaining = budget.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Err(pyo3::exceptions::PyTimeoutError::new_err(
-                        "rust_full output queue timed out",
-                    ));
-                }
-                thread::sleep(remaining.min(Duration::from_millis(1)));
+            return py.detach(|| {
+                self.bounded_wait(start, budget, |s| s.order.pending() == 0 && !s.processing)
+                    .map(drop)
             });
         }
         let result = py.detach(|| {

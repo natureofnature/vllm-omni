@@ -137,6 +137,11 @@ def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, inpu
     if local:
         parallel = model_executor.vllm_config.parallel_config
         local = parallel.tensor_parallel_size == 1 and parallel.pipeline_parallel_size == 1
+    if strict and not local:
+        from vllm_omni.worker.rust_sender import bind_sender_ranks
+
+        bind_sender_ranks(model_executor)
+        return False
     if strict:
         try:
             if not local or not callable(sink) or getattr(data_plane, "backend", None) != "rust_full":

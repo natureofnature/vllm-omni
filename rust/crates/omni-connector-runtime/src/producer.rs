@@ -163,6 +163,13 @@ impl<P, C> Order<P, C> {
         })
     }
 
+    /// Include a terminal already claimed by the pump. Its disposition is
+    /// final only after the publication/inline decision and retirement.
+    pub fn closing(&self, request: &str) -> Option<(&Epoch, u64)> {
+        let live = self.active.get(request)?;
+        live.closing.then_some((&live.epoch, live.revision))
+    }
+
     /// Once EOF can reach the wire, admitting another segment on this
     /// stream would let terminal cleanup remove a newly accepted generation.
     /// None denotes an explicit, final scheduler commit on a sticky stream.
@@ -213,6 +220,59 @@ impl<P, C> Order<P, C> {
 
     pub fn command(&mut self, command: C) {
         self.queue.push_back(Entry::Control(command));
+    }
+
+    /// Synchronous full-payload senders may reach a live, unresolved host
+    /// copy unrelated to their terminal. Recompute the terminal's earlier
+    /// dependencies at each blocked head: abort and replacement can remove a
+    /// peer without releasing a shared batch. Move only the first eligible
+    /// entry, keeping every cohort and every live stream in order.
+    pub fn pop_terminal(
+        &mut self,
+        owners: impl Fn(&C, &Self, &mut Vec<u64>) -> bool,
+    ) -> Option<Work<P, C>> {
+        if let Some(work) = self.pop() {
+            return Some(work);
+        }
+        let mut ids = Vec::new();
+        let first = self.queue.iter().enumerate().find_map(|(index, entry)| {
+            let Entry::Control(control) = entry else {
+                return None;
+            };
+            ids.clear();
+            if !owners(control, self, &mut ids) || ids.is_empty() {
+                return None;
+            }
+            let mut needed: HashSet<_> = ids.drain(..).collect();
+            let mut first = index;
+            for (idx, prior) in self.queue.iter().enumerate().take(index).rev() {
+                ids.clear();
+                match prior {
+                    Entry::Reserved(batch) => ids.extend(
+                        batch
+                            .owners
+                            .iter()
+                            .flatten()
+                            .filter(|e| self.matches(e))
+                            .map(|e| e.id),
+                    ),
+                    Entry::Control(c) => {
+                        owners(c, self, &mut ids);
+                    }
+                }
+                if ids.iter().any(|id| needed.contains(id)) {
+                    if matches!(prior, Entry::Reserved(batch) if batch.payload.is_none()) {
+                        return None;
+                    }
+                    needed.extend(ids.iter().copied());
+                    first = idx;
+                }
+            }
+            Some(first)
+        })?;
+        let entry = self.queue.remove(first)?;
+        self.queue.push_front(entry);
+        self.pop()
     }
 
     pub fn full(&self) -> bool {
@@ -442,6 +502,46 @@ mod tests {
         ));
         assert_eq!(order.reserve(vec!["r".into()]), Ok(0));
         assert!(order.finish(&epoch));
+    }
+
+    #[test]
+    fn synchronous_terminal_keeps_transitive_cohort_dependencies() {
+        let mut order = Order::<u32, u64>::new(5);
+        for (request, id) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+            assert!(order.open(owner(request, id)));
+        }
+        let mut put = |row: &[&str], data| {
+            let ids: Vec<_> = row.iter().map(|s| s.to_string()).collect();
+            let key = order.reserve(ids.clone()).unwrap();
+            if data != 0 {
+                order.publish(key, &ids, &mut Some(data)).unwrap();
+            }
+            key
+        };
+        let unrelated = put(&["d"], 0);
+        let blocked = put(&["c"], 0);
+        put(&["b", "c"], 2);
+        put(&["a", "b"], 3);
+        put(&["b"], 4);
+        order.command(1);
+        fn owners(epoch: &u64, _: &Order<u32, u64>, ids: &mut Vec<u64>) -> bool {
+            ids.push(*epoch);
+            true
+        }
+        assert!(order.pop_terminal(owners).is_none());
+        order.publish(blocked, &["c".into()], &mut Some(1)).unwrap();
+        for expected in 1..=3 {
+            assert!(
+                matches!(order.pop_terminal(owners), Some(Work::Batch(_, data)) if data == expected)
+            );
+        }
+        assert!(matches!(order.pop_terminal(owners), Some(Work::Control(1))));
+        assert!(order.pop_terminal(owners).is_none());
+        order
+            .publish(unrelated, &["d".into()], &mut Some(5))
+            .unwrap();
+        assert!(matches!(order.pop(), Some(Work::Batch(_, 5))));
+        assert!(matches!(order.pop(), Some(Work::Batch(_, 4))));
     }
 
     #[test]
