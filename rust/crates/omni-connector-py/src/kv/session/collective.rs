@@ -435,14 +435,20 @@ impl Groups {
         if !self.vote(py, active, vote)? && result.is_ok() {
             return Err(failed("peer failed receiving or applying KV"));
         }
-        result.map(|saved| {
-            if let Some(saved) = saved {
-                saved.commit();
-                true
-            } else {
-                false
+        if let Some(saved) = result? {
+            // Only the one-rank Store profile has an expiry. Receipt
+            // validation calls Python request accessors and may have
+            // stalled. Keep the rollback guard until the actual commit.
+            if let Some(end) = plan.admission.as_ref().and_then(|a| a.expires.get()) {
+                if monotonic()? >= end {
+                    return Err(failed("Store cache expired before commit"));
+                }
             }
-        })
+            saved.commit();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 }
 

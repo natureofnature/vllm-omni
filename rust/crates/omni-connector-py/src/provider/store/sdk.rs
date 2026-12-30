@@ -110,7 +110,7 @@ fn sdk<'py>(
 }
 
 pub(in crate::provider) struct Client {
-    config: Config,
+    pub(super) config: Config,
     object: Py<PyAny>,
     write_mode: Py<PyAny>,
     modern: bool,
@@ -232,6 +232,15 @@ impl Client {
             dest.copy_from_slice(data);
             Ok(())
         })?;
+        self.put_bytes(py, key, &bytes)
+    }
+
+    pub(super) fn put_bytes(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        bytes: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
         let args = (key, bytes, self.write_mode.bind(py));
         if self.mooncake() {
             let rc = self.object.bind(py).call_method1("put", args)?;

@@ -39,7 +39,7 @@ def _deploy(name, monkeypatch, stack, native, *, atomic=False, path=None, prefet
     for provider in transfer.connectors.values():
         if port:
             provider.extra.update(host=mixed.device.HOST, zmq_port=port - 100, metadata_query_timeout_ms=500)
-        else:
+        elif provider.name == "SharedMemoryConnector":
             provider.extra.update(atomic_chunk_shm=atomic)
     specs = []
     for i, stage in enumerate(stages):

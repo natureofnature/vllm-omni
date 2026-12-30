@@ -131,6 +131,7 @@ class DiffusionBinding:
     request_edge: Any = None
     cache_identity: str | None = None
     cache_contact: tuple[str, int] | None = None
+    cache_store: tuple[str, str, str, int] | None = None
 
     @property
     def request_signature(self) -> str | None:
@@ -542,8 +543,9 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
                 or workers[index - 1][0]["atomic"] != rows[0]["atomic"]
             ):
                 raise ValueError(f"Conflicting diffusion providers or payload fields at stage {index}")
-        identity, contact = None, None
+        identity, contact, store = None, None, None
         if edge is not None and edge.cache:
+            from vllm_omni.distributed.omni_connectors.utils.ordered import STORES
             from vllm_omni.worker.rust_request import verify_request
 
             identity, contact = verify_request(
@@ -551,10 +553,10 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
             )
             if local["inbound_identity"] != identity:
                 raise RuntimeError("Native KV identity disagrees with diffusion owner")
-            if local["provider"] == "MooncakeTransferEngineConnector":
+            if local["provider"] == "MooncakeTransferEngineConnector" or local["provider"] in STORES:
                 from vllm_omni.worker.rust_request import authorize_cache_pairs
 
-                await authorize_cache_pairs(pools[index - 1], pools[index], cache_ranks, rows)
+                store = await authorize_cache_pairs(pools[index - 1], pools[index], cache_ranks, rows)
         binding = DiffusionBinding(
             index,
             tuple(local["inputs"]),
@@ -564,6 +566,7 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
             edge,
             identity,
             contact,
+            store,
         )
         existing = getattr(pools[index], "_native_diffusion_binding", None)
         if existing is not None and binding != existing:

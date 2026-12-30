@@ -126,7 +126,7 @@ impl<'py> Reads<'_, 'py> {
         plan: &Plan,
         device: Option<&Bound<'py, PyAny>>,
         edge: (&str, &str),
-        end: Duration,
+        mut end: Duration,
         background: Option<&Arc<str>>,
     ) -> PyResult<Option<Batch<'py>>> {
         let endpoint = self.session.endpoint()?;
@@ -199,7 +199,20 @@ impl<'py> Reads<'_, 'py> {
                                 return Err(invalid("KV frame exceeds registered length"));
                             }
                         }
-                        let decoded = wire::decode(frame).and_then(|p| {
+                        let decoded = if let Some(link) = self.session.store_link() {
+                            self.session.state.lock().unwrap().store.charge(link, n)?;
+                            let packet = store::decode(frame, &slot.key, link, plan)?;
+                            // Earlier source expiry limits all sibling probes.
+                            if let Some(expiry) =
+                                plan.admission.as_ref().and_then(|a| a.expires.get())
+                            {
+                                end = end.min(expiry);
+                            }
+                            Ok(packet)
+                        } else {
+                            wire::decode(frame)
+                        }
+                        .and_then(|p| {
                             if p.request != plan.ids[slot.id] {
                                 return Err(invalid("KV request ID mismatch"));
                             }
@@ -236,9 +249,10 @@ impl<'py> Reads<'_, 'py> {
             }
             if remaining > 0 {
                 let interval = wait.min(end - now);
+                let request = plan.request.as_str();
                 py.detach(|| {
                     let guard = self.session.state.lock().unwrap();
-                    if !guard.cancelled(background, &plan.request) {
+                    if !guard.cancelled(background, request) {
                         drop(self.session.changed.wait_timeout(guard, interval).unwrap());
                     }
                 });

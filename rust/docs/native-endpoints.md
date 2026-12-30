@@ -115,6 +115,9 @@ and payload codec. Install the corresponding vendor SDK on each process
 that opens a client. Rust imports the SDK at client creation. The Python
 connector registry and serializer are outside this path.
 
+For the experimental TP1 handoff see [request KV caches](#experimental-store-request-kv-caches).
+Ordinary endpoint operations use the following conventions.
+
 | Provider | SDK module | Wire key | Read behavior |
 | --- | --- | --- | --- |
 | Mooncake Store | `mooncake.store` or older `mooncake` | `key@from_to` | At most 20 attempts, 50 ms apart |
@@ -166,6 +169,66 @@ delay process exit despite the bounded drain. During interpreter shutdown,
 once Python's main thread has stopped, an `atexit` close runs SDK teardown
 inline because starting a new thread is unsafe at that point.
 
+### Experimental Store request KV caches
+
+Under `rust_full`, the `alpamayo2_edge`, `alpamayo2_super`, `bagel` and
+`bagel_think` request graphs support a dedicated local Store with one
+sender and one receiver. Both stages use TP1, one replica, synchronous
+handoff and a shared Linux boot and monotonic time namespace. Keep
+`enable_kv_async_prefetch` disabled. Start an isolated, disposable Store
+service on this host. Reference the same named connector from stage 0
+(`output_connectors.to_stage_1`) and stage 1 (`input_connectors.from_stage_0`).
+
+```yaml
+connectors:
+  cache:
+    name: MooncakeStoreConnector
+    extra:
+      implementation: rust
+      host: 127.0.0.1
+      master: "127.0.0.1:50051"
+      metadata_server: "http://127.0.0.1:8080/metadata"
+      proto: tcp
+      experimental_store_cache: {max_keys: 128, max_bytes: 268435456, ttl_ms: 30000}
+```
+
+For `YuanrongConnector`, replace the three Mooncake settings after `host`
+with `port: 35001`. Adjust the ports for the local service. Both profiles
+require the literal loopback address. Keep all service and worker traffic
+on a trusted host. The checksums detect corruption and key substitution.
+They provide no authentication.
+
+Choose positive integer limits. Each launch admits up to `max_keys` (at
+most 65,536) physical streams and charges up to `max_bytes` (at most
+1 TiB) for framed payloads, including uncertain writes. Each sample or
+classifier-free guidance branch costs a separate key. Release, abort
+and expiry never refund these budgets. Exhaustion requires a fresh
+launch. Allow additional space for service metadata and local buffers.
+
+Each cache sender admits one SDK write at a time. If a cancelled PUT
+is still running, the next send fails immediately with
+`Store cache write slot unavailable`. Its key and attempted bytes remain
+charged. Wait until `health()["outstanding_writes"]` reaches zero before
+admitting fresh work on a healthy endpoint. A PUT timeout stops the
+endpoint. The session's `store_fences` counts all reserved, active,
+retryable, published, consumed, failed and aborted keys.
+
+The controller verifies the live endpoint profiles before exchanging
+per-launch identifiers. Rust binds both identifiers and the deployment
+scope to the physical key. Each frame carries its key digest, length,
+integrity digest and expiry. The earlier of publication and handoff
+deadlines limits the entire group. A confirmed miss can be retried with
+the original ticket. Corruption, a partial claim or an uncertain SDK
+outcome terminates the group. The receiver installs a complete group once.
+
+`ttl_ms` (at most 600,000) limits logical access. Store eviction can lose
+unread data earlier, including when a contributing sender exits. No path
+deletes keys or guarantees service retention through sender exit. Keep
+both ranks alive through delivery, close and drain each endpoint, then
+tear down the isolated service to reclaim retained objects. A stalled
+SDK call holds its client and buffers until return. Treat a failed drain
+as an outstanding operation and supervise the ranks accordingly.
+
 ## Verification
 
 Run these checks from the repository root after building the extension.
@@ -174,6 +237,7 @@ Run these checks from the repository root after building the extension.
 python -c 'import _omni_shm as m; assert m.NATIVE_ENDPOINT_API_VERSION == 1'
 python -m pytest -q tests/distributed/omni_connectors/test_native_endpoint.py
 python -m pytest -q tests/distributed/omni_connectors/test_native_stores.py
+python -m pytest -q tests/worker/test_rust_store_cache.py
 ```
 
 The tests exercise both directions with a Python peer, the four layouts,

@@ -30,6 +30,39 @@ use std::time::{Duration, Instant};
 const STARTUP: Duration = Duration::from_secs(30);
 
 impl super::NativeEndpoint {
+    pub(crate) fn store_cache_profile(
+        name: &str,
+        extra: &Bound<'_, PyDict>,
+        stage: u32,
+        owner: Option<&Self>,
+    ) -> PyResult<(String, String, super::StoreLimits)> {
+        let invalid = || PyValueError::new_err("invalid or mismatched Store cache profile");
+        let spec = Spec::parse(name, extra)?;
+        let Kind::Store(config) = &spec.kind else {
+            return Err(invalid());
+        };
+        let scope = spec
+            .scope
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(invalid)?;
+        let limits = super::StoreLimits::parse(extra, config)?.ok_or_else(invalid)?;
+        let identity = Identity::new(name, 0, 1, scope, &spec, extra)?;
+        if identity.credentials || spec.stage.is_some_and(|id| id != stage) {
+            return Err(invalid());
+        }
+        if let Some(endpoint) = owner {
+            let live = endpoint.lease(extra.py())?;
+            let super::Provider::Store(store) = &*live else {
+                return Err(invalid());
+            };
+            if !store.matches(config, limits) || endpoint.stage_id != i64::from(stage) {
+                return Err(invalid());
+            }
+        }
+        Ok((identity.shared, identity.local, limits))
+    }
+
     /// Measure the effective provider contract on the endpoint owning
     /// the I/O. A device handoff carries its exact peer separately.
     pub(crate) fn payload_identity(

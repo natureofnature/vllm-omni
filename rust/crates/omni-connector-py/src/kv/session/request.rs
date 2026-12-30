@@ -415,8 +415,13 @@ impl Session {
                 (flight, read_plan()?)
             };
             flight.bind(&plan.ids)?;
+            flight.admit_store(&plan)?;
             flight.check()?;
-            Ok(Some((flight, plan, deadline(self.cfg.timeout)?)))
+            let mut end = deadline(self.cfg.timeout)?;
+            if let Some(expiry) = plan.admission.as_ref().and_then(|a| a.expires.get()) {
+                end = end.min(expiry);
+            }
+            Ok(Some((flight, plan, end)))
         })();
         if distributed {
             let local = prepared
@@ -437,6 +442,11 @@ impl Session {
                 .check()
                 .and_then(|()| self.local(req, &plan, device, end))
         };
+        if matches!(result, Ok(None)) {
+            // A required prefix must still fail this forward. Only a
+            // proven empty read can be tried again on the same ticket.
+            flight.store_miss();
+        }
         let applied = if distributed {
             self.groups
                 .distribute(req, self.cfg.topo, &flight, &plan, result, device)

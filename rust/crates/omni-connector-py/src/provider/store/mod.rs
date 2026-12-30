@@ -4,11 +4,13 @@
 //! Native store keys, retries, payloads and operation lifetimes. Services
 //! own eviction. Neither store consumes a key on read.
 
+mod cache;
 pub(super) mod sdk;
 mod workers;
 
 use super::{permanent, Get, Put};
 use crate::codec;
+pub(crate) use cache::Limits;
 use omni_connector_runtime::kv::lease::{ReadLease, Waiter};
 use omni_connector_shm::transfer::{monotonic, Deadline};
 use pyo3::exceptions::{PyAttributeError, PyException, PyTypeError};
@@ -57,6 +59,7 @@ impl Waiter for Read {
 #[derive(Default)]
 struct Active {
     closed: bool,
+    cache_put: Option<(Arc<ReadLease>, Duration)>,
     reads: HashMap<String, Arc<Read>>,
     writes: HashSet<String>,
 }
@@ -76,6 +79,7 @@ impl Drop for Retirement {
 }
 
 pub(super) struct Store {
+    pub(super) cache: Option<Limits>,
     client: sdk::Client,
     retirement: Retirement,
     active: Mutex<Active>,
@@ -86,8 +90,18 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub fn open(py: Python<'_>, config: Config, workers: &Arc<Workers>) -> PyResult<Arc<Self>> {
+    pub fn matches(&self, cfg: &Config, limits: Limits) -> bool {
+        &self.client.config == cfg && self.cache == Some(limits)
+    }
+
+    pub fn open(
+        py: Python<'_>,
+        config: Config,
+        workers: &Arc<Workers>,
+        cache: Option<Limits>,
+    ) -> PyResult<Arc<Self>> {
         Ok(Arc::new(Self {
+            cache,
             client: sdk::Client::open(py, config)?,
             retirement: Retirement(Arc::downgrade(workers)),
             active: Mutex::default(),
@@ -158,6 +172,7 @@ impl Store {
         // An RPC already in progress can outlive it; only an explicit
         // caller deadline stops waiting for that RPC.
         let (attempts, delay, until) = match self.client.key_wait_ms() {
+            _ if self.cache.is_some() => (1, Duration::ZERO, None),
             Some(ms) if ms > 0 => (
                 usize::MAX,
                 Duration::from_millis(10),
@@ -199,13 +214,31 @@ impl Store {
             }
             match raw {
                 Ok(Some(raw)) => {
+                    if let Some(limits) = self.cache {
+                        // The cache session verifies the generation, extent
+                        // and checksum before decoding this packed frame.
+                        let bytes = if let Ok(data) = raw.cast::<PyBytes>() {
+                            data.clone()
+                        } else {
+                            let view = PyMemoryView::from(&raw)?;
+                            if view.getattr("nbytes")?.extract::<u64>()? > limits.max_bytes {
+                                return Err(permanent(py, "oversize Store cache buffer"));
+                            }
+                            view.call_method0("tobytes")?.cast_into::<PyBytes>()?
+                        };
+                        let n = bytes.as_bytes().len();
+                        if n as u64 > limits.max_bytes {
+                            return Err(permanent(py, "oversize Store cache frame"));
+                        }
+                        return Ok(Some((bytes.into_any().unbind(), n)));
+                    }
                     let decoded = decode(py, &raw).map_err(|e| {
                         permanent(py, format!("invalid store payload for {key:?}: {e}"))
                     })?;
                     return Ok(Some(decoded));
                 }
                 Err(e) => {
-                    if sdk_contract_error(py, &e) {
+                    if self.cache.is_some() || sdk_contract_error(py, &e) {
                         return Err(permanent(py, e));
                     }
                     if !self.client.mooncake() || !e.is_instance_of::<PyException>(py) {
@@ -315,6 +348,12 @@ impl Store {
         end: Deadline,
         lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Get> {
+        if self.cache.is_some() && lease.is_none() {
+            return Err(permanent(
+                py,
+                "Store cache requires a native request admission",
+            ));
+        }
         let result = self.read(py, logical, key, end, lease);
         match &result {
             Ok(None) => {
@@ -338,8 +377,13 @@ impl Store {
     pub fn stop(&self) {
         let mut active = self.active.lock().unwrap();
         active.closed = true;
+        let wake = active.cache_put.as_ref().map(|(lease, _)| lease.revoke());
         for read in active.reads.values_mut() {
             read.wake();
+        }
+        drop(active);
+        if let Some(wake) = wake {
+            wake.notify();
         }
     }
 
@@ -351,7 +395,7 @@ impl Store {
         let last_error = self.last_error.lock().unwrap().clone();
         metrics.set_item("last_sdk_error", last_error)?;
         let now = monotonic()?;
-        let (reads, writes, abandoned) = {
+        let (reads, writes, abandoned, closed) = {
             let active = self.active.lock().unwrap();
             let abandoned = active
                 .reads
@@ -360,8 +404,20 @@ impl Store {
                     r.reply.lock().unwrap().is_none() || r.end.is_some_and(|limit| now >= limit)
                 })
                 .count();
-            (active.reads.len(), active.writes.len(), abandoned)
+            (
+                active.reads.len(),
+                active.writes.len() + usize::from(active.cache_put.is_some()),
+                abandoned,
+                active.closed
+                    || active
+                        .cache_put
+                        .as_ref()
+                        .is_some_and(|(_, end)| now >= *end),
+            )
         };
+        if self.cache.is_some() && closed {
+            metrics.set_item("status", "unhealthy")?;
+        }
         metrics.set_item("abandoned_reads", abandoned)?;
         metrics.set_item("outstanding_reads", reads)?;
         metrics.set_item("outstanding_writes", writes)

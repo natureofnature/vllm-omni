@@ -83,7 +83,7 @@ impl Row {
             if let Some(binding) = &session.binding {
                 let row = required(finished, &id)?.cast_into::<PyDict>()?;
                 let stream = required(&row, "_native_kv_stream")?.extract::<String>()?;
-                let wire = binding.wire(&id, &stream);
+                let wire = binding.wire(&id, &stream)?;
                 Ok((wire, Some(session.start_send(&id, stream)?)))
             } else {
                 Ok((resolve(&id, sources)?, None))
@@ -242,6 +242,37 @@ impl Session {
         frame: &Bound<'_, PyAny>,
         token: Option<&outbox::Token>,
     ) -> PyResult<CachePublication> {
+        if let Some(link) = self.store_link() {
+            let token = token.ok_or_else(|| invalid("missing Store cache owner"))?;
+            let end = link.end()?;
+            let bytes = store::frame(
+                frame.cast::<PyBytes>()?,
+                key,
+                end,
+                link.profile.limits.max_bytes,
+            )?;
+            self.check()?;
+            if !self.send_live(token, None) {
+                return Err(failed("Store cache owner retired"));
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .store
+                .write(link, &token.stream, bytes.as_bytes().len())?;
+            let result = self.endpoint()?.publish_store_frame(
+                py,
+                key,
+                bytes.unbind(),
+                &token.generation,
+                end,
+            );
+            let mut state = self.state.lock().unwrap();
+            state.store.finish_write(&token.stream, result.is_ok());
+            result?;
+            state.sent += 1;
+            return Ok(CachePublication::Retained);
+        }
         let (from, to) = self.cfg.edge()?;
         for attempt in 0..3 {
             self.check()?;

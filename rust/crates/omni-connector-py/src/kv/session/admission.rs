@@ -17,7 +17,14 @@ pub(super) struct Binding {
     pub identity: String,
     per_sample: bool,
     pub collector: bool,
-    nixl: bool,
+    provider: Provider,
+}
+
+enum Provider {
+    Shm,
+    Nixl,
+    Paired,
+    Store(Box<store::Link>),
 }
 
 fn mismatch() -> PyErr {
@@ -44,12 +51,20 @@ pub(super) fn valid_stream(owner: &str, stream: &str, collector: bool) -> bool {
 }
 
 impl Binding {
+    pub fn store(&self) -> Option<&store::Link> {
+        match &self.provider {
+            Provider::Store(link) => Some(link),
+            _ => None,
+        }
+    }
+
     pub fn new(
         py: Python<'_>,
         edge: &RequestEdge,
         cfg: &Settings,
         endpoint: &NativeEndpoint,
         per_sample: bool,
+        config: &Bound<'_, PyDict>,
     ) -> PyResult<Self> {
         let (source_tp, target_tp, _) = cfg.topo.sizes();
         let expected = if cfg.send { "sender" } else { "receiver" };
@@ -63,10 +78,6 @@ impl Binding {
             || cfg.role.as_deref() != Some(expected)
             || source_tp != edge.source_tp
             || target_tp != edge.target_tp
-            || !(matches!(
-                endpoint.provider_name(),
-                "SharedMemoryConnector" | "NixlConnector"
-            ) || (cfg.tp_pair && edge.hunyuan_tp2() && cfg.paired()))
             || cfg.connector.as_deref() != Some(endpoint.provider_name())
         {
             return Err(mismatch());
@@ -79,26 +90,42 @@ impl Binding {
         let identity = endpoint
             .payload_identity(py, (0, 1), cfg.recv as u32, scope)?
             .ok_or_else(mismatch)?;
+        let provider = match endpoint.provider_name() {
+            "SharedMemoryConnector" => Provider::Shm,
+            "NixlConnector" => Provider::Nixl,
+            _ if cfg.tp_pair && edge.hunyuan_tp2() && cfg.paired() => Provider::Paired,
+            "MooncakeStoreConnector" | "YuanrongConnector" if edge.store_cache() => {
+                let profile = store::Profile::parse(config, cfg.recv as u32, Some(endpoint))?;
+                if profile.identity != identity {
+                    return Err(mismatch());
+                }
+                Provider::Store(Box::new(store::Link::open(profile, cfg.send)?))
+            }
+            _ => return Err(mismatch()),
+        };
         Ok(Self {
             edge: edge.signature.clone(),
             identity,
             per_sample: edge.per_sample,
             collector: edge.collector.is_some(),
-            nixl: endpoint.provider_name() == "NixlConnector",
+            provider,
         })
     }
 
-    pub fn wire(&self, owner: &str, stream: &str) -> String {
+    pub fn wire(&self, owner: &str, stream: &str) -> PyResult<String> {
         // Fixed-width ASCII prefix. The rest is the exact local worker ID
         // (including sample index or CFG role), never a path component.
         let mut digest = Sha256::new();
         digest.update(b"omni-kv-admission-1");
         digest.update(self.edge.as_bytes());
         digest.update(self.identity.as_bytes());
+        if let Some(store) = self.store() {
+            digest.update(store.generation()?.as_bytes());
+        }
         digest.update([stream.len() as u8]);
         digest.update(stream.as_bytes());
         digest.update(owner.as_bytes());
-        format!("{:x}", digest.finalize())
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     pub fn check_stream(&self, owner: &str, stream: &str) -> PyResult<()> {
@@ -119,12 +146,14 @@ struct Ticket {
     samples: Vec<Stream>,
     companions: BTreeMap<String, Stream>,
     contact: Option<Contact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store: Option<store::Ticket>,
 }
 
 impl Ticket {
     fn validate(&self, per_sample: bool, collector: bool) -> PyResult<()> {
         let n = self.samples.len();
-        if self.version != 1
+        if self.version != if self.store.is_some() { 2 } else { 1 }
             || !hex(&self.edge, 64)
             || !hex(&self.identity, 64)
             || self.request.is_empty()
@@ -162,6 +191,7 @@ impl Ticket {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn issue<'py>(
     py: Python<'py>,
     edge: &RequestEdge,
@@ -170,18 +200,20 @@ pub(super) fn issue<'py>(
     samples: Vec<Stream>,
     companions: BTreeMap<String, Stream>,
     contact: Option<Contact>,
+    store: Option<store::Peers>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    if !edge.cache {
+    if !edge.cache || store.is_some() && (!edge.store_cache() || contact.is_some()) {
         return Err(mismatch());
     }
     let ticket = Ticket {
-        version: 1,
+        version: if store.is_some() { 2 } else { 1 },
         edge: edge.signature.clone(),
         identity,
         request,
         samples,
         companions,
         contact,
+        store: store.map(store::Ticket::issue).transpose()?,
     };
     ticket.validate(edge.per_sample, edge.collector.is_some())?;
     let bytes = serde_json::to_vec(&ticket).map_err(|_| mismatch())?;
@@ -193,6 +225,7 @@ pub(super) struct Claim {
     pub request: String,
     pub tag: String,
     pub address: Option<Address>,
+    pub expires: std::cell::Cell<Option<Duration>>,
 }
 
 fn field<'py>(req: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
@@ -244,10 +277,15 @@ impl Plan {
             || ticket.identity != binding.identity
             || ticket.samples.len() != self.primary
             || ticket.companions.len() != self.roles.len()
-            || binding.nixl != ticket.contact.is_some()
+            || matches!(binding.provider, Provider::Nixl) != ticket.contact.is_some()
         {
             return Err(mismatch());
         }
+        let expires = match (binding.store(), ticket.store.as_ref()) {
+            (Some(link), Some(receipt)) => Some(receipt.validate(link)?),
+            (None, None) => None,
+            _ => return Err(mismatch()),
+        };
         let address = sender_address(req)?;
         if ticket.contact != address.as_ref().map(|a| (a.host.clone(), a.port)) {
             return Err(mismatch());
@@ -256,19 +294,20 @@ impl Plan {
             .samples
             .iter()
             .map(|(o, w)| binding.wire(o, w))
-            .collect::<Vec<_>>();
+            .collect::<PyResult<Vec<_>>>()?;
         for (role, id) in self.roles.iter().zip(&self.ids[self.primary..]) {
             let (owner, wire) = ticket.companions.get(role).ok_or_else(mismatch)?;
             if owner != id {
                 return Err(mismatch());
             }
-            ids.push(binding.wire(owner, wire));
+            ids.push(binding.wire(owner, wire)?);
         }
         self.admission = Some(Claim {
             logical_ids: std::mem::take(&mut self.ids),
             request: ticket.request,
             tag,
             address,
+            expires: std::cell::Cell::new(expires),
         });
         self.request = ids[0].clone();
         self.ids = ids;
@@ -277,6 +316,11 @@ impl Plan {
 
     pub(super) fn check_tag(&self, req: &Bound<'_, PyAny>) -> PyResult<()> {
         if let Some(claim) = &self.admission {
+            if let Some(end) = claim.expires.get() {
+                if monotonic()? >= end {
+                    return Err(mismatch());
+                }
+            }
             if !req.is_instance_of::<PyDict>() {
                 let live = Plan::read(req, &claim.request, !self.roles.is_empty())?;
                 if live.ids != claim.logical_ids

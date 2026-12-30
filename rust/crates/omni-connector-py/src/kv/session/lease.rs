@@ -12,6 +12,8 @@ pub(super) struct Flight<'a> {
     lease: Arc<ReadLease>,
     aliases: Vec<String>,
     settled: bool,
+    store_ticket: Option<store::Retry>,
+    retry: bool,
 }
 
 impl State {
@@ -71,6 +73,8 @@ impl Session {
             lease,
             aliases: Vec::new(),
             settled: false,
+            store_ticket: None,
+            retry: false,
         })
     }
 
@@ -80,6 +84,18 @@ impl Session {
             let mut s = self.state.lock().unwrap();
             s.settle_revocations();
             s.stage.abort(ids);
+            if self.cfg.recv && self.store_link().is_some() {
+                s.store.abort_retries(ids);
+            }
+            if self.cfg.send && self.store_link().is_some() {
+                let State { outbox, store, .. } = &mut *s;
+                for (stream, token) in outbox {
+                    if ids.contains(&token.owner) || ids.contains(stream) {
+                        wake.push(token.generation.revoke());
+                        store.cancel(stream);
+                    }
+                }
+            }
             let admitted: HashSet<String>;
             let ids = if self.binding.is_some() && self.cfg.recv {
                 admitted = s
@@ -145,6 +161,29 @@ impl Session {
 }
 
 impl Flight<'_> {
+    pub fn admit_store(&mut self, plan: &Plan) -> PyResult<()> {
+        let Some(link) = self.session.store_link() else {
+            return Ok(());
+        };
+        let claim = plan
+            .admission
+            .as_ref()
+            .ok_or_else(|| invalid("missing Store cache ticket"))?;
+        let token = self
+            .session
+            .state
+            .lock()
+            .unwrap()
+            .store
+            .read(link, &plan.ids, claim)?;
+        self.store_ticket = Some(token);
+        Ok(())
+    }
+
+    pub fn store_miss(&mut self) {
+        self.retry = self.store_ticket.is_some() && !self.lease.issued();
+    }
+
     /// Keep the companion and sample IDs reserved through attachment and
     /// the last collective, including on ranks which never call fetch().
     pub fn bind(&mut self, ids: &[String]) -> PyResult<()> {
@@ -198,6 +237,13 @@ impl Flight<'_> {
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut s = self.session.state.lock().unwrap();
+        if let Some(token) = &self.store_ticket {
+            let aborted = self.lease.revoked() || s.closed;
+            for key in std::iter::once(&self.request).chain(self.aliases.iter()) {
+                s.store
+                    .finish_read(key, aborted, self.settled, self.retry.then_some(token));
+            }
+        }
         for id in &self.aliases {
             s.aliases.remove(id);
         }
@@ -206,6 +252,7 @@ impl Drop for Flight<'_> {
             .is_some_and(|l| Arc::ptr_eq(&l, &self.lease))
             && !self.lease.revoked()
             && !self.settled
+            && self.session.store_link().is_none()
             && !s.closed
         {
             s.poisoned.insert(self.request.to_owned());

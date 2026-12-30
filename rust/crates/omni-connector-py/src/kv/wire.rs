@@ -569,6 +569,10 @@ fn unpack<'py>(torch: &Bound<'py, PyModule>, storage: Storage<'_, 'py>) -> PyRes
     Ok(data)
 }
 
+pub(super) fn decode_host<'py>(py: Python<'py>, bytes: &[u8]) -> PyResult<Packet<'py>> {
+    unpack(&py.import("torch")?, Storage::Host(bytes))
+}
+
 pub(super) fn decode<'py>(raw: &Bound<'py, PyAny>) -> PyResult<Packet<'py>> {
     let py = raw.py();
     let torch = py.import("torch")?;

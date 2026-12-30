@@ -24,6 +24,7 @@ mod request;
 mod send;
 mod settings;
 mod stage;
+mod store;
 
 pub(super) use stage::StageTransfer;
 
@@ -83,6 +84,7 @@ fn attr<'py>(object: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'p
 #[derive(Default)]
 struct State {
     stage: stage::Ownership,
+    store: store::Ledger,
     outbox: HashMap<String, outbox::Lease>,
     receive_owners: HashMap<String, String>,
     collective: bool,
@@ -116,6 +118,9 @@ struct Session {
 }
 
 impl Session {
+    fn store_link(&self) -> Option<&store::Link> {
+        self.binding.as_ref()?.store()
+    }
     fn detached_api(&self) -> PyResult<()> {
         if self.binding.is_some() {
             return Err(invalid(
@@ -272,9 +277,23 @@ impl KVTransfer {
                         .ok_or_else(|| invalid("missing activated cache endpoint"))?
                         .get(),
                     settings::flag(config, "per_sample_kv")?,
+                    config,
                 )
             })
             .transpose()?;
+        if binding
+            .as_ref()
+            .and_then(admission::Binding::store)
+            .is_some()
+            && (groups.world.size != 1
+                || groups.tp.size != 1
+                || groups.cfg.size != 1
+                || groups.sp.size != 1)
+        {
+            return Err(invalid(
+                "Store cache requires a single local rank per stage",
+            ));
+        }
         Ok(Self(Arc::new(Session {
             cfg,
             binding,
@@ -336,6 +355,9 @@ impl KVTransfer {
         out.set_item("scope", scope)?;
         out.set_item("provider", endpoint.provider_name())?;
         out.set_item("identity", identity)?;
+        if let Some(link) = binding.store() {
+            link.report(&out)?;
+        }
         #[cfg(feature = "control-zmq")]
         if cfg.send && endpoint.provider_name() == "NixlConnector" {
             out.set_item("contact", endpoint.get_connection_info(py)?)?;
@@ -374,9 +396,15 @@ impl KVTransfer {
         NativeEndpoint::projected_cache_pair(&extra, stage, rank)
     }
 
-    /// Install a per-rank peer after the controller has all four startup
-    /// receipts. No address is ever taken from a model request.
-    #[cfg(feature = "control-zmq")]
+    #[staticmethod]
+    fn _store_cache_declaration(
+        config: &Bound<'_, PyDict>,
+        stage: u32,
+    ) -> PyResult<store::Description> {
+        Ok(store::Profile::parse(config, stage, None)?.describe())
+    }
+
+    /// Install peers only after the controller has every startup receipt.
     fn authorize_cache_pair(&self, py: Python<'_>, peers: &Bound<'_, PyList>) -> PyResult<usize> {
         self.0.check()?;
         let cfg = &self.0.cfg;
@@ -384,8 +412,10 @@ impl KVTransfer {
             .0
             .binding
             .as_ref()
-            .filter(|_| cfg.tp_pair && peers.len() == 2)
-            .ok_or_else(|| invalid("missing verified TP2 cache cohort"))?;
+            .filter(|binding| {
+                cfg.tp_pair && peers.len() == 2 || binding.store().is_some() && peers.len() == 1
+            })
+            .ok_or_else(|| invalid("missing verified cache cohort"))?;
         let rank = cfg.topo.sizes().2;
         let peer = peers.get_item(rank)?.cast_into::<PyDict>()?;
         if settings::integer(&required(&peer, "rank")?)? as usize != rank
@@ -395,19 +425,32 @@ impl KVTransfer {
         {
             return Err(invalid("paired cache cohort disagrees with local binding"));
         }
-        let contact = required(&peer, "contact")?.cast_into::<PyDict>()?;
-        let endpoint = self.0.endpoint()?;
-        endpoint.authorize_cache(
-            py,
-            required(&contact, "host")?.extract()?,
-            required(&contact, "zmq_port")?.extract()?,
-            required(&contact, "incarnation")?.extract()?,
-        )?;
-        Ok(rank)
+        if let Some(link) = binding.store() {
+            link.authorize(&peer)?;
+            return Ok(rank);
+        }
+        #[cfg(feature = "control-zmq")]
+        {
+            let contact = required(&peer, "contact")?.cast_into::<PyDict>()?;
+            let endpoint = self.0.endpoint()?;
+            endpoint.authorize_cache(
+                py,
+                required(&contact, "host")?.extract()?,
+                required(&contact, "zmq_port")?.extract()?,
+                required(&contact, "incarnation")?.extract()?,
+            )?;
+            Ok(rank)
+        }
+        #[cfg(not(feature = "control-zmq"))]
+        {
+            let _ = py;
+            Err(invalid("paired cache requires control-zmq"))
+        }
     }
 
     #[staticmethod]
-    #[pyo3(signature=(edge,identity,request,samples,companions,contact=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(edge,identity,request,samples,companions,contact=None,store=None))]
     fn _issue_cache<'py>(
         py: Python<'py>,
         edge: &RequestEdge,
@@ -416,8 +459,11 @@ impl KVTransfer {
         samples: Vec<(String, String)>,
         companions: std::collections::BTreeMap<String, (String, String)>,
         contact: Option<(String, u16)>,
+        store: Option<store::Peers>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        admission::issue(py, edge, identity, request, samples, companions, contact)
+        admission::issue(
+            py, edge, identity, request, samples, companions, contact, store,
+        )
     }
 
     fn register_cache_stream(&self, request: &str, stream: &str) -> PyResult<()> {
@@ -805,6 +851,12 @@ impl KVTransfer {
             ]
         };
         let dict = PyDict::new(py);
+        if self.0.store_link().is_some() {
+            let stats = self.0.state.lock().unwrap().store.stats();
+            for (k, v) in stats {
+                dict.set_item(k, v)?;
+            }
+        }
         for (k, v) in values {
             dict.set_item(k, v)?
         }

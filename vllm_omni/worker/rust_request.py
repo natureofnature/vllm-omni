@@ -12,6 +12,7 @@ from typing import Any
 from vllm.logger import init_logger
 
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replica_id
+from vllm_omni.distributed.omni_connectors.utils.ordered import STORES
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, worker_graph
 from vllm_omni.worker.rust_full import _digest, _extension, enabled
 from vllm_omni.worker.rust_prompt import PromptStage, check_prompt_ranks, prompt_coverage, prompt_stage
@@ -166,6 +167,19 @@ def _cache_report(edge: Any, config: dict[str, Any], report: Any, stage: int, ra
         if not isinstance(contact, dict) or set(contact) != {"host", "zmq_port"}:
             raise RuntimeError("Missing bound NIXL KV sender")
         expected["contact"] = contact
+    if expected["provider"] in STORES:
+        info = report.get("store")
+        projected, profile, ttl = _extension().KVTransfer._store_cache_declaration(config, stage)
+        nonce = info.get("incarnation") if isinstance(info, dict) else None
+        if (
+            not edge.store_cache
+            or identity != projected
+            or not isinstance(nonce, str)
+            or len(nonce) != 32
+            or any(c not in "0123456789abcdef" for c in nonce)
+        ):
+            raise RuntimeError("Store cache rank disagrees with its declared profile")
+        expected["store"] = {"profile": profile, "incarnation": nonce, "ttl_ms": ttl}
     if expected["provider"] == "MooncakeTransferEngineConnector":
         contact = report.get("contact")
         projected, host, port = _extension().KVTransfer._cache_pair_declaration(config, stage, rank)
@@ -257,10 +271,18 @@ def authorize_rank(runner: Any, peers: list[dict[str, Any]]) -> int:
 
 async def authorize_cache_pairs(
     source: Any, target: Any, senders: list[dict[str, Any]], receivers: list[dict[str, Any]]
-) -> None:
-    """Pin all four live ranks before publishing the request binding."""
+) -> tuple[str, str, str, int] | None:
+    """Pin all live ranks before publishing the request binding."""
     rows = [row["cache"] for row in senders + receivers]
-    if (
+    store = None
+    if rows and rows[0]["provider"] in STORES:
+        if len(senders) != 1 or len(receivers) != 1:
+            raise RuntimeError("Store cache requires two local owners")
+        left, right = (row["store"] for row in rows)
+        if left["profile"] != right["profile"] or left["incarnation"] == right["incarnation"]:
+            raise RuntimeError("Store cache owners disagree or share an incarnation")
+        store = (left["profile"], left["incarnation"], right["incarnation"], left["ttl_ms"])
+    elif (
         len(rows) != 4
         or len({row["contact"]["zmq_port"] for row in rows}) != 4
         or len({row["contact"]["incarnation"] for row in rows}) != 4
@@ -270,9 +292,15 @@ async def authorize_cache_pairs(
         reply = await pool.collective_rpc(
             replica_id=0, method="authorize_native_cache_pair", args=([r["cache"] for r in peers],), timeout=30.0
         )
-        expected: list[Any] = [0, 1] if pool is source else [{"cache_ranks": [0, 1]}]
+        ranks = [0] if store else [0, 1]
+        expected: list[Any]
+        if pool is source:
+            expected = list(ranks)
+        else:
+            expected = [{"cache_ranks": ranks}]
         if not same_topology(reply, expected):
             raise RuntimeError("Incomplete paired cache activation")
+    return store
 
 
 def verify_request(
@@ -293,7 +321,7 @@ def verify_request(
         if _cache_report(edge, config, row.get("cache"), 1, rank) != identity:
             raise RuntimeError("Request KV provider identities disagree")
     for rank, row in enumerate(senders):
-        if spec.get("type") == "MooncakeTransferEngineConnector":
+        if spec.get("type") == "MooncakeTransferEngineConnector" or spec.get("type") in STORES:
             # Recheck the controller's source declaration independently of the
             # AR worker model config, before granting either direction.
             _cache_report(edge, source_stage.connector_config.omni_kv_config or {}, row["cache"], 0, rank)
@@ -351,6 +379,12 @@ def cache_handoff(
             raise ValueError("changed native cache sender")
         sender = {0: {"host": host, "zmq_port": port}}
     receipt = _extension().KVTransfer._issue_cache(
-        binding.request_edge, binding.cache_identity, request, samples, branches, binding.cache_contact
+        binding.request_edge,
+        binding.cache_identity,
+        request,
+        samples,
+        branches,
+        binding.cache_contact,
+        binding.cache_store,
     )
     return {"stage_payload_receipt": receipt, "kv_sender_info": sender}

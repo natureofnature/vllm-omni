@@ -26,6 +26,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
+pub(crate) use store::Limits as StoreLimits;
 
 pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
 pub(crate) type Get = Option<(Py<PyAny>, usize)>;
@@ -33,6 +34,7 @@ pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 #[derive(Clone)]
 pub(crate) enum CachePublication {
     Key(String),
+    Retained,
     #[cfg(feature = "control-zmq")]
     Offer(omni_connector_runtime::control::transfer::Offer),
 }
@@ -202,8 +204,9 @@ impl NativeEndpoint {
                 None,
             ),
             Kind::Store(config) => {
+                let cache = StoreLimits::parse(extra, &config)?;
                 let workers = store::Workers::new(py)?;
-                let store = store::Store::open(py, config, &workers)?;
+                let store = store::Store::open(py, config, &workers, cache)?;
                 (Provider::Store(store), Some(workers))
             }
         };
@@ -398,6 +401,11 @@ impl NativeEndpoint {
                 unreachable!("raw publication is handled before encoding")
             }
             Provider::Shm(backend) => shm::publish(py, backend, to, key, &bytes)?,
+            Provider::Store(store) if store.cache.is_some() => {
+                return Err(PyValueError::new_err(
+                    "Store cache requires a native request admission",
+                ));
+            }
             Provider::Store(store) => store.put(
                 py,
                 &Self::_make_key(key, from, to, self.separator),
@@ -406,6 +414,34 @@ impl NativeEndpoint {
             )?,
         };
         Ok(self.count_put(result))
+    }
+
+    pub(crate) fn publish_store_frame(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        frame: Py<PyBytes>,
+        lease: &Arc<ReadLease>,
+        end: Duration,
+    ) -> PyResult<()> {
+        let endpoint = self.lease(py)?;
+        let Provider::Store(store) = &*endpoint else {
+            return Err(PyValueError::new_err("expected a Store cache endpoint"));
+        };
+        if store
+            .cache
+            .is_none_or(|limits| frame.bind(py).as_bytes().len() as u64 > limits.max_bytes)
+        {
+            return Err(PyValueError::new_err(
+                "unconfigured or oversize Store cache frame",
+            ));
+        }
+        let physical = Self::_make_key(key, "0", "1", self.separator);
+        let put = self.count_put(store.put_cache(py, physical, frame, lease, end)?);
+        if !put.0 {
+            return Err(PyRuntimeError::new_err("Store cache publication rejected"));
+        }
+        Ok(())
     }
 
     pub(crate) fn publish_cache(
@@ -443,6 +479,7 @@ impl NativeEndpoint {
     ) -> PyResult<bool> {
         match publication {
             CachePublication::Key(key) => self.cleanup(py, key),
+            CachePublication::Retained => Ok(false),
             #[cfg(feature = "control-zmq")]
             CachePublication::Offer(offer) => {
                 let Some(_lease) = self.try_lease(py) else {

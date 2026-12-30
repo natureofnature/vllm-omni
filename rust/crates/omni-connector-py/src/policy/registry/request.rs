@@ -46,6 +46,15 @@ impl RequestEdge {
     }
 
     #[getter]
+    pub(crate) fn store_cache(&self) -> bool {
+        self.cache
+            && self.source_tp == 1
+            && self.target_tp == 1
+            && (self.processor.as_deref() == Some(ALPAMAYO.path)
+                || self.collector.as_deref() == Some(BAGEL_COLLECTOR))
+    }
+
+    #[getter]
     pub(crate) fn hunyuan_tp2(&self) -> bool {
         self.processor.as_deref() == Some(HUNYUAN.path)
             && self.cache

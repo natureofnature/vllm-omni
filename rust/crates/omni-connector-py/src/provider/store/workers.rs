@@ -160,6 +160,10 @@ impl Workers {
 pub(super) struct Permit<'a>(&'a Workers);
 
 impl Permit<'_> {
+    pub(super) fn write(self, py: Python<'_>, job: super::cache::Write) -> PyResult<()> {
+        self.launch(py, Action::Write(job), "omni-store-cache-put")
+    }
+
     pub(super) fn start(self, py: Python<'_>, job: Job) -> PyResult<()> {
         self.launch(py, Action::Read(job), "omni-store-get")
     }
@@ -226,6 +230,7 @@ impl Drop for Job {
 
 enum Action {
     Read(Job),
+    Write(super::cache::Write),
     Retire(Arc<Workers>),
 }
 
@@ -237,6 +242,7 @@ impl Task {
     fn __call__(&self, py: Python<'_>) {
         let action = self.0.lock().unwrap().take();
         match action {
+            Some(Action::Write(job)) => job.run(py),
             Some(Action::Read(mut job)) => {
                 let result = job.store.fetch(py, &job.key, Some(job.end));
                 let sender = job.store.retire(&job.key);

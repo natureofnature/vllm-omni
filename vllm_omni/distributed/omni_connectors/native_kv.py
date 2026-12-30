@@ -11,6 +11,7 @@ from typing import Any, Protocol, TypeGuard, cast
 
 from .factory import OmniConnectorFactory, native_connector_module
 from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
+from .utils.ordered import STORES
 
 
 class KVTransfer(Protocol):
@@ -216,6 +217,10 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any, *, stage_config: 
         and not getattr(binding.get("request_edge"), "hunyuan_tp2", False)
     ):
         raise ValueError("Paired TP2 cache requires the verified Hunyuan request graph")
+    if connector is not None and ("experimental_store_cache" in connector or (binding and name in STORES)):
+        if not getattr(binding.get("request_edge"), "store_cache", False):
+            raise ValueError("Store cache requires a verified TP1 Alpamayo2 or Bagel edge")
+        module.KVTransfer._store_cache_declaration(cfg, cfg.get("stage_id"))
     groups = _groups() if connector is not None else {}
     if connector and "paired_kv_layout" in connector and cfg.get("need_send_cache") and "world" not in groups:
         # AR ranks are initialized by vLLM. A diffusion world group is

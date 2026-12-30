@@ -429,7 +429,12 @@ impl Session {
                 wake.push(p.lease.revoke());
             }
             if close {
-                state.outbox.clear();
+                for (stream, token) in std::mem::take(&mut state.outbox) {
+                    if self.store_link().is_some() {
+                        wake.push(token.generation.revoke());
+                        state.store.cancel(&stream);
+                    }
+                }
                 state.receive_owners.clear();
                 wake.extend(state.foreground.values().map(|lease| lease.revoke()));
             }

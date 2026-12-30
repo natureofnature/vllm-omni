@@ -12,6 +12,7 @@ from importlib import import_module
 from typing import Any
 
 from .config import ConnectorSpec, OmniTransferConfig
+from .ordered import STORES
 
 TOPOLOGY = "_rust_full_topology"
 REPLICAS = "_rust_full_replicas"
@@ -133,6 +134,7 @@ class ResolvedEdges:
     logical: frozenset[tuple[str, str]]
     cache_only: bool = False
     hunyuan_tp2: bool = False
+    store_cache: bool = False
 
     def checked_workers(
         self, connectors: Mapping[tuple[str, str], ConnectorSpec], *, complete: bool
@@ -142,6 +144,10 @@ class ResolvedEdges:
             _untrusted(spec)
             if "runtime_links" in spec.extra:
                 raise ValueError("runtime_links is reserved for stage-local projection")
+            store = spec.name in STORES
+            experimental = "experimental_store_cache" in spec.extra
+            if experimental and not (self.store_cache and store):
+                raise ValueError("Experimental Store cache requires a TP1 Alpamayo2 or Bagel request edge")
             if edge not in self.logical:
                 raise ValueError(f"Unexpected rust_full connector edge {edge}")
             if self.cache_only:
@@ -152,6 +158,9 @@ class ResolvedEdges:
                         raise ValueError(
                             "Hunyuan KV provider requires the paired TCP profile. RDMA is unqualified in Rust"
                         )
+                elif store and self.store_cache:
+                    if not experimental:
+                        raise ValueError("Store request edges require explicit experimental_store_cache limits")
                 elif spec.name not in {SHM, "NixlConnector"}:
                     raise ValueError(f"Unsupported rust_full KV provider {spec.name!r} on a request route")
             if edge not in workers and spec.name != "SharedMemoryConnector":
@@ -249,6 +258,7 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
                 frozenset({("0", "1")}),
                 cache_only=edge.cache,
                 hunyuan_tp2=bool(getattr(edge, "hunyuan_tp2", False)),
+                store_cache=bool(getattr(edge, "store_cache", False)),
             )
         routes = diffusion_routes(local_stages)
         workers = tuple(
