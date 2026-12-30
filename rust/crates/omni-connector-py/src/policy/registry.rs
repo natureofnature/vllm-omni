@@ -360,6 +360,14 @@ static MING3_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_token_only",
     bridge::ming::input,
 );
+static MING_FLASH_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ming_flash_omni.thinker2talker_token_only",
+    bridge::ming::input,
+);
+static MISO_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.miso_tts.talker2mimi_token_only",
+    audio::miso_input,
+);
 static MING_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.ming_tts.llm2audio_vae",
     audio::samples::ming_input,
@@ -581,6 +589,23 @@ static EDGES: &[Edge] = &[
         "glm_tts_dit",
         None,
     ),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.miso_tts.talker2mimi_async_chunk",
+        audio::miso_stream,
+        "miso_tts",
+        "mimi",
+        Some(&MISO_INPUT),
+    ),
+    codec(
+        Mode::Full,
+        "vllm_omni.model_executor.stage_input_processors.miso_tts.talker2mimi_full_payload",
+        audio::miso_full,
+        "miso_tts",
+        "mimi",
+        Some(&MISO_INPUT),
+    ),
+    engine_prompt("thinker", "ming_tts", &MING_FLASH_INPUT),
     engine_prompt("thinker", "ming3_tts", &MING3_INPUT),
     codec(
         Mode::Stream,

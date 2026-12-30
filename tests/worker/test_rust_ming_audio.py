@@ -583,3 +583,19 @@ def test_failed_lexical_primitive_keeps_replay_window_and_prior_scrubber(native,
     stats = proc.stats()
     assert stats["build_errors"] == 1
     assert stats["ming_markdown_calls"] == 2 and stats["ming_scrubber_copies"] == 2
+
+
+@pytest.mark.parametrize("message", ["", "English\tHello", "中文\t普通话", "日本語", None])
+def test_ming_flash_engine_reuses_the_native_completed_talker(native, monkeypatch, message):
+    from vllm_omni.model_executor.stage_input_processors import ming_flash_omni as flash
+
+    path = flash.__name__ + ".thinker2talker_token_only"
+    rows = [_text(message), _text("English\tB")]
+    controls = [{"prompt": "ignored", "voice_name": "灵小柔"}, {"prompt": "prompt", "speaker": "speaker"}]
+    expected = flash.thinker2talker_token_only(rows, controls)
+    monkeypatch.setattr(flash, "build_ming_talker_inputs", _forbidden)
+    monkeypatch.setattr(flash, "thinker2talker_token_only", _forbidden)
+    monkeypatch.setattr(ming_talker, "build_ming_talker_additional_info", _forbidden)
+    proc = resolve_input_processor(path)
+    assert proc.engine_only
+    _equal(proc(rows, controls), expected)

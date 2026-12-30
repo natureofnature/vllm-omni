@@ -20,7 +20,7 @@ from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.data_entry_keys import to_dict
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-STREAM = ["lfm3_audio", "lfm3_omni", "arktts", "breeze", "fish_omni", "fish_qwen3_omni", "voxtral_tts"]
+STREAM = ["lfm3_audio", "lfm3_omni", "arktts", "breeze", "fish_omni", "fish_qwen3_omni", "voxtral_tts", "miso_tts"]
 FULL = ["lfm3_audio", "lfm3_omni", "covo_audio"]
 ROUTES = [(key, True) for key in STREAM] + [(key, False) for key in FULL]
 
@@ -79,6 +79,8 @@ def _codec(native, key, settings, streaming=True):
 
 
 def _frame(key, value):
+    if key == "miso_tts":
+        return torch.arange(32, dtype=torch.int16).reshape(1, 32) + value
     if key.startswith("lfm3"):
         return torch.arange(12, dtype=torch.int16).reshape(1, 12) + value
     if key == "fish_omni":
@@ -502,3 +504,119 @@ def test_bad_override_discards_window_and_only_fails_its_own_request(native, key
         metrics = sender.coverage()["execution"]["policy"]
         assert metrics["request_errors"] == metrics["build_errors"] == metrics["emitted"] == 1
         sender.abort_requests({"bad", "good"})
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("final_row", [None, 37])
+@pytest.mark.parametrize("by_request", [False, True])
+@pytest.mark.parametrize("count", [0, 1, 6, 8])
+def test_miso_codebook_order_and_final_frame(native, streaming, final_row, by_request, count):
+    settings = {"codec_chunk_frames": 3, "codec_left_context_frames": 2}
+    policy, reference = _codec(native, "miso_tts", settings, streaming)
+    manager = _manager(settings)
+    request = _request_info()
+
+    def compare(data, finished=False):
+        return _compare(native, policy, reference, manager, request, data, finished)
+
+    for i in range(count):
+        frame = _frame("miso_tts", i + 1)
+        sample = frame if i % 2 else [torch.zeros(1), frame, None, torch.empty(0)]
+        compare({"codes": {"audio": sample}})
+        frame.fill_(0)
+        for empty in (None, {}, {"codes": {"audio": torch.zeros(32)}}, {"codes": {"audio": torch.ones(1, 1, 32)}}):
+            assert compare(empty) is None
+    request.is_finished = lambda: by_request
+    end = None if final_row is None else {"codes": {"audio": _frame("miso_tts", final_row)}}
+    last = compare(end, not by_request)
+    audio = last["codes"]["audio"]
+    assert audio.dtype == torch.long and last["meta"]["finished"].dtype == torch.bool
+    if not streaming:
+        # The full callback flushes only earlier frames, including when
+        # the final callback carries a nonempty pooled output.
+        frames = [_frame("miso_tts", i + 1) for i in range(count)]
+        assert audio.tolist() == (torch.cat(frames).T.flatten().tolist() if frames else [])
+    assert compare(None, True)["codes"]["audio"].numel() == 0
+    manager.put_req_chunk.clear()
+    request.is_finished = lambda: False
+    compare({"codes": {"audio": _frame("miso_tts", 99)}})
+    compare(None, True)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_miso_rejects_ragged_frames_without_cross_request_contamination(native, streaming):
+    settings = {"codec_chunk_frames": 2}
+    policy, reference = _codec(native, "miso_tts", settings, streaming)
+    manager = _manager(settings)
+    a, b = _request_info("first"), _request_info("second")
+
+    def row(size):
+        return {"codes": {"audio": torch.arange(size)}} if size else None
+
+    for req in (a, b):
+        _compare(native, policy, reference, manager, req, row(32), False)
+    if not streaming:
+        _compare(native, policy, reference, manager, a, row(31), False)
+    invalid = row(31)
+    with pytest.raises((RuntimeError, ValueError)):
+        reference(manager, invalid, a, True)
+    with pytest.raises((RuntimeError, ValueError)):
+        policy.build(invalid, a, True, 0)
+    policy.clear("first")
+    _compare(native, policy, reference, manager, b, row(32), False)
+    _compare(native, policy, reference, manager, b, None, True)
+
+
+def test_miso_placeholder_and_full_deploy_gate(native, monkeypatch):
+    from tests.worker.test_rust_request_handoff import _pipeline
+    from vllm_omni.model_executor.stage_input_processors import miso_tts
+    from vllm_omni.worker.rust_full import resolve_input_processor
+
+    rows = [SimpleNamespace(finished=True), SimpleNamespace(finished=False), SimpleNamespace()]
+    expected = miso_tts.talker2mimi_token_only(rows)
+    hook = miso_tts.__name__ + ".talker2mimi_token_only"
+    monkeypatch.setattr(miso_tts, "talker2mimi_token_only", lambda *a, **kw: pytest.fail("Python prompt"))
+    assert resolve_input_processor(hook)(rows) == expected
+    for backend in ("python", "rust_full"):
+        monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", backend)
+        with pytest.raises(ValueError, match="requires supports_native_mrv2_data_plane"):
+            _pipeline("miso_tts")
+    with pytest.raises(ValueError, match="Missing rust_full input processor"):
+        native.StageRoute(
+            1, "mimi", "generation", False, None, requires_full_payload_input=False, has_downstream_stages=False
+        )
+
+
+@pytest.mark.parametrize("zero_eos", [False, True])
+def test_miso_finishing_step_reaches_mimi_in_codebook_order(native, zero_eos):
+    pytest.importorskip("torchtune")
+    from vllm_omni.model_executor.models.miso_tts import miso_tts_talker as talker
+    from vllm_omni.model_executor.models.miso_tts.miso_tts_mimi import _frames_from_runtime_info
+
+    # Two actual Talker steps, replacing only the checkpoint's sampling.
+    model = object.__new__(talker.MisoTTSTalkerForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(hidden_size=8, vocab_size=32)
+    model._device = torch.device("cpu")
+    model._sessions = {
+        "s": talker._Session(
+            torch.zeros(1, 1, 33), torch.ones(1, 1, 33, dtype=torch.bool), torch.zeros(1, 1), 2, 0.9, 50
+        )
+    }
+    first = _frame("miso_tts", 3).long()
+    last = torch.zeros_like(first) if zero_eos else _frame("miso_tts", 11).long()
+    frames = iter([first, last])
+    model._model = SimpleNamespace(generate_frame=lambda *args, **kwargs: next(frames))
+    policy, reference = _codec(native, "miso_tts", {})
+    manager = _manager({})
+    req = _request_info()
+    for stop in (False, True):
+        output = model.forward(runtime_additional_information=[{"global_request_id": ["s"]}])
+        sampled = model.compute_logits(output).argmax(dim=-1).item()
+        assert (sampled == 2) == stop
+        payload = _compare(native, policy, reference, manager, req, output.multimodal_outputs, stop)
+    assert payload is not None
+    actual = _frames_from_runtime_info(payload, torch.tensor([0]))
+    torch.testing.assert_close(actual, first if zero_eos else torch.cat((first, last)))
+    model.on_requests_finished(["s"])
+    assert not model._sessions
