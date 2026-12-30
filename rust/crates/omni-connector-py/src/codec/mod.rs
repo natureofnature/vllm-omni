@@ -14,6 +14,7 @@ pub(crate) use arrays::tensor as decode_tensor;
 pub(crate) use arrays::tensor_width;
 
 pub(crate) const MAX_FRAME_BYTES: usize = wire::MAX_BYTES;
+pub(crate) const MAX_FRAME_NODES: usize = wire::MAX_NODES;
 
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};

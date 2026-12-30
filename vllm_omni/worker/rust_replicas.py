@@ -23,6 +23,10 @@ def _projection(model: Any) -> Any:
     return spec.get(REPLICAS) if isinstance(spec, dict) else None
 
 
+def _tp_width(stage: int, widths: tuple[int, ...], duplex: bool) -> int:
+    return 4 if duplex and stage == 0 and widths == (1, 4, 1) else 1
+
+
 def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> bool:
     from vllm_omni.engine.stage_init_utils import _stage_declares_cfg_pairs
 
@@ -40,7 +44,6 @@ def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> 
         or any(
             getattr(config.parallel_config, axis, 1) != 1
             for axis in (
-                "tensor_parallel_size",
                 "pipeline_parallel_size",
                 "data_parallel_size",
                 "prefill_context_parallel_size",
@@ -53,7 +56,20 @@ def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> 
     graph = worker_graph(model)
     if not isinstance(graph, list):
         raise ValueError("missing rust_full replica topology")
-    return native.ReplicaOwner.check_layout(graph, widths)
+    duplex = native.ReplicaOwner.check_layout(graph, widths)
+    width = config.parallel_config.tensor_parallel_size
+    if type(width) is not int or width != _tp_width(stage, widths, duplex):
+        raise ValueError(f"rust_full replica stage {stage} requires local TP=PP=DP=1 outside mixed MiniCPM")
+    if width > 1:
+        from vllm_omni.worker.rust_full import _stage_route
+        from vllm_omni.worker.rust_sender import source_width
+
+        if getattr(config.scheduler_config, "async_scheduling", None) is not False:
+            raise ValueError("mixed source requires synchronous output and TP=PP=DP=1 on other workers")
+        route = _stage_route(native, model, graph)
+        if not route.duplex_language or route.needs_transport or source_width(config, route) != 4:
+            raise ValueError("rust_full mixed stage 0 requires the engine-only duplex source")
+    return duplex
 
 
 def _project(config: Any, **fields: Any) -> Any:
@@ -108,6 +124,7 @@ def prepare_replicas(
         return
     if distributed or len(plans) != len(widths) or any(p.metadata.stage_type != "llm" for p in plans):
         raise ValueError("rust_full replicas require a complete local LLM graph")
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
     from vllm_omni.worker.rust_full import _extension
@@ -125,8 +142,13 @@ def prepare_replicas(
             if replica.replica_id != slot or replica.num_replicas != widths[stage] or replica.launch_mode != "local":
                 raise ValueError("invalid rust_full replica launch identity")
             executor = getattr(replica, "executor_class", None)
-            if not isinstance(executor, type) or not issubclass(executor, UniProcExecutor):
-                raise ValueError(f"rust_full replica stage {stage} requires an in-process UniProcExecutor")
+            expected_executor = (
+                MultiprocExecutor
+                if plan.stage_vllm_config.parallel_config.tensor_parallel_size > 1
+                else UniProcExecutor
+            )
+            if not isinstance(executor, type) or not issubclass(executor, expected_executor):
+                raise ValueError(f"rust_full replica stage {stage} requires {expected_executor.__name__}")
             if _validate(native, replica.stage_vllm_config, stage, widths) != duplex:
                 raise ValueError("inconsistent rust_full replica session mode")
     for stage, plan in enumerate(plans):
@@ -138,33 +160,59 @@ def prepare_replicas(
             )
 
 
-def _duplex_key(key: Any) -> bool:
+class LanguagePayloadError(ValueError):
+    """A connector payload was supplied to an engine-only language stage."""
+
+
+def _section(key: Any) -> str | None:
     # Serialized and flat payloads are unflattened at the first dot. A
     # cached update can also use a (section, qualifier) pair directly.
     if isinstance(key, tuple) and len(key) == 2:
-        return key[0] == "duplex"
-    return isinstance(key, str) and key.partition(".")[0] == "duplex"
+        key = key[0]
+    return key.partition(".")[0] if isinstance(key, str) else None
 
 
-def validate_language_metadata(info: Any) -> None:
-    """Only the admitted append envelope may populate the root duplex section."""
+def validate_language_metadata(info: Any, *, reserved: bool = True) -> None:
+    """Check the same additional information on ingress, registration and cached updates."""
     if info is None:
         return
+    from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS, RETURN_STAGE_PAYLOAD_KEY
     from vllm_omni.engine import AdditionalInformationPayload
 
-    tags = info.entries if isinstance(info, AdditionalInformationPayload) else info
-    if not isinstance(tags, dict) or any(_duplex_key(key) for key in tags):
-        raise ValueError("additional information cannot supply reserved duplex state")
+    serialized = isinstance(info, AdditionalInformationPayload)
+    tags = info.entries if serialized else info
+    if not isinstance(tags, dict):
+        raise LanguagePayloadError("invalid duplex language additional information")
+    for key, entry in tags.items():
+        section = _section(key)
+        if reserved and section == "duplex":
+            raise ValueError("additional information cannot supply reserved duplex state")
+        if section == RETURN_STAGE_PAYLOAD_KEY:
+            # The frontend writes False even for requests without a worker
+            # transfer. Do not coerce media tensors to a scalar here.
+            flag = getattr(entry, "scalar_data", None) if serialized else entry
+            if key == RETURN_STAGE_PAYLOAD_KEY and type(flag) in (bool, int) and not flag:
+                continue
+        elif section not in (ASYNC_CHUNK_PREWARM_NS, "_stage_payload_transfer"):
+            continue
+        raise LanguagePayloadError("duplex language input cannot own worker payloads")
 
 
 def validate_language_request(owner: Any, request: Any, *, worker_id: str | None = None) -> None:
-    """Verify the resident append before prefetch or model session lookup."""
+    """Validate the complete append envelope before scheduling and again on the runner."""
+    validate_language_metadata(getattr(request, "additional_information", None), reserved=owner is not None)
+    buffer = getattr(request, "model_intermediate_buffer", None)
+    if isinstance(buffer, dict) and any(_section(k) == "duplex" for k in buffer if k != "duplex"):
+        raise ValueError("model input cannot shadow reserved duplex state")
+    if getattr(request, "payload_sender_info", None) is not None or (
+        buffer is not None
+        and (not isinstance(buffer, dict) or buffer.keys() - {"request_id", "global_request_id", "duplex"})
+    ):
+        raise LanguagePayloadError("duplex language input cannot own worker payloads")
+    if owner is None:
+        return
     key = worker_id if worker_id is not None else request.request_id
     fields = owner.resource(key)
-    validate_language_metadata(getattr(request, "additional_information", None))
-    buffer = getattr(request, "model_intermediate_buffer", None)
-    if isinstance(buffer, dict) and any(_duplex_key(k) for k in buffer if k != "duplex"):
-        raise ValueError("model input cannot shadow reserved duplex state")
     duplex = buffer.get("duplex") if isinstance(buffer, dict) else None
     if fields is None:
         if isinstance(buffer, dict) and "duplex" in buffer:
@@ -192,7 +240,7 @@ def check_launch(model: Any, stage: int | None, replica: int) -> None:
         raise ValueError("rust_full replica assignment disagrees with the process slot")
 
 
-def worker_owner(native: Any, config: Any, model: Any) -> Any:
+def worker_owner(native: Any, config: Any, model: Any, *, follower: bool = False) -> Any:
     slot = _projection(model)
     if slot is None:
         return None
@@ -208,6 +256,10 @@ def worker_owner(native: Any, config: Any, model: Any) -> Any:
         or slot != _projection(config.model_config)
     ):
         raise ValueError("invalid rust_full replica slot")
+    if follower:
+        if config.parallel_config.tensor_parallel_size != 4:
+            raise ValueError("invalid rust_full replica follower")
+        return None
     return native.ReplicaOwner(stage, index, slot["enrollment"], uuid4().hex, widths, duplex=duplex)
 
 
@@ -289,7 +341,7 @@ class ReplicaGroup:
             or type(report.get("rank")) is not int
             or report["rank"] != 0
             or type(report.get("tp_size")) is not int
-            or report["tp_size"] != 1
+            or report["tp_size"] != _tp_width(self.stage, widths, self.duplex)
         ):
             raise RuntimeError(f"invalid rust_full replica report at stage {self.stage} slot {index}")
         self.owners.append(native.ReplicaOwner(*evidence, duplex=self.duplex))

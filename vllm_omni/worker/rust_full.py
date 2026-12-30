@@ -24,7 +24,6 @@ from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane, uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniNewRequestData
-from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS, returns_stage_payload
 from vllm_omni.distributed.omni_connectors.utils.ordered import (
     SDK_PROVIDERS,
     SHM,
@@ -34,7 +33,6 @@ from vllm_omni.distributed.omni_connectors.utils.ordered import (
     describe_links,
 )
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, verified_nodes, worker_graph
-from vllm_omni.engine import AdditionalInformationPayload
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_omni.worker.rust_sender import OutputRole, sender_rank, source_width, verify_sender_reports
 from vllm_omni.worker.warmup import is_warmup_request
@@ -370,13 +368,14 @@ class RustFullDataPlane:
         self._provider_abi = native.RUNTIME_PROVIDER_API_VERSION
         from vllm_omni.worker.rust_replicas import worker_owner
 
-        self._replica_owner = worker_owner(native, vllm_config, model_config)
         self._route = _stage_route(native, model_config)
         self._duplex_language = self._route.duplex_language
         self._rank, self._width = sender_rank(vllm_config, self._route)
         self._output_role: OutputRole | None = None
         self.tp_sender = self._width > 1
         self.tp_follower = self._rank != 0
+        self._replica_owner = worker_owner(native, vllm_config, model_config, follower=self.tp_follower)
+        self._mixed_binding: tuple[int, int, str, str] | None = None
         self._transport = self._route.needs_transport and not self.tp_follower
         extra = _connector_extra(model_config, stage, self._route, self._width) if self._route.needs_transport else None
         self._ordered = extra is not None and "runtime_links" in extra
@@ -544,6 +543,7 @@ class RustFullDataPlane:
             "owners": owners,
             "rank": self._rank,
             "replica": self._replica_owner.report() if self._replica_owner is not None else None,
+            **({"mixed": self._mixed_binding} if self._mixed_binding is not None else {}),
             "tp_size": self._width,
             "output_rank": self._output_role.output_rank if self._output_role is not None else None,
             "pumps": sum(thread.is_alive() for thread in self._threads),
@@ -625,31 +625,16 @@ class RustFullDataPlane:
             # Recheck the final (non-resumable) update as well.
             if type(request) is not OmniNewRequestData or type(request.resumable) is not bool:
                 raise RuntimeError("invalid resumable language request")
-            if self._replica_owner is not None and self._replica_owner.resource_ids:
-                from vllm_omni.worker.rust_replicas import validate_language_request
 
-                validate_language_request(self._replica_owner, request, worker_id=request.req_id)
-            info = request.additional_information
-            tags = info.entries if isinstance(info, AdditionalInformationPayload) else info
-            if info is not None and not isinstance(tags, dict):
-                raise RuntimeError("invalid duplex language additional information")
-            # The framework's append envelope carries the session and model
-            # fields under duplex, not a prior worker's codec output.
-            buffer = request.model_intermediate_buffer
-            if (
-                getattr(request, "payload_sender_info", None) is not None
-                or returns_stage_payload(info)
-                or (
-                    buffer is not None
-                    and (not isinstance(buffer, dict) or buffer.keys() - {"request_id", "global_request_id", "duplex"})
+            from vllm_omni.worker.rust_replicas import LanguagePayloadError, validate_language_request
+
+            owner = self._replica_owner
+            try:
+                validate_language_request(
+                    owner if getattr(owner, "resource_ids", False) else None, request, worker_id=request.req_id
                 )
-                or any(
-                    key == "_stage_payload_transfer" or key.partition(".")[0] == ASYNC_CHUNK_PREWARM_NS
-                    for key in tags or {}
-                    if isinstance(key, str)
-                )
-            ):
-                raise RuntimeError("duplex language input cannot own worker payloads")
+            except LanguagePayloadError as exc:
+                raise RuntimeError(str(exc)) from exc
         elif getattr(request, "resumable", False):
             raise RuntimeError("rust_full engine stage cannot register a resumable request")
 
@@ -1017,6 +1002,10 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
             check_provider_report(providers, report, stage)
             if groups is not None:
                 groups[stage].add(native, replica, report, identities, tuple(len(group.clients) for group in groups))
+                if width > 1:
+                    from vllm_omni.worker.rust_mixed import check_bindings
+
+                    check_bindings(reports, report["replica"])
             elif report.get("replica") is not None:
                 raise RuntimeError(f"Unexpected replica coverage at stage {stage}")
             if replica == replicas[0]:

@@ -1024,9 +1024,12 @@ class StagePool:
                     # issuing an abort against an otherwise valid update.
                     from vllm_omni.worker.rust_replicas import validate_language_request
 
-                    validate_language_request(
-                        self._replica_group.owners[0], request, worker_id=stream.worker_id(0, duplex=True)
-                    )
+                    owner = self._replica_group.owners[0]
+                    try:
+                        validate_language_request(owner, request, worker_id=stream.worker_id(0, duplex=True))
+                        owner.validate_mixed_input(getattr(request, "model_intermediate_buffer", None))
+                    except (TypeError, ValueError, OverflowError) as exc:
+                        raise OmniClientError(str(exc)) from exc
         return streams
 
     def _admission_streams(self, request_id: str, state: OrchestratorRequestState) -> tuple[str | WorkerStream, ...]:

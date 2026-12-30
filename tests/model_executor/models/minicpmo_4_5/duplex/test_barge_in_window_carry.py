@@ -1039,9 +1039,8 @@ def test_units_handed_to_a_request_that_finished_without_a_state_are_freed() -> 
     assert helper._handed_window_units == {}
 
 
-def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step() -> None:
-    """Through OmniARScheduler.schedule() with the real KV allocator: the hand happens in the request's first
-    scheduled step and the op travels in that step's output."""
+def _real_scheduler() -> OmniARScheduler:
+    """The Stage 0 scheduler with a small real KV allocator."""
     from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
@@ -1072,7 +1071,13 @@ def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step
         kv_cache_tensors=[],
         kv_cache_groups=[KVCacheGroup.from_layers({"layer": layer})],
     )
-    sched = OmniARScheduler(config, kv_config, MagicMock(spec=StructuredOutputManager), 16)
+    return OmniARScheduler(config, kv_config, MagicMock(spec=StructuredOutputManager), 16)
+
+
+def test_the_real_schedule_hands_the_window_and_sends_the_decision_with_the_step() -> None:
+    """Through OmniARScheduler.schedule() with the real KV allocator: the hand happens in the request's first
+    scheduled step and the op travels in that step's output."""
+    sched = _real_scheduler()
     _carry(sched).windows["s"] = {"units": [dict(unit) for unit in CARRIED], "previous": [], "time": time.monotonic()}
     request = Request(
         request_id=_stage0_id("s", 1),

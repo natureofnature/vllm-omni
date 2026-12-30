@@ -1649,6 +1649,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             omni_output.duplex_carry_ops = window_ops
         if checkpoint_ops:
             omni_output.omni_checkpoint_ops = checkpoint_ops
+        if (owner := getattr(self, "_native_mixed_owner", None)) is not None:
+            omni_output._mixed_ticket = owner.ticket(omni_output)
         return omni_output
 
     def update_from_output(

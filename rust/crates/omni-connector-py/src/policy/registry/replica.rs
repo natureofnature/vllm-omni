@@ -4,8 +4,12 @@
 //! Replica identity is attached to one EngineCore admission. It never
 //! changes the SHM key, the external request ID, or a CFG companion suffix.
 
+mod control;
+mod frames;
+mod watch;
 use super::*;
-use pyo3::types::{PyInt, PyTuple};
+use pyo3::types::{PyBytes, PyInt, PyTuple};
+use std::sync::atomic::AtomicU64;
 
 #[pyclass(frozen, module = "_omni_shm")]
 pub(crate) struct ReplicaOwner {
@@ -18,6 +22,7 @@ pub(crate) struct ReplicaOwner {
     widths: Vec<u32>,
     #[pyo3(get)]
     resource_ids: bool,
+    ordinal: AtomicU64,
 }
 
 fn uuid4(value: &str) -> bool {
@@ -59,6 +64,7 @@ impl ReplicaOwner {
             incarnation,
             widths,
             resource_ids: duplex && stage == 0,
+            ordinal: AtomicU64::new(0),
         })
     }
 
@@ -77,8 +83,8 @@ impl ReplicaOwner {
             }
             _ => false,
         };
-        let duplex = matches!((roles.as_slice(),widths.as_slice()), ([_,talker,_],[1,1,2 | 4] | [1,2 | 3,2])
-            if talker.node.session=="duplex" && talker.node.input.as_deref() == Some(MINI45.path));
+        let duplex = matches!(roles.as_slice(), [_, talker, _]
+            if talker.node.session == "duplex" && talker.node.input.as_deref() == Some(MINI45.path));
         if !supported
             || roles
                 .iter()
@@ -94,28 +100,27 @@ impl ReplicaOwner {
     // Local scheduler and model consumers of a resident language request
     // need the session resource; the connector always keeps the pure UUID.
     fn resource(&self, py: Python<'_>, worker_id: &str) -> PyResult<Option<Py<PyAny>>> {
-        let invalid = || PyValueError::new_err("invalid native duplex language key");
-        let (wire, suffix) = worker_id.split_once('.').ok_or_else(invalid)?;
-        if !self.resource_ids || !uuid4(wire) {
-            return Err(invalid());
+        if !self.resource_ids {
+            return Err(PyValueError::new_err("invalid native duplex language key"));
         }
-        if suffix == "turn" {
-            return Ok(None);
+        resource(py, worker_id)
+    }
+
+    /// Only the mixed MiniCPM language source broadcasts scheduler controls.
+    fn validate_mixed_input(&self, buffer: &Bound<'_, PyAny>) -> PyResult<()> {
+        if self.resource_ids && self.widths == [1, 4, 1] && !buffer.is_none() {
+            control::validate_input(buffer)?;
         }
-        // Reuse the engine's canonical resource grammar (including base64
-        // validation). This path never runs for ordinary worker admissions.
-        let fields = py
-            .import("vllm_omni.engine.duplex.contracts")?
-            .getattr("parse_duplex_resource_request_id")?
-            .call1((suffix,))?;
-        if fields.is_none() || !fields.getattr("session_id")?.is_truthy()? {
-            return Err(invalid());
-        }
-        let epoch = fields.getattr("epoch")?;
-        if epoch.lt(0)? || !suffix.ends_with(&format!(".e.{}.r.stage0", epoch)) {
-            return Err(invalid());
-        }
-        Ok(Some(fields.unbind()))
+        Ok(())
+    }
+
+    fn ticket<'py>(&self, frame: &Bound<'py, PyAny>) -> PyResult<(u64, Bound<'py, PyBytes>)> {
+        frames::issue(self, frame)
+    }
+
+    #[staticmethod]
+    fn frame_reader(enrollment: String, incarnation: String) -> PyResult<frames::Reader> {
+        frames::Reader::new(enrollment, incarnation)
     }
 
     fn report(&self) -> (u32, u32, &str, &str, Vec<u32>) {
@@ -166,4 +171,29 @@ impl ReplicaOwner {
         }
         Ok(())
     }
+}
+
+fn resource(py: Python<'_>, worker_id: &str) -> PyResult<Option<Py<PyAny>>> {
+    let invalid = || PyValueError::new_err("invalid native duplex language key");
+    let (wire, suffix) = worker_id.split_once('.').ok_or_else(invalid)?;
+    if !uuid4(wire) {
+        return Err(invalid());
+    }
+    if suffix == "turn" {
+        return Ok(None);
+    }
+    // Reuse the engine's canonical resource grammar (including base64
+    // validation). This path never runs for ordinary worker admissions.
+    let fields = py
+        .import("vllm_omni.engine.duplex.contracts")?
+        .getattr("parse_duplex_resource_request_id")?
+        .call1((suffix,))?;
+    if fields.is_none() || !fields.getattr("session_id")?.is_truthy()? {
+        return Err(invalid());
+    }
+    let epoch = fields.getattr("epoch")?;
+    if epoch.lt(0)? || !suffix.ends_with(&format!(".e.{}.r.stage0", epoch)) {
+        return Err(invalid());
+    }
+    Ok(Some(fields.unbind()))
 }

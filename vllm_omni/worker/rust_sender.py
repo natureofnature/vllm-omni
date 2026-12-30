@@ -301,7 +301,7 @@ def sender_settings(
     return route, width, runtime, describe_links(native, route, route.stage, extra)
 
 
-def bind_sender_ranks(executor: Any) -> None:
+def bind_sender_ranks(executor: Any) -> Any:
     """Only MP output rank zero carries terminal signals back to the scheduler."""
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
@@ -322,7 +322,22 @@ def bind_sender_ranks(executor: Any) -> None:
     try:
         start = _start_sender if route.worker_to_diffusion else partial(_start_sender, output_rank=executor.output_rank)
         reports = executor.collective_rpc(start, timeout=45)
-        check_sender_ranks(reports, width, route, _digest(native), runtime, providers)
+        check = partial(
+            check_sender_ranks, width=width, route=route, digest=_digest(native), runtime=runtime, providers=providers
+        )
+        leader = check(reports)
+        from vllm_omni.worker.rust_replicas import _projection
+
+        slot = _projection(executor.vllm_config.model_config)
+        if slot is not None:
+            from vllm_omni.worker.rust_mixed import bind_mixed
+
+            if width != 4 or not route.duplex_language or route.needs_transport:
+                raise RuntimeError("invalid mixed language sender")
+            return bind_mixed(native, executor, slot, reports, leader, check)
+        if leader.get("replica") is not None:
+            raise RuntimeError("unconfigured TP worker replica")
+        return None
     except BaseException:
         try:
             executor.collective_rpc(_close_sender, timeout=15)

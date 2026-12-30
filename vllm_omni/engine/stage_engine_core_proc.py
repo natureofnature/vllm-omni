@@ -154,7 +154,13 @@ def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, inpu
     if strict and not local:
         from vllm_omni.worker.rust_sender import bind_sender_ranks
 
-        bind_sender_ranks(model_executor)
+        owner = bind_sender_ranks(model_executor)
+        if owner is not None:
+            policy = getattr(scheduler, "_window_policy", None)
+            if policy is None:
+                raise RuntimeError("missing native mixed language window policy")
+            policy.bind_resource_owner(owner)
+            scheduler._native_mixed_owner = owner
         return False
     if strict:
         try:
@@ -242,6 +248,10 @@ class StageEngineCoreProc(EngineCoreProc):
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
+        if (mixed := getattr(self.scheduler, "_native_mixed_owner", None)) is not None and getattr(
+            mixed, "resource_ids", False
+        ) is True:
+            self._replica_owner = mixed
 
     def add_request(self, request: Any, request_wave: int = 0) -> None:
         """Validate native input before admitting the request to the scheduler."""
@@ -332,6 +342,9 @@ class StageEngineCoreProc(EngineCoreProc):
                 from vllm_omni.worker.rust_replicas import validate_language_request
 
                 validate_language_request(owner, request)
+                # Check the actual wire representation before either input
+                # prefetch or insertion into the mutable scheduler queues.
+                owner.validate_mixed_input(getattr(request, "model_intermediate_buffer", None))
         elif stamp is not None:
             raise ValueError("native replica grant reached an unverified worker")
         # Sender contacts go to receiver handles, not scheduled model

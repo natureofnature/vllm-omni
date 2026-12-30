@@ -12,10 +12,10 @@ test = false
 doctest = false
 
 [features]
-control-zmq = ["omni-connector-runtime/control-zmq", "dep:libc"]
+control-zmq = ["omni-connector-runtime/control-zmq"]
 
 [dependencies]
-libc = { version = "0.2", optional = true }
+libc = "0.2"
 omni-connector-shm = { path = "../omni-connector-shm" }
 pyo3 = { version = "0.27", features = ["extension-module"] }
 rmp = "0.8"

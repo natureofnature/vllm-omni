@@ -356,7 +356,7 @@ def test_tp_owner_uses_deployed_cache_settings(native, monkeypatch, profile):
         RustFullDataPlane(cfg, cfg.model_config)
 
 
-def test_mixed_tp4_and_replicas_rejected_at_startup(native, monkeypatch):
+def test_mixed_tp4_without_verified_duplex_placement_rejected_at_startup(native, monkeypatch):
     from tests.engine.test_rust_replicas import _plans
     from vllm_omni.worker.rust_replicas import REPLICAS, prepare_replicas
 
