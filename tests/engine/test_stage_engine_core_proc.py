@@ -48,6 +48,7 @@ def test_shutdown_survives_repeated_termination_signal(
 
     def construct(self: StageEngineCoreProc, *args: object, **kwargs: object) -> None:
         nonlocal connector
+        death_signal.assert_called_once_with(signal.SIGTERM)
         self.input_queue = queue.Queue()
         connector = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": str(tmp_path)})
         assert connector.get_wakeup_generation() is not None
@@ -67,6 +68,7 @@ def test_shutdown_survives_repeated_termination_signal(
     mocker.patch.object(StageEngineCoreProc, "__init__", construct)
     mocker.patch.object(StageEngineCoreProc, "run_busy_loop", run)
     mocker.patch.object(StageEngineCoreProc, "shutdown", shutdown)
+    death_signal = mocker.patch.object(module, "set_death_signal", wraps=module.set_death_signal)
     mocker.patch.object(module, "maybe_register_config_serialize_by_value")
     config = object.__new__(VllmConfig)
     config.model_config = None

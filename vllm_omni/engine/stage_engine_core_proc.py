@@ -14,6 +14,7 @@ import contextlib
 import math
 import os
 import signal
+import threading
 from typing import Any
 
 import msgspec
@@ -408,6 +409,7 @@ class StageEngineCoreProc(EngineCoreProc):
             exceed vLLM's fixed 5-minute wait.
         """
         signal_callback: SignalCallback | None = None
+        xgmi_guard = kwargs.pop("_xgmi_guard", None)
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
             configure_logging(logging_config)
@@ -437,7 +439,8 @@ class StageEngineCoreProc(EngineCoreProc):
             # like upstream vLLM.
 
             stage_label = f"stage{omni_stage_id}" if omni_stage_id is not None else "noid"
-            set_death_signal(signal.SIGTERM)
+            if xgmi_guard is None:
+                set_death_signal(signal.SIGTERM)
             set_process_title(f"StageEngineCoreProc_{stage_label}_replica{omni_replica_id}_DP{dp_rank}")
             decorate_logs()
             # Workaround for flashinfer/jit-cache version mismatch in CI.
@@ -535,15 +538,29 @@ class StageEngineCoreProc(EngineCoreProc):
                 signal_callback.trigger()
                 raise SystemExit(_signal_exit_code(signum))
 
-            signal.signal(signal.SIGTERM, signal_handler)
-            signal.signal(signal.SIGINT, signal_handler)
+            if xgmi_guard is None:
+                signal.signal(signal.SIGTERM, signal_handler)
+                signal.signal(signal.SIGINT, signal_handler)
+            else:
+                # The native guard owns SIGTERM/INT, parent death and the
+                # hard exit deadline. Let this loop drain while it can.
+                def drain() -> None:
+                    xgmi_guard.wait_for_drain()
+                    engine_core.shutdown_state = EngineShutdownState.REQUESTED
+                    wakeup_engine()
+
+                threading.Thread(target=drain, daemon=True, name="xgmi-drain").start()
 
             engine_core.run_busy_loop()
 
         except SystemExit:
+            if xgmi_guard is not None:
+                xgmi_guard.request_drain()
             logger.debug("StageEngineCoreProc exiting.")
             raise
         except Exception:
+            if xgmi_guard is not None:
+                xgmi_guard.request_drain()
             if engine_core is None:
                 logger.exception("StageEngineCoreProc failed to start.")
             else:
@@ -553,8 +570,13 @@ class StageEngineCoreProc(EngineCoreProc):
         finally:
             # Repeated termination signals must not interrupt owner cleanup.
             # The process manager can still enforce its SIGKILL deadline.
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if xgmi_guard is None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+            else:
+                # The busy loop can also fail without a stop command.
+                # Do not enter owner cleanup while an importer is alive.
+                xgmi_guard.before_cleanup()
             try:
                 if signal_callback is not None:
                     signal_callback.stop()
@@ -564,5 +586,6 @@ class StageEngineCoreProc(EngineCoreProc):
                 if engine_core is not None:
                     engine_core.shutdown()
             finally:
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                signal.signal(signal.SIGINT, signal.SIG_DFL)
+                if xgmi_guard is None:
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    signal.signal(signal.SIGINT, signal.SIG_DFL)

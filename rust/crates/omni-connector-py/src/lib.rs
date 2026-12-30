@@ -114,9 +114,13 @@ mod qwen3;
 mod receiver;
 mod runtime;
 mod snapshot;
+#[cfg(all(feature = "control-zmq", target_os = "linux"))]
+mod xgmi;
 
 #[pymodule]
 fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(all(feature = "control-zmq", target_os = "linux"))]
+    module.add_function(wrap_pyfunction!(xgmi::_attest_xgmi, module)?)?;
     provider::register(module)?;
     kv::register(module)?;
     module.add_function(wrap_pyfunction!(codec::encode_payload, module)?)?;

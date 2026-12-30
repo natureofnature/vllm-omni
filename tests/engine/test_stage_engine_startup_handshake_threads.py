@@ -207,3 +207,22 @@ def test_single_api_retains_socket_around_context_body(fake_startup: SimpleNames
     expected.append(("socket-close", owner))
     assert fake_startup.events == expected
     assert len(fake_startup.launches) == (0 if body_fails else 1)
+
+
+@pytest.mark.parametrize("guarded", [False, True])
+def test_ready_timeout_uses_group_shutdown_only_for_guarded_launches(fake_startup, monkeypatch, guarded):
+    called = []
+    group = object() if guarded else None
+
+    def timeout(*args, kill_processes, **kwargs):
+        kill_processes()
+
+    monkeypatch.setattr(stage_engine_startup, "wait_for_engine_startup_with_deadline", timeout)
+    monkeypatch.setattr(stage_engine_startup, "shutdown", lambda processes: called.append("processes"))
+    with stage_engine_startup.launch_stage_replica(
+        vllm_config=fake_startup.config, executor_class=object, log_stats=False, stage_id=0, xgmi_group=group
+    ) as resources:
+        assert resources.manager.kwargs.get("xgmi_group") is group
+        resources.manager.shutdown = lambda: called.append("group")
+        resources.manager.processes = []
+    assert called == ["group" if guarded else "processes"]

@@ -239,6 +239,7 @@ version = "0.1.0"
 name = "omni-connector-py"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "omni-connector-runtime",
  "omni-connector-shm",
  "pyo3",

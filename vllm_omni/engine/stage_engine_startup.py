@@ -1224,6 +1224,7 @@ def launch_stage_replica(
     watched_frontend_processes: list[BaseProcess] | None = None,
     stage_init_timeout: int | None = None,
     handshake_timeout_s: float | None = None,
+    xgmi_group: Any = None,
 ) -> Iterator[StageReplicaResources]:
     """Launch a local LLM stage replica.
 
@@ -1233,6 +1234,8 @@ def launch_stage_replica(
     Colocated launches use an IPC handshake without master registration but
     keep the same returned resource bundle.
     """
+    if xgmi_group is not None and (omni_master_server is not None or num_api_servers != 1):
+        raise ValueError("XGMI requires one local launcher")
     if omni_master_server is not None:
         if num_api_servers != 1:
             raise ValueError("Multiple API servers are not supported with distributed stage launch")
@@ -1296,6 +1299,7 @@ def launch_stage_replica(
             omni_replica_base_id=replica_id,
             omni_parallel_stage_init=omni_parallel_stage_init,
             omni_handshake_timeout_s=handshake_timeout_s,
+            **({"xgmi_group": xgmi_group} if xgmi_group is not None else {}),
         )
 
     resources = StageReplicaResources(manager=engine_manager, addresses=addresses)
@@ -1326,7 +1330,9 @@ def launch_stage_replica(
                 vllm_config.cache_config,
                 engine_launch,
                 timeout=stage_init_timeout,
-                kill_processes=lambda: shutdown(engine_manager.processes),
+                kill_processes=engine_manager.shutdown
+                if xgmi_group is not None
+                else lambda: shutdown(engine_manager.processes),
                 stage_label=stage_label,
             )
         except RuntimeError as exc:

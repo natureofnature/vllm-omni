@@ -508,6 +508,7 @@ class StageRuntime:
                         watched_frontend_processes=watched_frontend_processes if num_api_servers > 1 else None,
                         stage_init_timeout=timeout,
                         handshake_timeout_s=handshake_timeout_s,
+                        **({"xgmi_group": self._xgmi_group} if getattr(self, "_xgmi_group", None) else {}),
                     )
                     # Environment overlays are process-global. Serialize spawn;
                     # parallel initialization waits for READY outside this lock.
@@ -720,9 +721,13 @@ class StageRuntime:
     def cancel_initialization(self) -> None:
         """Stop launching replicas that have not started yet (e.g. after an init timeout)."""
         self._init_cancelled.set()
+        if (group := getattr(self, "_xgmi_group", None)) is not None:
+            group.request_stop()
 
     def shutdown(self) -> None:
         self._init_cancelled.set()
+        if (group := getattr(self, "_xgmi_group", None)) is not None:
+            group.shutdown()
         if self.sharing is not None:
             # The orchestrator must finish async, consumer-first teardown.
             # In particular, never bypass an unconfirmed consumer exit here.
@@ -1151,6 +1156,25 @@ class StageRuntime:
             self._size_shared_device_kv_from_profiling(stage_plans)
 
         init_groups = self._build_init_groups(stage_plans)
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+            from .xgmi_launch import prepare_xgmi_group
+
+            self._xgmi_group = prepare_xgmi_group(
+                stage_plans,
+                init_groups,
+                lambda replica: parse_physical_device_ids(
+                    self._resolve_replica_physical_devices(replica.metadata.stage_id, replica.metadata.runtime_cfg)
+                ),
+                stage_init_timeout,
+            )
+            if self._xgmi_group is not None and (
+                isinstance(self, DistStageRuntime)
+                or self._client_count != 1
+                or self.sharing is not None
+                or self._init_cancelled.is_set()
+            ):
+                self._xgmi_group.shutdown()
+                raise RuntimeError("XGMI requires an active single local launch group")
 
         def _init_group(group: list[tuple[int, ReplicaInitPlan]]) -> None:
             """Initialize replicas in one scheduling group sequentially."""
@@ -1180,6 +1204,8 @@ class StageRuntime:
                         stage_init_timeout,
                     )
                 except Exception as exc:
+                    if (launch_group := getattr(self, "_xgmi_group", None)) is not None:
+                        launch_group.shutdown()
                     with init_state_lock:
                         if isinstance(exc, LocalReplicaStartupError):
                             replicas_left[stage_idx] -= 1

@@ -13,8 +13,8 @@ own ZMQ allocation from :class:`OmniMasterServer` and (when an
 ``omni_coordinator_address`` is provided) its own
 :class:`OmniCoordClientForStage` reporting heartbeat / status.
 
-Liveness monitoring and shutdown are inherited from
-:class:`CoreEngineProcManager` unchanged.
+Ordinary launches inherit liveness and shutdown from
+:class:`CoreEngineProcManager`. An XGMI group owns all three processes.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import threading
 import weakref
 from multiprocessing.process import BaseProcess
 from multiprocessing.queues import Queue
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -35,6 +36,9 @@ from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.utils import shutdown
 
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.xgmi_launch import XgmiLaunchGroup
 
 logger = init_logger(__name__)
 
@@ -77,6 +81,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         tensor_queue: Queue | None = None,
         omni_parallel_stage_init: bool = False,
         omni_handshake_timeout_s: float | None = None,
+        xgmi_group: XgmiLaunchGroup | None = None,
     ) -> None:
         # NOTE: we intentionally do not call ``super().__init__`` — the
         # parent's body hardcodes the wrong target. We re-implement it here
@@ -117,6 +122,30 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         has_intra_replica_dp = vllm_config.parallel_config.data_parallel_size > 1
 
         self.processes: list[BaseProcess] = []
+        self._xgmi_group = xgmi_group
+        self.manager_stopped = threading.Event()
+        self.failed_proc_name: str | None = None
+        self._coord_store: object | None = None
+        if xgmi_group is not None:
+            pc = vllm_config.parallel_config
+            if (
+                local_engine_count != 1
+                or start_index
+                or local_start_index
+                or omni_replica_base_id
+                or executor_class is not UniProcExecutor
+                or not local_client
+                or pc.tensor_parallel_size != 1
+                or pc.pipeline_parallel_size != 1
+                or pc.data_parallel_size != 1
+            ):
+                raise ValueError("XGMI requires a single local rank per stage")
+            with numa_utils.configure_subprocess(vllm_config, local_rank=0, dp_local_rank=0, process_kind="worker"):
+                self.processes.append(
+                    xgmi_group.spawn(context, omni_stage_id, StageEngineCoreProc.run_stage_core, common_kwargs)
+                )
+            return
+
         local_dp_ranks: list[int] = []
         for index in range(local_engine_count):
             local_index = local_start_index + index
@@ -144,10 +173,6 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             )
 
         self._finalizer = weakref.finalize(self, shutdown, self.processes)
-        self.manager_stopped = threading.Event()
-        self.failed_proc_name: str | None = None
-        # Mirrors the vLLM v0.35 parent __init__, which this class bypasses.
-        self._coord_store: object | None = None
 
         try:
             for proc, local_dp_rank in zip(self.processes, local_dp_ranks):
@@ -174,3 +199,19 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         finally:
             if self.finished_procs():
                 self.shutdown()
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        if self._xgmi_group is None:
+            super().shutdown(timeout)
+            return
+        self.manager_stopped.set()
+        self._xgmi_group.shutdown()
+
+    def monitor_engine_liveness(self) -> None:
+        if self._xgmi_group is None:
+            super().monitor_engine_liveness()
+            return
+        self._xgmi_group.terminated.wait()
+        if self._xgmi_group.failure:
+            self.failed_proc_name = self.processes[0].name
+        self.manager_stopped.set()
