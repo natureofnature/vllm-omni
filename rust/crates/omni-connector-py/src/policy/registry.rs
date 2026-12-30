@@ -319,6 +319,10 @@ static GLM_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.glm_tts.ar_to_dit",
     audio::samples::glm_input,
 );
+static MING3_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_token_only",
+    bridge::ming::input,
+);
 static MING_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.ming_tts.llm2audio_vae",
     audio::samples::ming_input,
@@ -538,6 +542,15 @@ static EDGES: &[Edge] = &[
         audio::samples::glm_stream,
         "glm_tts",
         "glm_tts_dit",
+        None,
+    ),
+    engine_prompt("thinker", "ming3_tts", &MING3_INPUT),
+    codec(
+        Mode::Stream,
+        "vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_async_chunk",
+        bridge::ming::stream,
+        "thinker",
+        "ming3_tts",
         None,
     ),
     engine_prompt("llm", "audio_vae", &MING_INPUT),

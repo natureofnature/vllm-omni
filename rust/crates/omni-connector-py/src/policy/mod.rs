@@ -152,10 +152,11 @@ pub(crate) struct Counts {
     placeholder_frames: usize,
     skipped_references: usize,
     rejected_audio: usize,
+    ming: bridge::ming::Metrics,
 }
 
 impl Counts {
-    pub(crate) fn pairs(self) -> [(&'static str, usize); 9] {
+    pub(crate) fn pairs(self) -> impl Iterator<Item = (&'static str, usize)> {
         [
             ("built", self.calls),
             ("emitted", self.emitted),
@@ -167,6 +168,8 @@ impl Counts {
             ("skipped_references", self.skipped_references),
             ("rejected_audio", self.rejected_audio),
         ]
+        .into_iter()
+        .chain(self.ming.pairs())
     }
 }
 
@@ -337,7 +340,7 @@ impl Compiled {
     }
 
     fn stats(&self) -> HashMap<&'static str, usize> {
-        self.counts.pairs().into()
+        self.counts.pairs().collect()
     }
 }
 

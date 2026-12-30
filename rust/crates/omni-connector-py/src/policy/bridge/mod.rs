@@ -6,4 +6,5 @@ pub(super) mod aura;
 pub(super) mod context;
 pub(super) mod fish;
 pub(super) mod joyai;
+pub(super) mod ming;
 mod models;
