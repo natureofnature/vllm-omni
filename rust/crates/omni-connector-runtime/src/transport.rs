@@ -35,32 +35,53 @@ pub trait PendingClaim: Send + 'static {
 /// was dequeued. Consult the runtime directly at final READ submission,
 /// even if the receive worker has not yet called PendingClaim::abandon.
 #[cfg(feature = "control-zmq")]
-pub struct ReceivePermit {
-    owner: Weak<Shared>,
-    op: Id,
+pub struct ReceivePermit(Authority);
+
+#[cfg(feature = "control-zmq")]
+enum Authority {
+    Runtime { owner: Weak<Shared>, op: Id },
+    Cache(crate::kv::lease::Grant),
 }
 
 #[cfg(feature = "control-zmq")]
 impl super::Shutdown {
     pub fn receive_permit(&self, op: Id) -> ReceivePermit {
-        ReceivePermit {
+        ReceivePermit(Authority::Runtime {
             owner: self.0.clone(),
             op,
-        }
+        })
     }
 }
 
 #[cfg(feature = "control-zmq")]
 impl ReceivePermit {
+    /// A paired push retains this grant alongside its destination lease
+    /// through every poll and any asynchronous settlement.
+    pub fn cache(grant: crate::kv::lease::Grant) -> Self {
+        Self(Authority::Cache(grant))
+    }
+
+    /// Only after the transport proves no PULL was sent and retires
+    /// the unexposed destination. A remaining owner retains uncertainty.
+    pub fn unposted(self: Arc<Self>) {
+        if let Ok(Self(Authority::Cache(grant))) = Arc::try_unwrap(self) {
+            grant.miss();
+        }
+    }
+
     pub fn withdrawn(&self) -> bool {
-        let Some(owner) = self.owner.upgrade() else {
+        let (owner, op) = match &self.0 {
+            Authority::Cache(grant) => return grant.revoked(),
+            Authority::Runtime { owner, op } => (owner, *op),
+        };
+        let Some(owner) = owner.upgrade() else {
             return true;
         };
         let state = owner.lock();
         state.stopped
             || state.closing
             || !state.receives.iter().any(|r| {
-                r.req.op == self.op && r.running && r.outcome.is_none() && now() < r.req.deadline
+                r.req.op == op && r.running && r.outcome.is_none() && now() < r.req.deadline
             })
     }
 }

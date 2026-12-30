@@ -9,8 +9,9 @@ pub(super) struct Pending {
     // All owners hold this allocation until they are done. A later
     // admission with the same wire ID gets a distinct generation.
     pub request: Arc<str>,
+    pub lease: Arc<ReadLease>,
     result: Option<PyResult<Receipt>>,
-    consumed: bool,
+    pub(super) consumed: bool,
     pub retired: bool,
     pub aborted: bool,
 }
@@ -155,7 +156,14 @@ impl Session {
         // second reader while a cancelled get is inside the provider.
         let stale = {
             let mut s = self.state.lock().unwrap();
-            if s.foreground.contains_key(&request) || s.poisoned.contains(&request) {
+            s.settle_revocations();
+            if s.foreground.contains_key(&request)
+                || s.aliases.contains_key(&request)
+                || s.poisoned.contains(&request)
+                || s.prefetch
+                    .as_ref()
+                    .is_some_and(|p| s.foreground.contains_key(p.request.as_ref()))
+            {
                 return Ok(());
             }
             if let Some(p) = s.prefetch.as_mut() {
@@ -163,8 +171,16 @@ impl Session {
                     return Ok(());
                 }
                 if p.running() {
+                    // An active consumer may adopt the pending outcome
+                    // before it settles. A grant already issued must not
+                    // be revoked by a hint for a different request.
                     p.retired = true;
+                    let wake = p.lease.displace();
                     self.changed.notify_all();
+                    drop(s);
+                    if let Some(wake) = wake {
+                        wake.notify();
+                    }
                     return Ok(());
                 }
             }
@@ -214,7 +230,7 @@ impl Session {
             let mut s = self.state.lock().unwrap();
             if s.stopped
                 || s.closed
-                || s.active.contains(&request)
+                || s.aliases.contains_key(&request)
                 || s.prefetch.is_some()
                 || s.foreground.contains_key(&request)
                 || s.poisoned.contains(&request)
@@ -223,6 +239,7 @@ impl Session {
             }
             s.prefetch = Some(Pending {
                 request: owner.clone(),
+                lease: Arc::new(ReadLease::default()),
                 result: None,
                 consumed: false,
                 retired: false,
@@ -310,9 +327,8 @@ impl Session {
             if p.aborted || p.consumed {
                 return Err(failed("KV prefetch already being consumed"));
             }
-            // A consumer may adopt a displaced, still-running read. If
-            // it has already observed cancellation before any claim, its
-            // clean miss permits synchronous fallback.
+            // Adopt an in-flight or completed outcome without restarting
+            // a displaced lease. A clean miss allows foreground fallback.
             p.retired = false;
             p.consumed = true;
             p.request.clone()
@@ -320,17 +336,20 @@ impl Session {
         let now = monotonic()?;
         let limit = end.map(|t| t.saturating_sub(now));
         if !self.wait_for(py, &owner, limit) {
-            let stale = {
+            let retired = {
                 let mut s = self.state.lock().unwrap();
                 if let Some(p) = s.prefetch.as_mut().filter(|p| p.owns(&owner)) {
                     p.retired = true;
+                    let wake = p.lease.revoke();
                     self.changed.notify_all();
-                    s.retire_completed()
+                    Some((wake, s.retire_completed()))
                 } else {
                     None
                 }
             };
-            drop(stale);
+            if let Some((wake, _stale)) = retired {
+                wake.notify();
+            }
             return Err(terminal(
                 py,
                 request,
@@ -365,11 +384,21 @@ impl Session {
     }
 
     pub(super) fn stop(&self, py: Python<'_>, close: bool) {
+        let mut wake = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
             state.stopped = true;
             state.closed |= close;
+            if let Some(p) = &state.prefetch {
+                wake.push(p.lease.revoke());
+            }
+            if close {
+                wake.extend(state.foreground.values().map(|lease| lease.revoke()));
+            }
             self.changed.notify_all();
+        }
+        for waiter in wake {
+            waiter.notify();
         }
         if self.wait(py, Some(Duration::from_secs(1))) {
             let stale = self.state.lock().unwrap().retire_completed();

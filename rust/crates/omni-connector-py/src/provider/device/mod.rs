@@ -21,6 +21,12 @@ use omni_connector_shm::transfer::Deadline;
 use pyo3::types::PyDict;
 use std::time::Duration;
 
+pub(in crate::provider) struct ReadOptions<'a> {
+    pub deadline: Deadline,
+    pub managed: bool,
+    pub lease: Option<&'a Arc<super::ReadLease>>,
+}
+
 /// A registered direct endpoint. Every raw receive returns independent
 /// storage, even if the caller outlives the SDK registration.
 pub(in crate::provider) trait Registered: Send + Sync {
@@ -31,8 +37,7 @@ pub(in crate::provider) trait Registered: Send + Sync {
         key: &str,
         wire: &str,
         metadata: Option<&Bound<'_, PyDict>>,
-        deadline: Deadline,
-        managed: bool,
+        options: ReadOptions<'_>,
     ) -> PyResult<Get>;
     fn abandon(&self, key: &str);
     fn stop(&self);
@@ -45,6 +50,9 @@ pub(in crate::provider) trait Registered: Send + Sync {
         None
     }
     fn paired_config(&self) -> Option<&push::Config> {
+        None
+    }
+    fn read_config(&self) -> Option<&read::Config> {
         None
     }
 }

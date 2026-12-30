@@ -4,6 +4,7 @@
 //! Keep one read authoritative across caller expiry, late SDK completion
 //! and the final decode. A cancelled queue entry never starts a claim.
 use omni_connector_runtime::control::read::Offer;
+use omni_connector_runtime::kv::lease::{Grant, ReadLease, Waiter};
 use pyo3::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -22,6 +23,7 @@ pub(super) type ReadResult = Result<Option<Output>, Failure>;
 
 #[derive(Default)]
 struct State {
+    grant: Option<Grant>,
     cancelled: bool,
     claimed: bool,
     submitted: bool,
@@ -35,6 +37,7 @@ pub(super) struct Read {
     pub end: Instant,
     pub receipt: Option<Offer>,
     pub managed: bool,
+    lease: Option<Arc<ReadLease>>,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -49,6 +52,12 @@ fn late(claimed: bool) -> ReadResult {
     }
 }
 
+impl Waiter for Read {
+    fn wake(&self) {
+        self.cancel()
+    }
+}
+
 impl Read {
     pub fn new(
         key: &str,
@@ -56,6 +65,7 @@ impl Read {
         end: Instant,
         receipt: Option<Offer>,
         managed: bool,
+        lease: Option<Arc<ReadLease>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             key: key.to_owned(),
@@ -63,6 +73,7 @@ impl Read {
             end,
             receipt,
             managed,
+            lease,
             state: Mutex::default(),
             wake: Condvar::new(),
         })
@@ -79,25 +90,48 @@ impl Read {
         self.lock().cancelled = true;
         self.wake.notify_all();
     }
+    pub fn observe(self: &Arc<Self>) -> bool {
+        self.lease.as_ref().is_none_or(|l| l.observe(self))
+    }
+    fn revoked(&self) -> bool {
+        self.lease.as_ref().is_some_and(|l| l.revoked())
+    }
     fn live(&self, state: &State) -> bool {
-        !state.cancelled && Instant::now() < self.end
+        !state.cancelled && Instant::now() < self.end && !self.revoked()
     }
     pub fn active(&self) -> bool {
         self.live(&self.lock())
     }
 
+    fn advance(&self, state: &mut State) -> bool {
+        if let Some(lease) = &self.lease {
+            let Some(grant) = lease.grant() else {
+                return false;
+            };
+            state.grant = Some(grant);
+        }
+        true
+    }
+
     pub fn begin_claim(&self) -> bool {
         let mut state = self.lock();
-        if !self.live(&state) || state.claimed {
+        if !self.live(&state) || state.claimed || !self.advance(&mut state) {
             return false;
         }
         state.claimed = true;
         true
     }
 
+    pub fn declined(&self) {
+        let grant = self.lock().grant.take();
+        if let Some(grant) = grant {
+            grant.miss();
+        }
+    }
+
     pub fn submit(&self) -> bool {
         let mut state = self.lock();
-        if !self.live(&state) || !state.claimed || state.submitted {
+        if !self.live(&state) || !state.claimed || state.submitted || !self.advance(&mut state) {
             return false;
         }
         state.submitted = true;
@@ -121,6 +155,9 @@ impl Read {
             // has concurrently cancelled outstanding callers.
             if let Some(Err(_)) = &s.result {
                 return s.result.take().expect("a terminal result is present");
+            }
+            if self.revoked() {
+                return Err(Failure::Terminal("native KV READ cancelled".into()));
             }
             if !self.live(&s) {
                 s.cancelled = true;

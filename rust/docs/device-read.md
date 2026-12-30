@@ -1,11 +1,11 @@
 # Experimental one-way accelerator reads
 
 **Contract-tested with CPU doubles. Hardware unverified.** This profile
-covers direct `YuanrongTransferEngineConnector` and
+covers direct and cache-only `YuanrongTransferEngineConnector` and
 `MoriTransferEngineConnector` pairs. It requires a supervised rank on
 each end, a preconfigured trusted network and a pinned accelerator
-stack. The regular Python backend is unchanged. KV, diffusion session
-selection and ordered worker routes currently refuse these profiles.
+stack. The regular Python backend is unchanged. Diffusion payload
+handoffs and ordered worker routes currently refuse these profiles.
 
 Build the [registered-memory extension](registered-memory.md) with
 `--features control-zmq` and verify `NATIVE_DEVICE_READ_API_VERSION == 1`.
@@ -101,6 +101,59 @@ read the setting when [creating the backend](https://github.com/ROCm/mori/blob/0
 and [checking P2P support](https://github.com/ROCm/mori/blob/06bfcfcb2788a23c62bbeea17844628b3a3fbf73/src/io/engine.cpp#L477-L482).
 The RDMA branch checks the dynamically bound port at lines 321–335.
 
+## Cache-only activation
+
+For an isolated cache transfer, use `VLLM_OMNI_CONNECTOR_BACKEND=rust_full`
+and the same provider, credentials, scope, device and registration
+settings on each stage as above. Start with the shared `base` options
+before applying direct sender or receiver fields. Set the vendor
+protocol, device and all required ABI pins. Configure the two hosts
+on the shared edge. This example uses Yuanrong.
+
+```python
+edge = {
+    **base,
+    "type": "YuanrongTransferEngineConnector",
+    "role": "auto",
+    "protocol": "ascend",
+    "memory_pool_device": "npu:0",
+    "host": sender_ip,
+    "receiver_host": receiver_ip,
+    "zmq_port": 52001,
+}
+omni_kv_config = {
+    "stage_id": stage,
+    "omni_from_stage": "0",
+    "omni_to_stage": "1",
+    "rank_mapping": {"from_tp": 1, "to_tp": 1},
+    "need_send_cache": stage == 0,
+    "need_recv_cache": stage == 1,
+    "connector_config": edge,
+}
+```
+
+The session supports one pipeline rank, one tensor rank, one local
+replica and exactly one cache direction. The stage-0 sender binds the
+base port plus the existing cache offset of 100. The receiver verifies
+the fixed contact through authenticated discovery. A request that
+supplies a conflicting contact fails. An accelerator pool disables
+asynchronous KV prefetch. All expected cache samples and shards must
+validate before activation. Owned copies survive registration teardown.
+Do not combine this endpoint with stage payload keys.
+
+One revocable receive lease covers the cache request, its samples and
+companions, and all polling attempts. Aborting any active member revokes
+the lease. A queued caller wakes immediately and relinquishes its slot
+even if a preceding SDK call is blocked. The owner takes a grant before
+the generation-specific CLAIM and another before SDK submission. If
+revoked between these steps, it returns that exact claim without starting
+the transfer. After submission, cancellation suppresses delivery while
+the owner retains both registrations through completion or quarantine.
+An individual poll timing out does not revoke sibling attempts.
+
+Run `pytest tests/distributed/omni_connectors/test_read_kv.py` for the
+CPU doubles. No shipped model configuration enables the profile.
+
 ## Read and release
 
 Publish with `endpoint.put(0, 1, key, value)`. The return tuple contains a
@@ -134,7 +187,11 @@ a maximum of 256. A full queue delays further claims. If another SDK
 call occupies the owner through a release's deadline, it makes one
 final attempt of at most 100 ms when it can service that release again.
 This attempt cannot extend the retry window. Unconfirmed releases
-count as release errors and prevent a clean drain.
+count as release errors and prevent a clean drain. An attempt started
+just before expiry has only the remaining window. At shutdown, at most
+256 overdue entries can add 25.6 seconds of final control waits to the
+owner's work. A caller's bounded `drain` may therefore return false
+before the owner finishes.
 
 The MoRI receiver issues `batch_read` and waits for one successful
 status. The existing Python MoRI sender issues `batch_write`. Record

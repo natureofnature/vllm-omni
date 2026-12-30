@@ -79,6 +79,35 @@ fn host(extra: &Bound<'_, PyDict>, name: &str) -> PyResult<String> {
 }
 
 impl Config {
+    pub(in crate::provider) fn project(extra: &Bound<'_, PyDict>, port: u16) -> PyResult<()> {
+        if extra.contains("sender_host")?
+            || extra.contains("sender_zmq_port")?
+            || !extra.contains("stage_id")?
+        {
+            return Err(PyValueError::new_err(
+                "device READ requires one shared edge declaration",
+            ));
+        }
+        let origin = host(extra, "host")?;
+        let destination = host(extra, "receiver_host")?;
+        extra.del_item("receiver_host")?;
+        match field(extra, "role")?.as_str() {
+            "sender" => extra.set_item("zmq_port", port)?,
+            "receiver" => {
+                extra.del_item("zmq_port")?;
+                extra.set_item("host", destination)?;
+                extra.set_item("sender_host", origin)?;
+                extra.set_item("sender_zmq_port", port)?;
+            }
+            _ => {
+                return Err(PyValueError::new_err(
+                    "invalid projected device READ direction",
+                ))
+            }
+        }
+        Ok(())
+    }
+
     // This profile makes memory lifetime and network contacts explicit.
     // A typo in a timeout, credential or device field must not select a default.
     fn validate_options(extra: &Bound<'_, PyDict>, backend: Backend) -> PyResult<()> {

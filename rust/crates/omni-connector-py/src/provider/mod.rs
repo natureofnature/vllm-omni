@@ -13,6 +13,7 @@ mod spec;
 mod store;
 
 use crate::{codec, parse_deadline};
+pub(crate) use omni_connector_runtime::kv::lease::ReadLease;
 use omni_connector_shm::ShmBackend;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -252,9 +253,12 @@ impl NativeEndpoint {
         #[cfg(feature = "control-zmq")]
         if let Some(endpoint) = &self.registered {
             let spec = Spec::parse(&self.name, extra)?;
-            if matches!(spec.kind, Kind::Push(ref config) if Some(config) == endpoint.paired_config())
-                && spec.stage.map_or(-1, i64::from) == self.stage_id
-            {
+            let matches = match &spec.kind {
+                Kind::Push(config) => Some(config) == endpoint.paired_config(),
+                Kind::Read(config) => Some(config.as_ref()) == endpoint.read_config(),
+                _ => false,
+            };
+            if matches && spec.stage.map_or(-1, i64::from) == self.stage_id {
                 return Ok(());
             }
         }
@@ -381,7 +385,7 @@ impl NativeEndpoint {
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Option<f64>,
     ) -> PyResult<Get> {
-        self.read_object(py, key, Some((from, to)), metadata, deadline)
+        self.read_object(py, key, Some((from, to)), metadata, deadline, None)
     }
 
     /// Ordered producers include the complete edge namespace in the key.
@@ -393,21 +397,39 @@ impl NativeEndpoint {
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Option<f64>,
     ) -> PyResult<Get> {
-        self.read_object(py, key, None, metadata, deadline)
+        self.read_object(py, key, None, metadata, deadline, None)
     }
 
-    fn read_object(
+    /// NIXL may retain an unanswered GET between polling attempts. Other
+    /// providers retire their own per-call handles on return or expiry.
+    pub(crate) fn abandon_kv(&self, key: &str, lease: &Arc<ReadLease>) {
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.nixl {
+            endpoint.abandon(key, Some(lease));
+        }
+        #[cfg(not(feature = "control-zmq"))]
+        let _ = (key, lease);
+    }
+
+    pub(crate) fn read_object(
         &self,
         py: Python<'_>,
         key: &str,
         stages: Option<(&str, &str)>,
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Option<f64>,
+        lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Get> {
         let end = parse_deadline(deadline)?;
+        if lease.is_some_and(|l| l.revoked()) {
+            // Displacement can win after the background poll check but
+            // before provider admission. No claim has occurred here.
+            // The KV caller still checks its own foreground flight.
+            return Ok(None);
+        }
         let result = match &*self.lease(py)? {
             #[cfg(feature = "control-zmq")]
-            Provider::Nixl(endpoint) => endpoint.get(py, key, metadata, end)?,
+            Provider::Nixl(endpoint) => endpoint.get(py, key, metadata, end, lease)?,
             #[cfg(feature = "control-zmq")]
             Provider::Registered(endpoint) => {
                 let physical =
@@ -417,15 +439,18 @@ impl NativeEndpoint {
                     key,
                     physical.as_deref().unwrap_or(key),
                     metadata,
-                    end,
-                    false,
+                    device::ReadOptions {
+                        deadline: end,
+                        managed: false,
+                        lease,
+                    },
                 )?
             }
-            Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end)?,
+            Provider::Shm(backend) => shm::claim(py, backend, key, metadata, end, lease)?,
             Provider::Store(store) => {
                 let physical =
                     stages.map(|(from, to)| Self::_make_key(key, from, to, self.separator));
-                store.get(py, key, physical.as_deref().unwrap_or(key), end)?
+                store.get(py, key, physical.as_deref().unwrap_or(key), end, lease)?
             }
         };
         if result.is_some() {
@@ -545,8 +570,11 @@ impl NativeEndpoint {
                 get_key,
                 &wire,
                 metadata,
-                parse_deadline(deadline)?,
-                true,
+                device::ReadOptions {
+                    deadline: parse_deadline(deadline)?,
+                    managed: true,
+                    lease: None,
+                },
             )?;
             if result.is_some() {
                 self.gets.fetch_add(1, Relaxed);
@@ -584,7 +612,7 @@ impl NativeEndpoint {
         }
         #[cfg(feature = "control-zmq")]
         if let Some(endpoint) = &self.nixl {
-            endpoint.abandon(get_key);
+            endpoint.abandon(get_key, None);
             return;
         }
         if let Some(Provider::Store(store)) = self.try_lease(py).as_deref() {

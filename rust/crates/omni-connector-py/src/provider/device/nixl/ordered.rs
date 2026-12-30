@@ -419,7 +419,7 @@ impl Nixl {
             key,
             None,
             Some(deadline),
-            Some((permit, &mut consumed)),
+            super::ReadMode::Ordered(permit, &mut consumed),
             |kind, mut leaves| {
                 if kind != payload::Format::Object || leaves.len() != 1 {
                     return Err(PyValueError::new_err("invalid ordered NIXL frame"));

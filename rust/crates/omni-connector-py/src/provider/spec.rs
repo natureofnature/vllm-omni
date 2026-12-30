@@ -156,11 +156,6 @@ pub(crate) fn resolve_native_spec<'py>(
     replica_id: u32,
     request_scoped: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    if purpose.is_some() && is_device_read(name) {
-        return Err(PyValueError::new_err(
-            "device READ currently supports direct endpoints only",
-        ));
-    }
     let out = extra.copy()?;
     for (field, id) in [
         ("stage_id", stage_id),
@@ -203,6 +198,12 @@ pub(crate) fn resolve_native_spec<'py>(
             }
         }
         out.set_item("role", role)?;
+    }
+    #[cfg(feature = "control-zmq")]
+    if is_device_read(name) {
+        if let Some(purpose) = purpose {
+            super::device::route::project_read(&out, purpose, local_rank, replica_id)?;
+        }
     }
     #[cfg(feature = "control-zmq")]
     if name == "NixlConnector" {

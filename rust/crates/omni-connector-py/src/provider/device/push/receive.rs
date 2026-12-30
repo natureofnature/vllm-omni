@@ -5,11 +5,11 @@
 //! pull after a lost response is not. Exposed destinations outlive the
 //! caller and remain charged until the SDK owner proves quiescence.
 
+use super::super::ReadOptions;
 use super::{host::Service, payload::Memory, Push};
 use crate::provider::{permanent, Get};
 use omni_connector_runtime::control::transfer::{Completion, Offer, Operation, Request, Status};
 use omni_connector_runtime::transport::{monotonic, Error, ReceivePermit};
-use omni_connector_shm::transfer::Deadline;
 use pyo3::exceptions::{PyBlockingIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict};
@@ -192,10 +192,10 @@ impl Push {
         key: &str,
         wire: &str,
         metadata: Option<&Bound<'_, PyDict>>,
-        deadline: Deadline,
-        managed: bool,
+        options: ReadOptions<'_>,
     ) -> PyResult<Get> {
-        self.receive(py, key, wire, metadata, deadline, None, |verified, raw| {
+        let managed = options.managed;
+        self.receive(py, key, wire, metadata, options, None, |verified, raw| {
             Memory::read(py, verified, raw, managed)
         })
     }
@@ -207,7 +207,7 @@ impl Push {
         key: &str,
         wire: &str,
         metadata: Option<&Bound<'_, PyDict>>,
-        deadline: Deadline,
+        options: ReadOptions<'_>,
         ordered: Option<OrderedRead<'_>>,
         decode: impl FnOnce(&Bound<'_, PyBytes>, bool) -> PyResult<T>,
     ) -> PyResult<Option<(T, usize)>> {
@@ -217,7 +217,7 @@ impl Push {
         }
         let srv = &self.host.service;
         let start = Instant::now();
-        let duration = match deadline {
+        let duration = match options.deadline {
             Some(value) => value.saturating_sub(monotonic()?).min(srv.cfg.timeout),
             None => srv.cfg.timeout,
         };
@@ -281,19 +281,35 @@ impl Push {
         };
         let memory = self.host.memory()?;
         memory.guard(py, &lease)?;
+        let mut cache_permit = None;
         let op = {
             let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             if active.get(key).is_none_or(|r| r.cancelled) || Instant::now() >= end {
                 return Ok(None);
             }
-            srv.transfers.receive_if(
-                offer,
-                lease,
-                memory.port,
-                memory.base,
-                end,
-                ordered.as_ref().map(|o| o.permit.clone()),
-            )?
+            // Bind one grant to this exact generation before sending the
+            // pull. Revocation also fences a late region callback.
+            let permit = match options.lease {
+                Some(lease) => {
+                    let Some(grant) = lease.grant() else {
+                        return Ok(None);
+                    };
+                    cache_permit = Some(Arc::new(ReceivePermit::cache(grant)));
+                    cache_permit.clone()
+                }
+                None => ordered.as_ref().map(|o| o.permit.clone()),
+            };
+            srv.transfers
+                .receive_if(offer, lease, memory.port, memory.base, end, permit)
+        };
+        let op = match op {
+            Ok(op) => op,
+            Err(error) => {
+                if let Some(grant) = cache_permit {
+                    grant.unposted();
+                }
+                return Err(error.into());
+            }
         };
         caller.operation = Some(op.clone());
         let mut sent = false;
@@ -303,7 +319,19 @@ impl Push {
         }
         let completed = match pulled {
             Ok(lease) => lease,
-            Err(e) if !sent && e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) if !sent => {
+                // The caller must retire the destination first. Once a
+                // PULL has left the socket, even a failed reconnect or
+                // missing reply must retain the original grant.
+                drop(caller);
+                if let Some(grant) = cache_permit {
+                    grant.unposted();
+                }
+                if e.kind() == io::ErrorKind::TimedOut {
+                    return Ok(None);
+                }
+                return Err(permanent(py, e));
+            }
             Err(e) => return Err(permanent(py, e)),
         };
         let verified = srv
@@ -316,7 +344,11 @@ impl Push {
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .is_none_or(|r| r.cancelled);
-        if cancelled || srv.transfers.stopping() || Instant::now() >= end {
+        if cancelled
+            || options.lease.is_some_and(|l| l.revoked())
+            || srv.transfers.stopping()
+            || Instant::now() >= end
+        {
             return Err(permanent(
                 py,
                 "consumed transfer expired or abandoned before delivery",
@@ -346,7 +378,11 @@ impl Push {
             key,
             key,
             None,
-            Some(deadline),
+            ReadOptions {
+                deadline: Some(deadline),
+                managed: false,
+                lease: None,
+            },
             Some(ordered),
             |verified, _| {
                 // Already encoded by the emitting worker. Return the checked

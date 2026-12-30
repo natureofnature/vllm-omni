@@ -237,9 +237,10 @@ def _relay(
     before_get=None,
     upstream_host=HOST,
     listener=None,
+    listen_port=None,
 ):
     """Delay a DONE before the producer, or drop replies after the peer handles a frame."""
-    events = SimpleNamespace(claims=[], acks=[], failure=None)
+    events = SimpleNamespace(discoveries=[], claims=[], acks=[], failure=None)
     ready = threading.Event()
     stop = threading.Event()
 
@@ -248,11 +249,11 @@ def _relay(
             with zmq.Context() as ctx, ctx.socket(zmq.ROUTER) as router, ctx.socket(zmq.REQ) as upstream:
                 upstream.setsockopt(zmq.LINGER, 0)
                 router.setsockopt(zmq.LINGER, 0)
-                if listener is None:
+                if listener is None and listen_port is None:
                     events.port = router.bind_to_random_port(f"tcp://{HOST}")
                 else:
-                    router.bind(f"tcp://{listener}:{port}")
-                    events.port = port
+                    events.port = listen_port or port
+                    router.bind(f"tcp://{listener or HOST}:{events.port}")
                 upstream.connect(f"tcp://{upstream_host}:{port}")
                 ready.set()
                 while not stop.is_set():
@@ -286,6 +287,8 @@ def _relay(
                                 data = msgspec.msgpack.decode(response)
                                 data["tensor_specs"][0]["size"] += 1
                                 response = msgspec.msgpack.encode(data)
+                        else:
+                            events.discoveries.append(query)
                     else:
                         assert frame.startswith(b"nixl_xfer_done")
                         events.acks.append(msgspec.msgpack.decode(frame[len(b"nixl_xfer_done") :]))

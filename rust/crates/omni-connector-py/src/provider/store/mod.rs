@@ -9,6 +9,7 @@ mod workers;
 
 use super::{permanent, Get, Put};
 use crate::codec;
+use omni_connector_runtime::kv::lease::{ReadLease, Waiter};
 use omni_connector_shm::transfer::{monotonic, Deadline};
 use pyo3::exceptions::{PyAttributeError, PyException, PyTypeError};
 use pyo3::prelude::*;
@@ -43,13 +44,20 @@ fn decode(py: Python<'_>, raw: &Bound<'_, PyAny>) -> PyResult<(Py<PyAny>, usize)
 struct Read {
     logical: String,
     end: Deadline,
-    reply: Option<mpsc::Sender<PyResult<Get>>>,
+    lease: Option<Arc<ReadLease>>,
+    reply: Mutex<Option<mpsc::Sender<PyResult<Get>>>>,
+}
+
+impl Waiter for Read {
+    fn wake(&self) {
+        self.reply.lock().unwrap().take();
+    }
 }
 
 #[derive(Default)]
 struct Active {
     closed: bool,
-    reads: HashMap<String, Read>,
+    reads: HashMap<String, Arc<Read>>,
     writes: HashSet<String>,
 }
 
@@ -136,10 +144,16 @@ impl Store {
             }
         }
         let active = self.active.lock().unwrap();
-        Ok(active.reads.get(key).is_some_and(|r| r.reply.is_some()))
+        Ok(active
+            .reads
+            .get(key)
+            .is_some_and(|r| r.reply.lock().unwrap().is_some()))
     }
 
     fn fetch(&self, py: Python<'_>, key: &str, end: Deadline) -> PyResult<Get> {
+        let Some(read) = self.active.lock().unwrap().reads.get(key).cloned() else {
+            return Ok(None);
+        };
         // A modern Yuanrong key wait is a budget for *starting* probes.
         // An RPC already in progress can outlive it; only an explicit
         // caller deadline stops waiting for that RPC.
@@ -161,7 +175,22 @@ impl Store {
             if !self.live(key, end)? {
                 break;
             }
+            let mut grant = match &read.lease {
+                Some(lease) => match lease.grant() {
+                    Some(grant) => Some(grant),
+                    None => break,
+                },
+                None => None,
+            };
             let raw = self.client.get(py, key, end);
+            // Release the probe before retry backoff and before checking
+            // whether its caller has already withdrawn. Only an actual SDK
+            // miss is evidence that this attempt consumed nothing.
+            if matches!(raw, Ok(None)) {
+                if let Some(grant) = grant.take() {
+                    grant.miss();
+                }
+            }
             if let Err(error) = &raw {
                 self.record_failure(error);
             }
@@ -197,7 +226,15 @@ impl Store {
     }
 
     fn retire(&self, key: &str) -> Option<mpsc::Sender<PyResult<Get>>> {
-        self.active.lock().unwrap().reads.remove(key)?.reply
+        self.active
+            .lock()
+            .unwrap()
+            .reads
+            .remove(key)?
+            .reply
+            .lock()
+            .unwrap()
+            .take()
     }
 
     fn read(
@@ -206,6 +243,7 @@ impl Store {
         logical: &str,
         key: &str,
         end: Deadline,
+        lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Get> {
         let now = monotonic()?;
         if end.is_some_and(|limit| now >= limit) {
@@ -229,14 +267,16 @@ impl Store {
             if active.closed || active.reads.contains_key(key) {
                 return Ok(None);
             }
-            active.reads.insert(
-                key.to_owned(),
-                Read {
-                    logical: logical.to_owned(),
-                    end,
-                    reply: Some(tx),
-                },
-            );
+            let call = Arc::new(Read {
+                logical: logical.to_owned(),
+                end,
+                lease: lease.cloned(),
+                reply: Mutex::new(Some(tx)),
+            });
+            if lease.is_some_and(|l| !l.observe(&call)) {
+                return Ok(None);
+            }
+            active.reads.insert(key.to_owned(), call);
         }
         let Some((limit, permit)) = admission else {
             // Keep the normal SDK path synchronous, without a worker hop.
@@ -273,8 +313,9 @@ impl Store {
         logical: &str,
         key: &str,
         end: Deadline,
+        lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Get> {
-        let result = self.read(py, logical, key, end);
+        let result = self.read(py, logical, key, end, lease);
         match &result {
             Ok(None) => {
                 self.timeouts.fetch_add(1, Relaxed);
@@ -290,7 +331,7 @@ impl Store {
     pub fn abandon(&self, logical: &str) {
         let mut active = self.active.lock().unwrap();
         for read in active.reads.values_mut().filter(|r| r.logical == logical) {
-            read.reply.take();
+            read.wake();
         }
     }
 
@@ -298,7 +339,7 @@ impl Store {
         let mut active = self.active.lock().unwrap();
         active.closed = true;
         for read in active.reads.values_mut() {
-            read.reply.take();
+            read.wake();
         }
     }
 
@@ -315,7 +356,9 @@ impl Store {
             let abandoned = active
                 .reads
                 .values()
-                .filter(|r| r.reply.is_none() || r.end.is_some_and(|limit| now >= limit))
+                .filter(|r| {
+                    r.reply.lock().unwrap().is_none() || r.end.is_some_and(|limit| now >= limit)
+                })
                 .count();
             (active.reads.len(), active.writes.len(), abandoned)
         };

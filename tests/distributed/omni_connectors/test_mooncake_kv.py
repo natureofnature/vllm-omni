@@ -300,3 +300,149 @@ def test_conflicting_concrete_stage_ids_fail_before_cache_only_open(native, sdk,
     with pytest.raises(ValueError, match="stage and native endpoint disagree"):
         diffusion.OmniKVTransferManager.from_od_config(raw)
     assert not sdk.engines
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_abort_while_preparing_receive_guards_never_pulls(native, monkeypatch, prefetch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    edge = _edge()
+    source = kv._config("", 0, connector_config=edge)
+    target = kv._config("", 1, connector_config=edge, recv_timeout=3, enable_kv_async_prefetch=prefetch)
+    with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+        tx = native_kv.open_native_kv(source, None)
+        stack.callback(tx.close)
+        rx = native_kv.open_native_kv(target, None)
+        stack.callback(rx.close)
+        assert kv._send(tx) == ["r"]
+        entered, resume = threading.Event(), threading.Event()
+        fill = torch.Tensor.fill_
+
+        def blocked(tensor, *args, **kwargs):
+            result = fill(tensor, *args, **kwargs)
+            entered.set()
+            assert resume.wait(5)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "fill_", blocked)
+            if prefetch:
+                contact = ports._advertised(source, 0)
+                rx.start_prefetch(dict(request_id="r", kv_sender_info=contact), torch.device("cpu"))
+                assert rx.stats()["prefetched"] == 1
+            else:
+                op = pool.submit(rx.receive_kv_cache_for_request, "r")
+            try:
+                assert entered.wait(2)
+                rx.abort_requests(["r"])
+            finally:
+                resume.set()
+            if prefetch:
+                assert rx.wait_prefetch(timeout=2)
+            else:
+                with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                    op.result(timeout=2)
+        assert tx.connector.health()["writes"] == 0
+        assert rx.connector.health()["held_entries"] == 0
+        assert rx.receive_kv_cache_for_request("r")[0] is not None
+        assert tx.connector.health()["writes"] == 1
+
+
+def test_prefetch_displaced_during_paired_write_remains_adoptable(native, sdk):
+    from concurrent.futures import ThreadPoolExecutor
+
+    edge = _edge()
+    source = kv._config("", 0, connector_config=edge)
+    target = kv._config("", 1, connector_config=edge, recv_timeout=4, enable_kv_async_prefetch=True)
+    contact = ports._advertised(source, 0)
+    with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+        tx = native_kv.open_native_kv(source, None)
+        stack.callback(tx.close)
+        rx = native_kv.open_native_kv(target, None)
+        stack.callback(rx.close)
+        sender = next(iter(sdk.engines.values()))
+        assert kv._send(tx, "a", 7) == ["a"]
+        sender.resume.clear()
+        request = kv._req("a")
+        try:
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            assert sender.started.wait(2)
+            rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+            consumer = pool.submit(rx.receive_kv_cache, request)
+            mc._wait(lambda: rx.stats()["in_flight"] == 2)
+        finally:
+            sender.resume.set()
+        assert consumer.result(timeout=3)
+        assert rx.stats()["claimed"] == sender.calls == 1
+        torch.testing.assert_close(request.past_key_values.key_cache[0], kv._expected(7))
+
+
+def test_sender_lost_after_discovery_before_pull_is_not_a_claim(native, sdk, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    edge = {**_edge(), "control_timeout_ms": 150}
+    source = kv._config("", 0, connector_config=edge)
+    target = kv._config("", 1, connector_config=edge, recv_timeout=5)
+    with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+        tx = native_kv.open_native_kv(source, None)
+        stack.callback(tx.close)
+        rx = native_kv.open_native_kv(target, None)
+        stack.callback(rx.close)
+        assert kv._send(tx, "a-sample0") == ["a-sample0"]
+        entered, resume = threading.Event(), threading.Event()
+        fill = torch.Tensor.fill_
+
+        def block_after_discovery(tensor, *args, **kwargs):
+            result = fill(tensor, *args, **kwargs)
+            entered.set()
+            assert resume.wait(5)
+            return result
+
+        monkeypatch.setattr(torch.Tensor, "fill_", block_after_discovery)
+        request = kv._req("a", extra_args={"omni_per_sample_kv_count": 2})
+        op = pool.submit(rx.receive_multi_kv_cache, request)
+        try:
+            assert entered.wait(2)
+            sender = tx.connector
+            tx.close()
+            assert sender.drain(timeout=2)
+            assert rx.connector.health()["held_entries"] == 1
+        finally:
+            resume.set()
+        mc._wait(lambda: rx.connector.health()["held_entries"] == 0)
+        rx.abort_requests(["a-sample1"])
+        with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+            op.result(timeout=2)
+        assert not any(engine.calls for engine in sdk.engines.values())
+        assert rx.stats()["claimed"] == rx.stats()["poisoned"] == 0
+
+
+def test_abort_after_paired_pull_keeps_possible_claim_fenced(native, sdk):
+    from concurrent.futures import ThreadPoolExecutor
+
+    edge = _edge()
+    source = kv._config("", 0, connector_config=edge)
+    target = kv._config("", 1, connector_config=edge, recv_timeout=5)
+    with ExitStack() as stack, ThreadPoolExecutor(1) as pool:
+        tx = native_kv.open_native_kv(source, None)
+        stack.callback(tx.close)
+        rx = native_kv.open_native_kv(target, None)
+        stack.callback(rx.close)
+        sender = next(iter(sdk.engines.values()))
+        assert kv._send(tx, "a-sample0") == ["a-sample0"]
+        sender.resume.clear()
+        request = kv._req("a", extra_args={"omni_per_sample_kv_count": 2})
+        pending = pool.submit(rx.receive_multi_kv_cache, request)
+        try:
+            assert sender.started.wait(2)
+            rx.abort_requests(["a-sample1"])
+            assert rx.stats()["poisoned"] == 1
+        finally:
+            sender.resume.set()
+        with pytest.raises(KVPrefetchConsumeError):
+            pending.result(timeout=3)
+        with pytest.raises(KVPrefetchConsumeError, match="already claimed"):
+            rx.receive_kv_cache_for_request("a", timeout=0)
+        assert rx.stats()["poisoned"] == sender.calls == 1

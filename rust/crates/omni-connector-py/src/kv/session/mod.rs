@@ -6,7 +6,7 @@
 //! output plane. Never enter Python, device code or an endpoint with the
 //! session mutex held. The only blocking lock waits detach from CPython.
 use super::*;
-use crate::provider::NativeEndpoint;
+use crate::provider::{NativeEndpoint, ReadLease};
 use omni_connector_shm::transfer::monotonic;
 use pyo3::exceptions::PyRuntimeError;
 use std::collections::{HashMap, HashSet};
@@ -83,10 +83,10 @@ struct State {
     collective: bool,
     closed: bool,
     stopped: bool,
-    active: HashSet<String>,
-    generation: u64,
-    foreground: HashMap<String, u64>,
+    aliases: HashMap<String, Arc<ReadLease>>,
+    foreground: HashMap<String, Arc<ReadLease>>,
     poisoned: HashSet<String>,
+    unsettled: HashMap<String, Arc<ReadLease>>,
     // Until explicit abort, reject wire-ID replays even if no put was
     // attempted. An uncertain publication stays fenced until shutdown.
     failed_sends: HashMap<String, Option<String>>,
@@ -123,17 +123,40 @@ impl Session {
             Ok(())
         }
     }
+    fn check_read_address(&self, address: Option<&Address>) -> PyResult<()> {
+        if self.cfg.registered_read() {
+            if let Some(address) = address {
+                let (host, port) = self
+                    .endpoint()?
+                    .paired_sender()
+                    .ok_or_else(|| invalid("missing fixed device READ sender"))?;
+                if address.host != host || address.port != port {
+                    return Err(invalid(
+                        "device READ sender differs from the configured contact",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
     fn address(&self, per_call: Option<&Bound<'_, PyDict>>) -> PyResult<Option<Address>> {
-        match Address::resolve(per_call, self.cfg.source)? {
-            Some(v) => Ok(Some(v)),
-            None => Ok(self
+        let address = match Address::resolve(per_call, self.cfg.source)? {
+            Some(v) => Some(v),
+            None => self
                 .state
                 .lock()
                 .unwrap()
                 .address
                 .clone()
-                .or_else(|| self.cfg.configured_sender.clone())),
+                .or_else(|| self.cfg.configured_sender.clone()),
+        };
+        if self.cfg.registered_read() {
+            // A request may corroborate the configured peer. Only the
+            // authenticated discovery protocol supplies its descriptor.
+            self.check_read_address(address.as_ref())?;
+            return Ok(None);
         }
+        Ok(address)
     }
 }
 
@@ -170,24 +193,19 @@ impl KVTransfer {
         )?;
         // Also check manually supplied endpoints. An inactive cache session
         // can otherwise bypass projection and attach a diffusion payload.
-        if cfg
-            .connector
-            .as_deref()
-            .is_some_and(crate::provider::is_device_read)
-            || connector.as_ref().is_some_and(|endpoint| {
+        if !cfg.registered_read()
+            && connector.as_ref().is_some_and(|endpoint| {
                 crate::provider::is_device_read(endpoint.get().provider_name())
             })
         {
-            return Err(invalid(
-                "device READ currently supports direct endpoints only",
-            ));
+            return Err(invalid("device READ endpoint and KV profile disagree"));
         }
         if cfg.connector.is_some() != connector.is_some()
             && (connector.is_some() || cfg.send || cfg.recv || groups.world.rank == 0)
         {
             return Err(invalid("KV connector and endpoint configuration disagree"));
         }
-        if cfg.paired() && groups.world.size != 1 {
+        if cfg.fixed_endpoint() && groups.world.size != 1 {
             return Err(invalid("paired transfer requires one rank per stage"));
         }
         if cfg.send || cfg.recv {
@@ -200,21 +218,24 @@ impl KVTransfer {
             }
         }
         if let Some(endpoint) = &connector {
-            // Both direct providers return detached bytes to KV. The
-            // paired TCP endpoint verifies the owned copy and both
-            // registration guards before making it visible.
+            // Every raw provider hands an independent frame to KV.
             let owns = endpoint.get().owns_kv_tensors();
             if (cfg.send || cfg.recv || cfg.paired())
                 && (endpoint.get().supports_raw_data() != owns
-                    || owns != (cfg.connector.as_deref() == Some("NixlConnector") || cfg.paired())
+                    || owns
+                        != (cfg.connector.as_deref() == Some("NixlConnector")
+                            || cfg.fixed_endpoint())
                     || (owns && cfg.connector.as_deref() != Some(endpoint.get().provider_name())))
             {
                 return Err(invalid(
                     "KV endpoint and owned raw tensor configuration disagree",
                 ));
             }
-            if cfg.paired() {
-                let extra = required(config, "connector_config")?.cast_into::<PyDict>()?;
+            if cfg.fixed_endpoint() {
+                let extra = required(config, "connector_config")?
+                    .cast_into::<PyDict>()?
+                    .copy()?;
+                extra.del_item("type")?;
                 let expected = Self::endpoint_config(config, input_groups, &extra, 0, None)?;
                 endpoint.get().validate_pair(&expected)?;
             }
@@ -262,17 +283,25 @@ impl KVTransfer {
         replica_id: u32,
         stage_config: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let pipeline = groups.get_item("pp")?.filter(|v| !v.is_none());
         let groups = Groups::read(groups)?;
         let settings = Settings::parse(config, false, groups.tp.rank, groups.tp.size)?;
+        if settings.registered_read() {
+            if let Some(group) = pipeline {
+                if group.getattr("world_size")?.extract::<usize>()? != 1 {
+                    return Err(invalid("device READ requires one pipeline rank"));
+                }
+            }
+        }
         let name = settings
             .connector
             .as_deref()
             .ok_or_else(|| invalid("missing KV transfer connector"))?;
         let (senders, receivers, rank) = settings.topo.sizes();
-        if settings.paired() && groups.world.size != 1 {
+        if settings.fixed_endpoint() && groups.world.size != 1 {
             return Err(invalid("paired transfer requires one rank per stage"));
         }
-        if settings.paired() {
+        if settings.fixed_endpoint() {
             stage::preflight_pair(&settings, config, stage_config)?;
         }
         let cache = settings.send || settings.recv;
@@ -374,6 +403,7 @@ impl KVTransfer {
             .transpose()?
             .or(self.0.cfg.source);
         let addr = Address::resolve(sender_info, stage)?;
+        self.0.check_read_address(addr.as_ref())?;
         self.0.state.lock().unwrap().address = addr;
         Ok(())
     }
@@ -456,7 +486,10 @@ impl KVTransfer {
                 .transpose()?
                 .unwrap_or(self.0.cfg.timeout),
         )?;
-        let mut flight = self.0.begin(request_id)?;
+        let mut flight = self
+            .0
+            .begin(request_id)
+            .map_err(|e| terminal(py, request_id, e))?;
         let result = (|| {
             flight.check()?;
             let receipt = self
@@ -532,7 +565,7 @@ impl KVTransfer {
         let Some(id) = request::id(req)? else {
             return Ok((None, 0));
         };
-        let mut flight = self.0.begin(&id)?;
+        let mut flight = self.0.begin(&id).map_err(|e| terminal(req.py(), &id, e))?;
         let result = (|| {
             flight.check()?;
             let receipt = self
@@ -574,7 +607,8 @@ impl KVTransfer {
 
     fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let values = {
-            let s = self.0.state.lock().unwrap();
+            let mut s = self.0.state.lock().unwrap();
+            s.settle_revocations();
             [
                 ("sent", s.sent),
                 ("failed_sends", s.failed_sends.len() as u64),

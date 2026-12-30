@@ -377,7 +377,7 @@ impl Session {
             if identity.as_ref().map_err(|e| e.clone_ref(py))?.is_none() || dummy(request) {
                 return Ok(None);
             }
-            let flight = self.begin(request)?;
+            let mut flight = self.begin(request)?;
             flight.check()?;
             if settings::bagel(collector)? && !self.cfg.collector {
                 return Err(invalid("KV collector was not configured at stage startup"));
@@ -387,6 +387,7 @@ impl Session {
             } else {
                 Plan::single(request)?
             };
+            flight.bind(&plan.ids)?;
             Ok(Some((flight, plan, deadline(self.cfg.timeout)?)))
         })();
         if distributed {

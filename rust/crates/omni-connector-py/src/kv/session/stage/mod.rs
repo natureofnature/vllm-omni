@@ -88,6 +88,9 @@ fn check_pair(
     input: bool,
     output: bool,
 ) -> PyResult<()> {
+    if cfg.registered_read() && (input || output) {
+        return Err(invalid("device READ cache cannot carry diffusion payloads"));
+    }
     if !cfg.paired() || (!input && !output) {
         return Ok(());
     }
@@ -112,7 +115,10 @@ pub(super) fn preflight_pair(
 ) -> PyResult<()> {
     let fields_present = |name: &str| -> PyResult<bool> {
         if let Some(outer) = outer {
-            return Ok(!fields(outer, name)?.is_empty());
+            let present = !fields(outer, name)?.is_empty();
+            if present || !cfg.registered_read() {
+                return Ok(present);
+            }
         }
         raw.get_item(name)?
             .filter(|v| !v.is_none())
@@ -122,6 +128,11 @@ pub(super) fn preflight_pair(
     };
     let input = fields_present("stage_input_payload_keys")?;
     let output = fields_present("stage_output_payload_keys")?;
+    if cfg.registered_read()
+        && (input || output || fields_present("stage_input_optional_payload_keys")?)
+    {
+        return Err(invalid("device READ cache cannot carry diffusion payloads"));
+    }
     let local = outer
         .map(|o| attr(o, "stage_id"))
         .transpose()?
@@ -296,7 +307,8 @@ impl StageTransfer {
         // A KV-only CFG stage does not participate in payload fanout.
         // An unexpected explicit handle still fails at its boundary.
         let layout = groups::layout(&owner, config, groups);
-        let supported = layout.is_ok() && owner.cfg.connector.is_some();
+        let supported =
+            layout.is_ok() && owner.cfg.connector.is_some() && !owner.cfg.registered_read();
         if !inputs.is_empty() || !outputs.is_empty() {
             layout?;
         }

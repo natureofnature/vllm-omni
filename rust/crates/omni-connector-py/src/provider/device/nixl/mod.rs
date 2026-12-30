@@ -22,6 +22,7 @@ use super::super::{permanent, Get, Put};
 use claims::Peer;
 use host::Host;
 use omni_connector_runtime::control::{address, Book, Channel};
+use omni_connector_runtime::kv::lease::ReadLease;
 use omni_connector_runtime::transport::{monotonic, ReceivePermit};
 use omni_connector_shm::transfer::Deadline;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -46,6 +47,11 @@ pub(crate) struct Nixl {
     host: Host,
     local: Option<(String, u16)>,
     sender: Mutex<Option<(String, u16)>>,
+}
+
+enum ReadMode<'a> {
+    Direct(Option<&'a Arc<ReadLease>>),
+    Ordered(ReceivePermit, &'a mut bool),
 }
 
 impl Nixl {
@@ -186,10 +192,16 @@ impl Nixl {
         key: &str,
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Deadline,
+        lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Get> {
-        self.receive(py, key, metadata, deadline, None, |kind, leaves| {
-            payload::join(py, kind, leaves)
-        })
+        self.receive(
+            py,
+            key,
+            metadata,
+            deadline,
+            ReadMode::Direct(lease),
+            |kind, leaves| payload::join(py, kind, leaves),
+        )
     }
 
     fn receive<T>(
@@ -198,7 +210,7 @@ impl Nixl {
         key: &str,
         metadata: Option<&Bound<'_, PyDict>>,
         deadline: Deadline,
-        ordered_read: Option<(ReceivePermit, &mut bool)>,
+        mode: ReadMode<'_>,
         unpack: impl FnOnce(payload::Format, payload::Leaves) -> PyResult<T>,
     ) -> PyResult<Option<(T, usize)>> {
         self.check()?;
@@ -219,8 +231,11 @@ impl Nixl {
             None => lane.claims.handshake.clone(),
         };
         let ordered = handshake.is_some();
-        let (permit, consumed) = ordered_read.unzip();
-        let mut claim = lane.claims.open(key, peer, permit, handshake)?;
+        let (permit, consumed, lease) = match mode {
+            ReadMode::Direct(lease) => (None, None, lease),
+            ReadMode::Ordered(permit, consumed) => (Some(permit), Some(consumed), None),
+        };
+        let mut claim = lane.claims.open(key, peer, permit, handshake, lease)?;
         if claim.cancelled() {
             return Ok(None);
         }
@@ -288,9 +303,9 @@ impl Nixl {
         consume().map_err(|e| permanent(py, e))
     }
 
-    pub fn abandon(&self, key: &str) {
+    pub fn abandon(&self, key: &str, lease: Option<&Arc<ReadLease>>) {
         if self.host.current() {
-            self.host.lane.claims.abandon(key);
+            self.host.lane.claims.abandon(key, lease);
             self.host.lane.wake();
         }
     }

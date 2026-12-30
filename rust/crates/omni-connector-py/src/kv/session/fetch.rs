@@ -18,7 +18,7 @@ struct Reads<'a, 'py> {
     py: Python<'py>,
     session: &'a Session,
     slots: Vec<Slot<'py>>,
-    active: &'a [String],
+    lease: Arc<ReadLease>,
 }
 
 impl Drop for Reads<'_, '_> {
@@ -26,15 +26,10 @@ impl Drop for Reads<'_, '_> {
         if let Some(endpoint) = &self.session.endpoint {
             for slot in &self.slots {
                 if slot.attempted && slot.shard.is_none() {
-                    endpoint.get().abandon_get(self.py, &slot.key);
+                    endpoint.get().abandon_kv(&slot.key, &self.lease);
                 }
             }
         }
-        let mut s = self.session.state.lock().unwrap();
-        for id in self.active {
-            s.active.remove(id);
-        }
-        self.session.changed.notify_all();
     }
 }
 
@@ -65,30 +60,33 @@ impl Session {
                 });
             }
         }
-        {
-            let mut s = self.state.lock().unwrap();
+        let lease = {
+            let s = self.state.lock().unwrap();
             if s.cancelled(background, &plan.request) {
                 if background.is_some() {
                     return Ok(None);
                 }
                 return Err(failed("KV receive cancelled"));
             }
-            if plan.ids.iter().any(|id| {
-                s.active.contains(id)
-                    || (background.is_none()
-                        && s.prefetch
-                            .as_ref()
-                            .is_some_and(|p| p.request.as_ref() == id))
-            }) {
+            if background.is_none()
+                && s.prefetch
+                    .as_ref()
+                    .is_some_and(|p| p.request.as_ref() == plan.request)
+            {
                 return Err(failed("concurrent receive of the same KV stream"));
             }
-            s.active.extend(plan.ids.iter().cloned());
-        }
+            match background {
+                Some(_) => s.prefetch.as_ref().map(|p| &p.lease),
+                None => s.foreground.get(&plan.request),
+            }
+            .cloned()
+            .ok_or_else(|| failed("missing KV read lease"))?
+        };
         let mut reads = Reads {
             py,
             session: self,
             slots,
-            active: &plan.ids,
+            lease,
         };
         let result = reads.poll(plan, device, (&from, &to), end, background);
         match result {
@@ -160,11 +158,10 @@ impl<'py> Reads<'_, 'py> {
                     break;
                 }
                 slot.attempted = true;
-                match endpoint.get_object(
+                match endpoint.read_object(
                     py,
-                    edge.0,
-                    edge.1,
                     &slot.key,
+                    Some(edge),
                     slot.metadata.as_ref(),
                     if poll_once
                         && self.session.cfg.connector.as_deref() == Some("SharedMemoryConnector")
@@ -173,6 +170,7 @@ impl<'py> Reads<'_, 'py> {
                     } else {
                         Some(end.as_secs_f64())
                     },
+                    Some(&self.lease),
                 ) {
                     Ok(None) => continue,
                     Err(e) => {
@@ -291,13 +289,16 @@ impl State {
     fn cancelled(&self, background: Option<&Arc<str>>, request: &str) -> bool {
         self.closed
             || match background {
-                None => self.foreground.get(request) == Some(&0),
+                None => self
+                    .foreground
+                    .get(request)
+                    .is_none_or(|lease| lease.revoked()),
                 Some(owner) => {
                     self.stopped
                         || self
                             .prefetch
                             .as_ref()
-                            .is_none_or(|p| !p.owns(owner) || p.retired)
+                            .is_none_or(|p| !p.owns(owner) || p.lease.revoked())
                 }
             }
     }

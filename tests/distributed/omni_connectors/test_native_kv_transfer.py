@@ -1097,3 +1097,211 @@ def test_cfg_primary_is_never_prefetched(stage):
     assert rx.stats()["prefetched"] == 0
     assert rx.receive_multi_kv_cache_distributed(_req(cfg_kv_request_ids={"cfg_text": "text"}))
     assert rx.stats()["claimed"] == 2
+
+
+@pytest.mark.parametrize("provider", ["MooncakeStoreConnector", "YuanrongConnector"])
+def test_store_worker_revocation_wakes_caller_before_sdk_admission(stage, monkeypatch, provider):
+    from tests.distributed.omni_connectors.test_native_stores import _SDK, _wait_retired
+
+    sdk = _SDK()
+    sdk.install(monkeypatch, provider)
+    tx = stage(0, connector_config={"type": provider})
+    rx = stage(1, connector_config={"type": provider}, recv_timeout=4)
+    entered, resume = threading.Event(), threading.Event()
+    run = threading.Thread.run
+
+    def hold(thread):
+        if thread.name == "omni-store-get":
+            entered.set()
+            assert resume.wait(5)
+        return run(thread)
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(threading.Thread, "run", hold)
+        pending = pool.submit(rx.receive_kv_cache_for_request, "r")
+        try:
+            assert entered.wait(2)
+            rx.abort_requests(["r"])
+            with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                pending.result(timeout=1)
+            assert rx.connector.health()["abandoned_reads"] == 1
+        finally:
+            resume.set()
+    _wait_retired(rx.connector)
+    assert not sdk.reads
+    assert _send(tx) == ["r"]
+    assert rx.receive_kv_cache(_req())
+
+
+def test_displacement_before_store_grant_allows_clean_foreground_retry(stage, monkeypatch):
+    from tests.distributed.omni_connectors.test_native_stores import _SDK, MC, _wait_retired
+
+    sdk = _SDK()
+    sdk.install(monkeypatch, MC)
+    tx = stage(0, connector_config={"type": MC})
+    rx = stage(1, connector_config={"type": MC}, recv_timeout=4, enable_kv_async_prefetch=True)
+    contact = {"host": "127.0.0.1", "zmq_port": 12345}
+    entered, resume = threading.Event(), threading.Event()
+    run = threading.Thread.run
+
+    def hold(thread):
+        if thread.name == "omni-store-get" and not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+        return run(thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "run", hold)
+        try:
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            assert entered.wait(3)
+            rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+            assert rx.wait_prefetch(1)
+        finally:
+            resume.set()
+    _wait_retired(rx.connector)
+    assert not sdk.reads
+    assert rx.stats()["poisoned"] == rx.stats()["claimed"] == 0
+    assert _send(tx, "a", 42) == ["a"]
+    request = _req("a")
+    assert rx.receive_kv_cache(request)
+    torch.testing.assert_close(request.past_key_values.key_cache[0], _expected(42))
+    assert rx.stats()["claimed"] == len(sdk.reads) == 1
+
+
+@pytest.mark.parametrize("atomic", [False, True])
+@pytest.mark.parametrize("displace", [False, True])
+def test_foreground_adopts_prefetch_after_shm_claim(stage, monkeypatch, atomic, displace):
+    tx = stage(0, atomic=atomic)
+    rx = stage(1, atomic=atomic, enable_kv_async_prefetch=True, recv_timeout=4)
+    assert _send(tx, "a", 7) == ["a"]
+    entered, resume = threading.Event(), threading.Event()
+    allocate = torch.empty
+
+    def hold(*args, **kwargs):
+        if threading.current_thread().name == "omni-kv-prefetch":
+            entered.set()
+            assert resume.wait(5)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", hold)
+    request = _req("a")
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            rx.start_prefetch(dict(request_id="a"))
+            assert entered.wait(2)
+            assert rx.stats()["claimed"] == 1
+            if displace:
+                rx.start_prefetch(dict(request_id="b"))
+            consumer = pool.submit(rx.receive_kv_cache, request)
+            end = time.monotonic() + 2
+            while rx.stats()["in_flight"] != 2:
+                assert time.monotonic() < end
+                time.sleep(0.002)
+        finally:
+            resume.set()
+        assert consumer.result(timeout=2)
+    assert rx.stats()["claimed"] == rx.stats()["prefetched"] == 1
+    assert rx.stats()["poisoned"] == 0
+    torch.testing.assert_close(request.past_key_values.key_cache[0], _expected(7))
+
+
+@pytest.mark.parametrize("provider", ["MooncakeStoreConnector", "YuanrongConnector"])
+@pytest.mark.parametrize("action", ["displace", "abort_sample"])
+def test_cancel_between_store_misses_does_not_poison_the_cache(stage, monkeypatch, provider, action):
+    from tests.distributed.omni_connectors.test_native_stores import _SDK, _wait_retired
+
+    sdk = _SDK()
+    sdk.install(monkeypatch, provider)
+    tx = stage(0, connector_config={"type": provider})
+    rx = stage(1, connector_config={"type": provider}, recv_timeout=5, enable_kv_async_prefetch=True)
+    contact = {"host": "127.0.0.1", "zmq_port": 12345}
+    with ThreadPoolExecutor(1) as pool:
+        if action == "displace":
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+        else:
+            req = _req("a", extra_args={"omni_per_sample_kv_count": 2})
+            pending = pool.submit(rx.receive_multi_kv_cache, req)
+        end = time.monotonic() + 4
+        while not sdk.reads or rx.connector.health()["outstanding_reads"]:
+            assert time.monotonic() < end
+            time.sleep(0.0002)
+        assert rx.stats()["claimed"] == 0
+        if action == "displace":
+            rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+            assert rx.wait_prefetch(1)
+        else:
+            rx.abort_requests(["a-sample1"])
+            with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                pending.result(timeout=1)
+    _wait_retired(rx.connector)
+    assert not rx.stats()["poisoned"]
+    if action == "displace":
+        assert _send(tx, "a", 42) == ["a"]
+        result = _req("a")
+        assert rx.receive_kv_cache(result)
+        torch.testing.assert_close(result.past_key_values.key_cache[0], _expected(42))
+    else:
+        for index in range(2):
+            key = f"a-sample{index}"
+            assert _send(tx, key, 7 + index) == [key]
+        assert rx.receive_multi_kv_cache(req)
+        assert [m["offset"] for m in req.kv_metadata] == [7, 8]
+
+
+@pytest.mark.parametrize("provider", ["MooncakeStoreConnector", "YuanrongConnector"])
+@pytest.mark.parametrize("published", [False, True])
+def test_abort_during_store_probe_holds_fence_until_definite_miss(stage, monkeypatch, provider, published):
+    from tests.distributed.omni_connectors.test_native_stores import _SDK, _wait_retired
+    from vllm_omni.distributed.omni_connectors import kv_transfer_manager as manager
+
+    sdk = _SDK()
+    sdk.install(monkeypatch, provider)
+    sdk.block_read = True
+    rx = stage(1, connector_config={"type": provider}, recv_timeout=4)
+    if published:
+        tx = stage(0, connector_config={"type": provider})
+        assert _send(tx, "a-sample0") == ["a-sample0"]
+    with ThreadPoolExecutor(1) as pool:
+        req = _req("a", extra_args={"omni_per_sample_kv_count": 2})
+        pending = pool.submit(rx.receive_multi_kv_cache, req)
+        try:
+            assert sdk.entered.wait(2)
+            rx.abort_requests(["a-sample1"])
+            with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                pending.result(timeout=1)
+            assert rx.stats()["poisoned"] == 1
+
+            def finish_store_read(message):
+                # Settle between rejection of a retry and propagation of
+                # the exception. Its cleanup must not reinsert the fence.
+                sdk.resume.set()
+                _wait_retired(rx.connector)
+                assert rx.stats()["poisoned"] == int(published)
+                return KVPrefetchConsumeError(message)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(manager, "KVPrefetchConsumeError", finish_store_read)
+                with pytest.raises(KVPrefetchConsumeError, match="already claimed"):
+                    rx.receive_kv_cache_for_request("a", timeout=0)
+        finally:
+            sdk.resume.set()
+    _wait_retired(rx.connector)
+    assert rx.stats()["poisoned"] == int(published)
+
+
+@pytest.mark.parametrize("prefetched", ["r", "r-sample0"])
+def test_prefetched_payload_cannot_be_lost_to_a_multisample_miss(stage, prefetched):
+    tx = stage(0)
+    rx = stage(1, recv_timeout=2, enable_kv_async_prefetch=True)
+    assert _send(tx, prefetched) == [prefetched]
+    rx.start_prefetch(dict(request_id=prefetched))
+    assert rx.wait_prefetch(1) and rx.stats()["claimed"] == 1
+    request = _req("r", extra_args={"omni_per_sample_kv_count": 2})
+    with pytest.raises(KVPrefetchConsumeError, match="concurrent receive of the same KV stream"):
+        rx.receive_multi_kv_cache(request)
+    rx.abort_requests(["r-sample1"])
+    assert rx.stats()["poisoned"] == 1
+    with pytest.raises(KVPrefetchConsumeError, match="already claimed"):
+        rx.receive_kv_cache_for_request("r", timeout=0)
+    assert rx.stats()["claimed"] == 1

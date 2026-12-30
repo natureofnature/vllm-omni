@@ -141,6 +141,16 @@ impl Settings {
         self.connector.as_deref() == Some("MooncakeTransferEngineConnector")
     }
 
+    pub fn registered_read(&self) -> bool {
+        self.connector
+            .as_deref()
+            .is_some_and(crate::provider::is_device_read)
+    }
+
+    pub fn fixed_endpoint(&self) -> bool {
+        self.paired() || self.registered_read()
+    }
+
     pub fn parse(
         cfg: &Bound<'_, PyDict>,
         collector: bool,
@@ -203,6 +213,15 @@ impl Settings {
         if let Some(v) = cfg.get_item("connector_config")?.filter(|v| !v.is_none()) {
             let extra = v.cast::<PyDict>()?;
             connector = Some(required(extra, "type")?.extract::<String>()?);
+            if connector
+                .as_deref()
+                .is_some_and(crate::provider::is_device_read)
+                && (send == recv || topo.sizes() != (1, 1, 0))
+            {
+                return Err(invalid(
+                    "device READ requires one cache direction and one rank per stage",
+                ));
+            }
             if connector.as_deref() == Some("MooncakeTransferEngineConnector")
                 && topo.sizes() != (1, 1, 0)
             {

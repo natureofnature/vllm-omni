@@ -90,6 +90,11 @@ impl Service {
 
     pub fn enqueue(&self, op: Arc<Read>) -> PyResult<Caller<'_>> {
         let mut queue = self.queue();
+        if !op.observe() {
+            return Err(PyRuntimeError::new_err(
+                "native KV READ cancelled before admission",
+            ));
+        }
         if self.stopping.load(Acquire) || self.cfg.sender {
             return Err(PyRuntimeError::new_err("READ receiver not available"));
         }
@@ -226,6 +231,10 @@ impl Service {
             Err(error) => {
                 if sent {
                     releases.schedule(self, claim)
+                } else {
+                    // No send or an authenticated refusal. Preserve the
+                    // error, but do not account for a nonexistent claim.
+                    op.declined();
                 }
                 return Err(fail(error));
             }

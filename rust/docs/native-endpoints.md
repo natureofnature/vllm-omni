@@ -20,6 +20,41 @@ Ordinary endpoints are available to the factory and KV manager. The Python,
 or a batch lease. Their startup rejects a native payload endpoint. Choose
 the ordered Rust worker for native MRv2 delivery.
 
+## KV receive cancellation
+
+The native KV session reserves the request and all known sample and
+companion IDs through the final collective. Aborting an active member
+revokes the transaction across polling attempts. The provider must
+obtain a grant before unlinking a shared segment, sending a destructive
+GET or PULL, posting a device read, or invoking a store get. Cancellation
+before a grant leaves the publication available to a successor.
+
+Scheduling a different prefetch can displace an unused lease or an
+attempt that the provider confirms missed. The original request can
+then fetch synchronously. In-flight probes stay available for adoption.
+An orphaned claim that finishes before adoption stays fenced until
+explicit abort to avoid treating consumed data as a miss.
+An explicit abort of a sample or companion fences the parent while
+there is an outstanding probe. A confirmed miss lifts that fence when
+no other claim succeeded or remains uncertain. A partially consumed
+parent stays fenced until an explicit abort of that parent.
+
+An unsent first GET or PULL cannot consume the publication. A paired
+Mooncake receiver retires its unexposed destination before reporting
+this outcome. NIXL retries of an unanswered GET keep one pending grant
+and the same claim ID, even if a later connection cannot send. Only
+the matching negative reply settles this as a miss. The same rule
+applies to local SHM misses before unlink and registered READ requests
+that were never sent or were explicitly declined. A failed SDK call
+or lost reply alone does not establish that the key was untouched.
+
+After a grant the provider retains its operation until actual completion
+or quarantine. A cancelled caller cannot install the returned cache.
+Store probes never delete by name. An SDK call that outlives the caller
+continues to occupy that key and slot until it returns. Use unique keys
+on [mixed NIXL edges](registered-memory.md) and on opaque store services
+that cannot identify a generation.
+
 ## Linux shared memory
 
 [Build the extension](native-shm.md#build-and-verify) and put it on the

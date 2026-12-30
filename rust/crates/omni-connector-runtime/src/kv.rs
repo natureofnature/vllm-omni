@@ -6,6 +6,8 @@
 
 use std::ops::Range;
 
+pub mod lease;
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

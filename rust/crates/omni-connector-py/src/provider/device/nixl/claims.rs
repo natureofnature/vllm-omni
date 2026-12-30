@@ -10,6 +10,7 @@ use super::config::Config;
 use super::regions::field;
 use crate::codec;
 use omni_connector_runtime::control::{Channel, Discovery, Query, ACK, NOT_FOUND};
+use omni_connector_runtime::kv::lease::{Grant, ReadLease};
 use omni_connector_runtime::transport::ReceivePermit;
 use pyo3::exceptions::{PyBlockingIOError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -36,6 +37,7 @@ enum Phase {
 }
 
 struct Request {
+    grant: Grant,
     peer: Option<Peer>,
     query: Query,
     phase: Phase,
@@ -46,6 +48,7 @@ struct Request {
 
 #[derive(Default)]
 struct Slot {
+    lease: Option<Arc<ReadLease>>,
     idle: Option<Request>,
     cancelled: bool,
 }
@@ -69,6 +72,7 @@ pub(super) struct Claims {
 }
 
 pub(super) struct Claim {
+    lease: Option<Arc<ReadLease>>,
     handshake: Option<Arc<super::ordered::Handshake>>,
     // One cancellation token follows this exact logical claim into
     // the SDK driver, never a later reader of the same physical key.
@@ -110,12 +114,18 @@ impl Claims {
         peer: Option<Peer>,
         permit: Option<ReceivePermit>,
         handshake: Option<Arc<super::ordered::Handshake>>,
+        lease: Option<&Arc<ReadLease>>,
     ) -> PyResult<Claim> {
         let mut table = self.table();
         if table.closing {
             return Err(PyRuntimeError::new_err("NIXL endpoint closed"));
         }
         let request = if let Some(slot) = table.slots.get_mut(key) {
+            let same_owner = match (lease, &slot.lease) {
+                (None, None) => true,
+                (Some(ours), Some(theirs)) => Arc::ptr_eq(ours, theirs),
+                _ => false,
+            };
             if permit.is_some()
                 && !slot
                     .idle
@@ -126,7 +136,8 @@ impl Claims {
                 // credit has not sent a GET and may wait for that repair.
                 return Err(PyBlockingIOError::new_err("NIXL key is busy before claim"));
             }
-            if handshake.is_some()
+            if !same_owner
+                || handshake.is_some()
                 || slot.cancelled
                 || !slot
                     .idle
@@ -164,8 +175,15 @@ impl Claims {
                 ));
             }
             let query = Query::new(key, peer.as_ref().and_then(|p| p.generation.clone()))?;
-            table.slots.insert(key.into(), Slot::default());
+            table.slots.insert(
+                key.into(),
+                Slot {
+                    lease: lease.cloned(),
+                    ..Slot::default()
+                },
+            );
             Request {
+                grant: Grant::default(),
                 peer,
                 query,
                 phase: Phase::Clear,
@@ -175,6 +193,7 @@ impl Claims {
             }
         };
         Ok(Claim {
+            lease: lease.cloned(),
             handshake,
             permit,
             claims: self.clone(),
@@ -197,11 +216,18 @@ impl Claims {
         false
     }
 
-    pub fn abandon(&self, key: &str) {
+    pub fn abandon(&self, key: &str, lease: Option<&Arc<ReadLease>>) {
         let mut table = self.table();
         let Table { slots, agents, .. } = &mut *table;
         if slots
             .get_mut(key)
+            .filter(|slot| {
+                lease.is_none_or(|l| {
+                    slot.lease
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, l))
+                })
+            })
             .is_some_and(|slot| Self::cancel(slot, agents))
         {
             table.deferred.push(Reverse((Instant::now(), key.into())));
@@ -295,6 +321,7 @@ impl Claims {
                             .address
                             .clone();
                         let mut claim = Claim {
+                            lease: None,
                             handshake: None,
                             permit: None,
                             claims: claims.clone(),
@@ -405,13 +432,34 @@ impl Claim {
     }
 
     pub fn cancelled(&self) -> bool {
-        self.permit.as_ref().is_some_and(ReceivePermit::withdrawn)
+        self.lease.as_ref().is_some_and(|l| l.revoked())
+            || self.permit.as_ref().is_some_and(ReceivePermit::withdrawn)
             || self
                 .claims
                 .table()
                 .slots
                 .get(&self.current().query.key)
                 .is_none_or(|s| s.cancelled)
+    }
+
+    /// The final permission check for the GET and for each DMA. A
+    /// revoked transaction cannot take another grant after preparation.
+    pub fn grant(&mut self) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        if let Some(lease) = &self.lease {
+            let Some(grant) = lease.grant() else {
+                return false;
+            };
+            let request = self.active();
+            if request.phase == Phase::Retry {
+                request.grant.handoff(grant);
+            } else {
+                request.grant = grant;
+            }
+        }
+        true
     }
 
     pub fn discover(
@@ -505,6 +553,7 @@ impl Claim {
         let key = &self.current().query.key;
         let shared = &self.claims;
         let permit = &self.permit;
+        let lease = &self.lease;
         let result = py.detach(|| {
             // Consult the runtime before locking the admission table.
             // Ordered grants never wait here and fetch rechecks before GET.
@@ -515,7 +564,11 @@ impl Claim {
             table.agents.queue(key.clone(), peer, size);
             let result = loop {
                 let budget = end.saturating_duration_since(Instant::now());
-                if budget.is_zero() || table.closing || table.slots[key].cancelled {
+                if budget.is_zero()
+                    || table.closing
+                    || table.slots[key].cancelled
+                    || lease.as_ref().is_some_and(|l| l.revoked())
+                {
                     break Ok(None);
                 }
                 match table.agents.grant(key, &shared.config, pool) {
@@ -574,7 +627,7 @@ impl Claim {
 
     fn get_reply(&mut self, end: Instant, repair: bool) -> std::io::Result<Option<Vec<u8>>> {
         let data = self.current().query.encode(false)?;
-        if !repair && self.cancelled() {
+        if !repair && !self.grant() {
             return Ok(None);
         }
         let (host, port) = &self.current().peer.as_ref().expect("managed query").address;
@@ -586,10 +639,15 @@ impl Claim {
         let Ok(answer) = result else {
             if sent && !repair {
                 self.active().phase = Phase::Retry;
+            } else if !sent && self.current().phase == Phase::Clear {
+                // Without even one send the peer cannot have a claim.
+                // A failed reconnect after a send keeps the old grant.
+                std::mem::take(&mut self.active().grant).miss();
             }
             return Ok(None);
         };
         if answer == NOT_FOUND {
+            std::mem::take(&mut self.active().grant).miss();
             self.active().phase = Phase::Clear;
             return Ok(None);
         }

@@ -148,7 +148,7 @@ impl Owner {
         agent: &Agent,
         metadata: Py<PyBytes>,
         reads: Vec<Read>,
-        dispatch: impl Fn() -> PyResult<()>,
+        mut dispatch: impl FnMut() -> PyResult<()>,
     ) -> PyResult<()> {
         if reads.is_empty() {
             return Ok(());

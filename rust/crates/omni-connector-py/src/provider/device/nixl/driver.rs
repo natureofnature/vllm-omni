@@ -162,7 +162,7 @@ impl Driver {
             answer: Some(answer),
         };
         if let Err(error) = read.owner.start(py, agent, input.agent, input.reads, || {
-            if self.lane.closing() || read.claim.cancelled() || Instant::now() >= end {
+            if self.lane.closing() || Instant::now() >= end || !read.claim.grant() {
                 Err(invalid())
             } else {
                 Ok(())

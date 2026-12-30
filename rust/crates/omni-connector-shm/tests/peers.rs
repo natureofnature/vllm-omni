@@ -51,6 +51,20 @@ fn scoped_single_use_bytes_and_deadlines() {
 }
 
 #[test]
+fn revoked_grant_leaves_the_locked_generation_for_its_successor() {
+    for atomic in [true, false] {
+        let (tx, rx) = pair(atomic);
+        tx.publish(1, "key", b"owned", None).unwrap();
+        assert!(matches!(
+            rx.claim_limited_if("key", None, None, 16, || None::<()>),
+            Err(Error::Expired)
+        ));
+        assert_eq!(rx.claim("key", None, None).unwrap(), b"owned");
+        assert!(matches!(rx.claim("key", None, None), Err(Error::Miss)));
+    }
+}
+
+#[test]
 fn failure_after_claim_is_terminal() {
     for atomic in [true, false] {
         let (tx, rx) = pair(atomic);

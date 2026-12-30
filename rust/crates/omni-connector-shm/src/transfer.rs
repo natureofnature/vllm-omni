@@ -310,15 +310,16 @@ pub(crate) fn publish_named(
 }
 
 pub fn claim(name: &str, size: Option<usize>, deadline: Deadline) -> Result<Vec<u8>, Error> {
-    claim_named(name, size, deadline, false, usize::MAX)
+    claim_named(name, size, deadline, false, usize::MAX, || Some(()))
 }
 
-pub(crate) fn claim_named(
+pub(crate) fn claim_named<G>(
     name: &str,
     size: Option<usize>,
     deadline: Deadline,
     legacy: bool,
     max_bytes: usize,
+    grant: impl FnOnce() -> Option<G>,
 ) -> Result<Vec<u8>, Error> {
     check_deadline(deadline)?;
     let segment = Segment::for_endpoint(name, legacy)?;
@@ -346,6 +347,7 @@ pub(crate) fn claim_named(
         return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
     }
     check_deadline(deadline)?;
+    let _grant = grant().ok_or(Error::Expired)?;
     fs::remove_file(&segment.path).map_err(before_claim)?;
     segment.remove_lock();
     // Destructive claim won. Never convert a later failure to a miss.

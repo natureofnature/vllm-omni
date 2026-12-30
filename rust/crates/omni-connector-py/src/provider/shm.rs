@@ -118,12 +118,26 @@ pub(super) fn claim(
     key: &str,
     metadata: Option<&Bound<'_, PyDict>>,
     deadline: Deadline,
+    lease: Option<&std::sync::Arc<super::ReadLease>>,
 ) -> PyResult<Get> {
     let name = backend.checked_name(key).map_err(|e| permanent(py, e))?;
     let expected = validate_handle(py, key, &name, metadata)?;
-    let bytes = match py
-        .detach(|| backend.claim_limited(key, expected, deadline, codec::MAX_FRAME_BYTES))
-    {
+    let bytes = match py.detach(|| {
+        let mut grant = None;
+        let result =
+            backend.claim_limited_if(key, expected, deadline, codec::MAX_FRAME_BYTES, || {
+                if let Some(lease) = lease {
+                    grant = Some(lease.grant()?);
+                }
+                Some(())
+            });
+        if matches!(result, Err(Error::Miss | Error::Retryable(_))) {
+            if let Some(grant) = grant {
+                grant.miss();
+            }
+        }
+        result
+    }) {
         Ok(data) => data,
         Err(Error::Miss | Error::Expired | Error::Retryable(_)) => return Ok(None),
         Err(Error::Permanent(e) | Error::Unknown(e) | Error::Consumed(e)) => {

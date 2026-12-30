@@ -9,43 +9,93 @@ use super::*;
 pub(super) struct Flight<'a> {
     session: &'a Session,
     pub request: &'a str,
-    generation: u64,
+    lease: Arc<ReadLease>,
+    aliases: Vec<String>,
     settled: bool,
+}
+
+impl State {
+    /// An aborted caller can return before its provider reports a miss.
+    /// Retain a provisional fence only through actual settlement. Once
+    /// revoked, a lease cannot acquire new grants.
+    pub(super) fn settle_revocations(&mut self) {
+        self.unsettled.retain(|id, lease| {
+            if lease.outstanding() {
+                return true;
+            }
+            if !lease.issued() {
+                self.poisoned.remove(id);
+            }
+            false
+        });
+    }
 }
 
 impl Session {
     pub(super) fn begin<'a>(&'a self, request: &'a str) -> PyResult<Flight<'a>> {
         let mut s = self.state.lock().unwrap();
+        s.settle_revocations();
         if s.closed {
             return Err(failed("native KV session is closed"));
         }
-        if s.foreground.contains_key(request) {
+        if s.foreground.contains_key(request) || s.aliases.contains_key(request) {
             return Err(failed("concurrent foreground KV receive"));
         }
-        s.generation = s
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| failed("KV generation overflow"))?;
-        let generation = s.generation;
-        s.foreground.insert(request.to_owned(), generation);
+        // Reject before constructing a Flight. Its destructor must never
+        // reinsert a provisional fence that another thread just settled.
+        if s.poisoned.contains(request) {
+            return Err(failed("KV payload already claimed or terminally invalid"));
+        }
+        let lease = Arc::new(ReadLease::default());
+        // Mark adoption under the admission lock. A fast completion
+        // before consume() must not retire a live consumer's payload.
+        if let Some(p) = s
+            .prefetch
+            .as_mut()
+            .filter(|p| p.request.as_ref() == request && !p.aborted && !p.consumed)
+        {
+            p.lease.adopt();
+            p.retired = false;
+        }
+        s.foreground.insert(request.to_owned(), lease.clone());
         Ok(Flight {
             session: self,
             request,
-            generation,
+            lease,
+            aliases: Vec::new(),
             settled: false,
         })
     }
 
     pub(super) fn abort(&self, ids: &HashSet<String>) {
+        let mut wake = Vec::new();
         let stale = {
             let mut s = self.state.lock().unwrap();
+            s.settle_revocations();
             s.stage.abort(ids);
             s.failed_sends
                 .retain(|_, local| local.as_ref().is_none_or(|id| !ids.contains(id)));
             for id in ids {
                 s.poisoned.remove(id);
-                if let Some(generation) = s.foreground.get_mut(id) {
-                    *generation = 0;
+                s.unsettled.remove(id);
+                // A transaction owns the whole sample and companion set.
+                // Match both the local request and every active wire ID.
+                if let Some(lease) = s.foreground.get(id).or_else(|| s.aliases.get(id)) {
+                    let first = !lease.revoked();
+                    wake.push(lease.revoke());
+                    // An explicit abort of the primary allows a new
+                    // generation. Aborting only a sibling after a grant
+                    // leaves a partially consumed primary fenced.
+                    if first && lease.issued() && s.aliases.contains_key(id) {
+                        if let Some(primary) = s.foreground.iter().find_map(|(request, owner)| {
+                            (Arc::ptr_eq(lease, owner) && !ids.contains(request))
+                                .then(|| request.clone())
+                        }) {
+                            let revoked = lease.clone();
+                            s.unsettled.insert(primary.clone(), revoked);
+                            s.poisoned.insert(primary);
+                        }
+                    }
                 }
             }
             let remove = if let Some(p) = s
@@ -55,6 +105,7 @@ impl Session {
             {
                 p.retired = true;
                 p.aborted = true;
+                wake.push(p.lease.revoke());
                 !p.running()
             } else {
                 false
@@ -66,14 +117,52 @@ impl Session {
                 None
             }
         };
+        for waiter in wake {
+            waiter.notify();
+        }
         drop(stale);
     }
 }
 
 impl Flight<'_> {
+    /// Keep the companion and sample IDs reserved through attachment and
+    /// the last collective, including on ranks which never call fetch().
+    pub fn bind(&mut self, ids: &[String]) -> PyResult<()> {
+        let aliases: Vec<_> = ids
+            .iter()
+            .filter(|id| id.as_str() != self.request)
+            .cloned()
+            .collect();
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.session.state.lock().unwrap();
+        if aliases.iter().any(|id| {
+            state.foreground.contains_key(id)
+                || state.aliases.contains_key(id)
+                || state
+                    .prefetch
+                    .as_ref()
+                    .is_some_and(|p| p.request.as_ref() == id)
+        }) {
+            return Err(failed("concurrent receive of the same KV stream"));
+        }
+        state
+            .aliases
+            .extend(aliases.iter().map(|id| (id.clone(), self.lease.clone())));
+        self.aliases = aliases;
+        Ok(())
+    }
+
     pub fn check(&self) -> PyResult<()> {
         let s = self.session.state.lock().unwrap();
-        if s.closed || s.foreground.get(self.request) != Some(&self.generation) {
+        if s.closed
+            || self.lease.revoked()
+            || !s
+                .foreground
+                .get(self.request)
+                .is_some_and(|l| Arc::ptr_eq(l, &self.lease))
+        {
             return Err(failed("native KV receive cancelled or session closed"));
         }
         if s.poisoned.contains(self.request) {
@@ -89,7 +178,15 @@ impl Flight<'_> {
 impl Drop for Flight<'_> {
     fn drop(&mut self) {
         let mut s = self.session.state.lock().unwrap();
-        if s.foreground.remove(self.request) == Some(self.generation) && !self.settled && !s.closed
+        for id in &self.aliases {
+            s.aliases.remove(id);
+        }
+        if s.foreground
+            .remove(self.request)
+            .is_some_and(|l| Arc::ptr_eq(&l, &self.lease))
+            && !self.lease.revoked()
+            && !self.settled
+            && !s.closed
         {
             s.poisoned.insert(self.request.to_owned());
         }

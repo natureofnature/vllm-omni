@@ -64,10 +64,9 @@ impl super::Registered for Push {
         key: &str,
         wire: &str,
         metadata: Option<&Bound<'_, PyDict>>,
-        deadline: omni_connector_shm::transfer::Deadline,
-        managed: bool,
+        options: super::ReadOptions<'_>,
     ) -> PyResult<crate::provider::Get> {
-        self.get_impl(py, key, wire, metadata, deadline, managed)
+        self.get_impl(py, key, wire, metadata, options)
     }
     fn abandon(&self, key: &str) {
         self.abandon_impl(key)

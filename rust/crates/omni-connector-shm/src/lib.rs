@@ -290,7 +290,20 @@ impl ShmBackend {
         end: Deadline,
         max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
-        transfer::claim_named(&self.name(key), size, end, self.legacy, max_bytes)
+        self.claim_limited_if(key, size, end, max_bytes, || Some(()))
+    }
+
+    /// Invoke a nonblocking grant after locking and validating the exact
+    /// file, immediately before destructive unlink. Keep it through read.
+    pub fn claim_limited_if<G>(
+        &self,
+        key: &str,
+        size: Option<usize>,
+        end: Deadline,
+        max_bytes: usize,
+        grant: impl FnOnce() -> Option<G>,
+    ) -> Result<Vec<u8>, Error> {
+        transfer::claim_named(&self.name(key), size, end, self.legacy, max_bytes, grant)
     }
 
     /// A publisher holds this lock from its final admission check through

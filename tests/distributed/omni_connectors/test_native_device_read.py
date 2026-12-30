@@ -343,11 +343,12 @@ def test_unreachable_peer_after_terminal_read_cannot_trigger_replay(devices):
     assert devices.engines[1].closed == 1
 
 
-def test_direct_read_fails_closed_for_unapproved_session_routes(devices):
+@pytest.mark.parametrize("purpose", ["request_forwarding", "stage_payload"])
+def test_direct_read_fails_closed_for_unapproved_session_routes(devices, purpose):
     native = pytest.importorskip("_omni_shm")
-    with pytest.raises(ValueError, match="direct endpoints"):
+    with pytest.raises(ValueError, match="device READ"):
         native.resolve_native_spec(
-            devices.name, {}, stage_id=0, role="sender", from_stage=0, to_stage=1, purpose="kv_transfer"
+            devices.name, {}, stage_id=0, role="sender", from_stage=0, to_stage=1, purpose=purpose
         )
     assert not devices.engines
 

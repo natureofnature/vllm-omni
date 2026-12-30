@@ -251,7 +251,14 @@ def _devices(monkeypatch, kind):
         def cpu(self):
             return self.as_subclass(torch.Tensor)
 
+        def to(self, *args, **kwargs):
+            target = args[0] if args else kwargs.get("device")
+            if str(target) == "cpu":
+                return self.cpu().to(*args, **kwargs)
+            return super().to(*args, **kwargs)
+
     stream = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda device: stream)
     backend = SimpleNamespace(
         current_stream=lambda index: stream,
         is_available=lambda: True,
@@ -269,7 +276,7 @@ def _devices(monkeypatch, kind):
     original = torch.empty
 
     def empty(*args, **kwargs):
-        if kwargs.get("device") == kind + ":0":
+        if kwargs.get("device") in (kind + ":0", SimpleNamespace(type=kind, index=0)):
             kwargs["device"] = "cpu"
             return original(*args, **kwargs).as_subclass(DeviceTensor)
         return original(*args, **kwargs)
@@ -292,7 +299,7 @@ class _Fixture:
         self.reads = 0
         self.fault = ""
 
-    def open(self, source, **overrides):
+    def options(self, source, **overrides):
         options = dict(
             role="sender" if source else "receiver",
             from_stage=0,
@@ -323,6 +330,10 @@ class _Fixture:
         else:
             options.update(sender_host=HOST, sender_zmq_port=self.port)
         options.update(overrides)
+        return options
+
+    def open(self, source, **overrides):
+        options = self.options(source, **overrides)
         endpoint = OmniConnectorFactory.create_connector(ConnectorSpec(self.name, options))
         self.endpoints.append(endpoint)
         return endpoint

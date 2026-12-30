@@ -49,6 +49,15 @@ in `Usage`. A reader facing a Python producer must reconcile an unanswered
 wildcard GET using the same claim ID and send the returned generation with
 its completion. Legacy producers have no equivalent replay history.
 
+Use a fresh single-use key across requests and restarts when explicitly
+pairing a direct endpoint with a Python peer, including a mixed KV edge.
+The Python protocol cannot prove which generation existed when a wildcard
+GET was sent. That mode offers no stale-data guarantee on key reuse.
+Native peers bind a discovered generation before GET. A supplied or
+discovered generation never falls back to a wildcard on the same claim.
+Ordered workers require native discovery. Both paths require a matching
+generation and claim ID in every reply before posting a managed READ.
+
 Run `cargo test --locked --workspace` and
 `cargo test --locked --workspace --all-features`. The optional
 `control` suite includes Python wire fixtures, a native loopback test

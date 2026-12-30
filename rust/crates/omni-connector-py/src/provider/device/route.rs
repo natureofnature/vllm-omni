@@ -215,3 +215,40 @@ pub(in crate::provider) fn project_pair(
     }
     Ok(())
 }
+
+/// A cache READ has one sender listener and no reverse callback. Project
+/// the same fixed contact on both sides before the provider is opened.
+pub(in crate::provider) fn project_read(
+    extra: &Bound<'_, PyDict>,
+    purpose: &str,
+    rank: u32,
+    replica: u32,
+) -> PyResult<()> {
+    if purpose != "kv_transfer"
+        || rank != 0
+        || replica != 0
+        || std::env::var("VLLM_OMNI_REPLICA_ID").is_ok_and(|id| id.parse::<u32>() != Ok(0))
+    {
+        return Err(PyValueError::new_err(
+            "device READ requires a single-rank cache edge",
+        ));
+    }
+    if !extra.contains("zmq_port")? || base(extra)? == 0 {
+        return Err(PyValueError::new_err(
+            "device READ requires a fixed source port",
+        ));
+    }
+    let stage = extra
+        .get_item("from_stage")?
+        .map(|v| integer(&v))
+        .transpose()?
+        .ok_or_else(|| PyValueError::new_err("missing device READ source stage"))?;
+    let port = Route {
+        purpose: Purpose::KvTransfer,
+        rank,
+        replica,
+        stage,
+    }
+    .port(extra)?;
+    super::read::Config::project(extra, port)
+}

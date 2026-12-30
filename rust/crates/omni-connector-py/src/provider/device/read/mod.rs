@@ -19,7 +19,6 @@ use crate::{
 };
 use host::Host;
 use omni_connector_runtime::{control::read::Offer, transport::monotonic};
-use omni_connector_shm::transfer::Deadline;
 use pyo3::{
     exceptions::{PyBlockingIOError, PyRuntimeError, PyValueError},
     prelude::*,
@@ -120,6 +119,14 @@ impl ReadEndpoint {
     }
 }
 impl super::Registered for ReadEndpoint {
+    fn read_config(&self) -> Option<&Config> {
+        Some(&self.host.service.cfg)
+    }
+    fn sender(&self) -> Option<(String, u16)> {
+        let cfg = &self.host.service.cfg;
+        Some((cfg.origin.clone(), cfg.port))
+    }
+
     fn put(&self, py: Python<'_>, wire: &str, data: &Bound<'_, PyAny>) -> PyResult<Put> {
         let cfg = self.check(wire)?;
         let srv = &self.host.service;
@@ -174,12 +181,11 @@ impl super::Registered for ReadEndpoint {
         key: &str,
         wire: &str,
         metadata: Option<&Bound<'_, PyDict>>,
-        deadline: Deadline,
-        managed: bool,
+        options: super::ReadOptions<'_>,
     ) -> PyResult<Get> {
         let cfg = self.check(wire)?;
         let start = Instant::now();
-        let wait = match deadline {
+        let wait = match options.deadline {
             Some(d) => d.saturating_sub(monotonic()?).min(cfg.timeout),
             None => cfg.timeout,
         };
@@ -190,10 +196,14 @@ impl super::Registered for ReadEndpoint {
             .map(|data| self.parse_receipt(py, wire, data))
             .transpose()
             .map_err(|e| permanent(py, e))?;
-        let caller =
-            self.host
-                .service
-                .enqueue(Read::new(key, wire, start + wait, receipt, managed))?;
+        let caller = self.host.service.enqueue(Read::new(
+            key,
+            wire,
+            start + wait,
+            receipt,
+            options.managed,
+            options.lease.cloned(),
+        ))?;
         let reply = py.detach(|| caller.op.wait());
         let output = match reply {
             Ok(Some(value)) => value,

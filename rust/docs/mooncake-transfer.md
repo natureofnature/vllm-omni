@@ -207,6 +207,11 @@ Use a process supervisor with a watchdog independent of the Python GIL.
 One non-daemon interpreter thread hosts Rust SDK work. The default transfer
 deadline is 30 seconds and individual control calls use up to 250 ms.
 Set `transfer_timeout_ms` and `control_timeout_ms` for the workload.
+KV cancellation revokes the grant for an unsent pull. Discovery is a
+synchronous, non-destructive control call. An abort cannot interrupt a
+socket poll already in progress, so return can wait for the smaller of
+the remaining control timeout and the transfer deadline. A late discovery
+reply cannot authorize a new pull for that cancelled transaction.
 A timeout after posting is a terminal read error. The endpoint reconciles
 an exposed destination in the background. After 64 unsuccessful
 unanswered reconciliation attempts it retains the unresolved region

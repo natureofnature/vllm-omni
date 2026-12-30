@@ -53,12 +53,12 @@ def _spec(role, **options):
 def pair(native):
     with ExitStack() as stack:
 
-        def start(*, prefetch=False):
+        def start(*, prefetch=False, **receive_options):
             cfg = _config("", 0, connector_config=_spec("sender", zmq_port=get_open_port() - 100))
             tx = OmniKVTransferManager.from_vllm_config(SimpleNamespace(), SimpleNamespace(omni_kv_config=cfg))
             stack.callback(tx.close)
             peer = tx.connector.get_connection_info()
-            rx_spec = _spec("receiver", sender_host=peer["host"], sender_zmq_port=peer["zmq_port"])
+            rx_spec = _spec("receiver", sender_host=peer["host"], sender_zmq_port=peer["zmq_port"], **receive_options)
             cfg = _config("", 1, recv_timeout=5, enable_kv_async_prefetch=prefetch, connector_config=rx_spec)
             rx = OmniKVTransferManager.from_od_config(SimpleNamespace(omni_kv_config=cfg, cfg_kv_collect_func=None))
             stack.callback(rx.close)
@@ -236,3 +236,221 @@ def test_close_holds_live_sdk_registration_until_handoff(pair, sdk, monkeypatch,
         with pytest.raises((KVTransferBatchError, KVPrefetchConsumeError, RuntimeError)):
             future.result(timeout=3)
     _wait(lambda: not producer.registered and not reader.registered)
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_abort_while_waiting_for_a_read_slot_cannot_issue_get(pair, sdk, prefetch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.distributed.omni_connectors.test_native_nixl import _wait
+
+    tx, rx = pair(prefetch=prefetch, max_read_agents=1)
+    reader = sdk.agents[-1]
+    reader.gate.clear()
+    assert _send(tx, "a") == ["a"]
+    assert _send(tx, "b", 7) == ["b"]
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(rx.receive_kv_cache_for_request, "a")
+        try:
+            assert reader.started.wait(3)
+            if prefetch:
+                contact = tx.connector.get_connection_info()
+                rx.start_prefetch(dict(request_id="b", kv_sender_info=contact), torch.device("cpu"))
+                assert rx.stats()["prefetched"] == 1
+            else:
+                blocked = pool.submit(rx.receive_kv_cache_for_request, "b")
+            _wait(lambda: rx.connector.health()["pending_reads"] == 2)
+            rx.abort_requests(["b"])
+            if prefetch:
+                assert rx.wait_prefetch(timeout=1)
+            else:
+                with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                    blocked.result(timeout=1)
+            assert tx.connector.health()["claims"] == rx.connector.health()["pending_reads"] == 1
+        finally:
+            reader.gate.set()
+        assert first.result(timeout=3)[0] is not None
+    replacement = _req("b")
+    assert rx.receive_kv_cache(replacement)
+    torch.testing.assert_close(replacement.past_key_values.key_cache[0], _expected(7))
+
+
+def test_abort_during_nixl_setup_sends_ack_without_dma(pair, sdk, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.distributed.omni_connectors.test_native_nixl import _wait
+
+    tx, rx = pair()
+    producer, reader = sdk.agents
+    assert _send(tx) == ["r"]
+    entered, resume = threading.Event(), threading.Event()
+    register = reader.register_memory
+
+    def blocked(*args, **kwargs):
+        result = register(*args, **kwargs)
+        entered.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(reader, "register_memory", blocked)
+    with ThreadPoolExecutor(1) as pool:
+        op = pool.submit(rx.receive_kv_cache_for_request, "r")
+        try:
+            assert entered.wait(2)
+            assert tx.connector.health()["claims"] == 1
+            rx.abort_requests(["r"])
+        finally:
+            resume.set()
+        with pytest.raises(KVPrefetchConsumeError):
+            op.result(timeout=2)
+        _wait(lambda: not producer.registered and not reader.registered)
+        assert not reader.started.is_set()
+        assert tx.connector.health()["claims"] == 0
+
+
+def test_displacing_a_granted_prefetch_keeps_its_cache_adoptable(pair, sdk):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.distributed.omni_connectors.test_native_nixl import _wait
+
+    tx, rx = pair(prefetch=True)
+    contact = tx.connector.get_connection_info()
+    reader = sdk.agents[-1]
+    assert _send(tx, "a", 17) == ["a"]
+    assert _send(tx, "b", 21) == ["b"]
+    reader.gate.clear()
+    req = _req("a")
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            assert reader.started.wait(2)
+            rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+            consumer = pool.submit(rx.receive_kv_cache, req)
+            _wait(lambda: consumer.done() or rx.stats()["in_flight"] == 2)
+        finally:
+            reader.gate.set()
+        assert consumer.result(timeout=3)
+    assert rx.stats()["prefetched"] == rx.stats()["claimed"] == 1
+    torch.testing.assert_close(req.past_key_values.key_cache[0], _expected(17))
+    assert rx.receive_kv_cache(_req("b"))
+    assert rx.stats()["claimed"] == 2
+
+
+def test_displacing_before_get_never_consumes_the_waiting_publication(pair, sdk):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.distributed.omni_connectors.test_native_nixl import _wait
+
+    tx, rx = pair(prefetch=True, max_read_agents=1)
+    contact = tx.connector.get_connection_info()
+    reader = sdk.agents[-1]
+    assert _send(tx, "occupied") == ["occupied"]
+    assert _send(tx, "a", 19) == ["a"]
+    reader.gate.clear()
+    req = _req("a")
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(rx.receive_kv_cache_for_request, "occupied")
+        try:
+            assert reader.started.wait(2)
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            _wait(lambda: rx.connector.health()["pending_reads"] == 2)
+            rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+            assert rx.wait_prefetch(1)
+            assert tx.connector.health()["claims"] == 1
+            assert rx.stats()["poisoned"] == rx.stats()["claimed"] == 0
+            consumer = pool.submit(rx.receive_kv_cache, req)
+            _wait(lambda: rx.connector.health()["pending_reads"] == 2)
+        finally:
+            reader.gate.set()
+        assert first.result(timeout=3)[0] is not None
+        assert consumer.result(timeout=3)
+    torch.testing.assert_close(req.past_key_values.key_cache[0], _expected(19))
+    assert rx.stats()["claimed"] == 2
+
+
+@pytest.mark.parametrize("action", ["displace", "abort_sample"])
+def test_definite_nixl_miss_after_lost_get_reuses_the_unresolved_grant(pair, sdk, action):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    from tests.distributed.omni_connectors.test_native_nixl import _open, _relay, _wait
+
+    tx, rx = pair(prefetch=True)
+    with closing(_open(rust=False)) as legacy, ThreadPoolExecutor(1) as pool:
+        with _relay(legacy.get_connection_info()["zmq_port"], lost_get=True) as relay:
+            contact = dict(host=HOST, zmq_port=relay.port)
+            if action == "displace":
+                rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            else:
+                req = _req("a", extra_args={"omni_per_sample_kv_count": 2})
+                req.kv_sender_info = contact
+                pending = pool.submit(rx.receive_multi_kv_cache, req)
+            _wait(lambda: len(relay.claims) >= 2 and relay.claims[0] in relay.claims[1:])
+            _wait(lambda: rx.connector.health()["pending_reads"] == 0)
+            assert rx.stats()["claimed"] == 0
+            if action == "displace":
+                rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+                assert rx.wait_prefetch(timeout=1)
+            else:
+                rx.abort_requests(["a-sample1"])
+                with pytest.raises(KVPrefetchConsumeError, match="cancel"):
+                    pending.result(timeout=1)
+            assert rx.stats()["poisoned"] == 0
+    assert _send(tx, "a", 9) == ["a"]
+    request = _req("a")
+    assert rx.receive_kv_cache(request)
+    torch.testing.assert_close(request.past_key_values.key_cache[0], _expected(9))
+
+
+def test_nixl_disconnect_before_first_get_does_not_reserve_the_request(pair, sdk):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tests.distributed.omni_connectors.test_native_nixl import _relay, _wait
+
+    tx, rx = pair(prefetch=True, max_read_agents=1)
+    assert _send(tx, "occupied") and _send(tx, "a", 17)
+    reader = sdk.agents[-1]
+    reader.gate.clear()
+    with ThreadPoolExecutor(1) as pool:
+        first = pool.submit(rx.receive_kv_cache_for_request, "occupied")
+        try:
+            assert reader.started.wait(2)
+            with _relay(tx.connector.get_connection_info()["zmq_port"]) as relay:
+                contact = dict(host=HOST, zmq_port=relay.port)
+                rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+                _wait(lambda: relay.discoveries)
+            assert not relay.claims
+        finally:
+            reader.gate.set()
+        assert first.result(timeout=3)[0] is not None
+        # Discovery succeeded, but the proxy was gone when capacity
+        # became available for the first GET.
+        _wait(lambda: not rx.connector.health()["pending_reads"])
+        rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+        assert rx.wait_prefetch(timeout=1)
+    request = _req("a")
+    assert rx.receive_kv_cache(request)
+    torch.testing.assert_close(request.past_key_values.key_cache[0], _expected(17))
+
+
+def test_unsent_retry_of_lost_nixl_get_still_requires_an_exact_reply(pair):
+    from contextlib import closing
+
+    from tests.distributed.omni_connectors.test_native_nixl import _open, _relay, _wait
+
+    _, rx = pair(prefetch=True)
+    with closing(_open(rust=False)) as legacy:
+        port = legacy.get_connection_info()["zmq_port"]
+        with _relay(port, lost_get=True) as relay:
+            contact = dict(host=HOST, zmq_port=relay.port)
+            rx.start_prefetch(dict(request_id="a", kv_sender_info=contact))
+            _wait(lambda: relay.claims)
+        rx.start_prefetch(dict(request_id="b", kv_sender_info=contact))
+        # The initial sent request and at least one unsent retry both
+        # exhaust their 500ms query budgets while the proxy is down.
+        assert not rx.wait_prefetch(timeout=1.25)
+        with _relay(port, listen_port=relay.port) as repaired:
+            assert rx.wait_prefetch(timeout=2)
+            assert repaired.claims and repaired.claims[0] == relay.claims[0]
+        assert rx.stats()["poisoned"] == rx.stats()["claimed"] == 0
