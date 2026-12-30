@@ -465,12 +465,14 @@ class OmniKVTransferManager:
     # ------------------------------------------------------------------ #
 
     @classmethod
-    def _create(cls, cfg: dict | None, *, async_prefetch: bool = False, collector: Any = None) -> KVTransfer:
+    def _create(
+        cls, cfg: dict | None, *, async_prefetch: bool = False, collector: Any = None, stage_config: Any = None
+    ) -> KVTransfer:
         """Create manager from raw config dict."""
         if native_kv_requested():
             if cls is not OmniKVTransferManager:
                 raise ValueError("rust_full does not support custom KV manager subclasses")
-            return open_native_kv(cfg, collector)
+            return open_native_kv(cfg, collector, stage_config=stage_config)
         if not cfg or not isinstance(cfg, dict):
             return cls(OmniKVCacheConfig(), async_prefetch=async_prefetch)
 
@@ -523,7 +525,7 @@ class OmniKVTransferManager:
                 omni_kv = {**omni_kv, "stage_id": getattr(config, "stage_id", None)}
         collector = getattr(config, "cfg_kv_collect_func", None)
         if native_kv_requested():
-            return cls._create(omni_kv, collector=collector)
+            return cls._create(omni_kv, collector=collector, stage_config=config)
         async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=collector is not None)
         return cls._create(omni_kv, async_prefetch=async_prefetch)
 
@@ -543,7 +545,7 @@ class OmniKVTransferManager:
             cfg = {"connector_config": connector_cfg}
             if native_kv_requested():
                 cfg["stage_id"] = getattr(model_config, "stage_id", None)
-            return cls._create(cfg, collector=collector)
+            return cls._create(cfg, collector=collector, stage_config=model_config)
         return cls._create(None, collector=collector)
 
     @staticmethod

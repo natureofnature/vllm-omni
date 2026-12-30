@@ -221,16 +221,47 @@ impl NativeEndpoint {
     }
 
     /// The provider owns a separate source buffer through the terminal
-    /// acknowledgement. A successful read transfers an independent tensor
-    /// to the caller. Pool-backed raw endpoints must not opt in.
+    /// acknowledgement. A successful raw KV read transfers an independent
+    /// tensor to the caller. Borrowed pool views must not opt in.
     pub(crate) fn owns_kv_tensors(&self) -> bool {
         #[cfg(feature = "control-zmq")]
         {
-            self.nixl.is_some()
+            self.nixl.is_some() || self.push.is_some()
         }
         #[cfg(not(feature = "control-zmq"))]
         {
             false
+        }
+    }
+
+    pub(crate) fn provider_name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn validate_pair(&self, extra: &Bound<'_, PyDict>) -> PyResult<()> {
+        #[cfg(feature = "control-zmq")]
+        if let Some(endpoint) = &self.push {
+            let spec = Spec::parse(&self.name, extra)?;
+            if matches!(spec.kind, Kind::Push(ref config) if config == endpoint.config())
+                && spec.stage.map_or(-1, i64::from) == self.stage_id
+            {
+                return Ok(());
+            }
+        }
+        let _ = extra;
+        Err(PyValueError::new_err(
+            "paired transfer endpoint and stage route disagree",
+        ))
+    }
+
+    pub(crate) fn paired_sender(&self) -> Option<(String, u16)> {
+        #[cfg(feature = "control-zmq")]
+        {
+            self.push.as_ref().and_then(|paired| paired.sender())
+        }
+        #[cfg(not(feature = "control-zmq"))]
+        {
+            None
         }
     }
 
@@ -299,6 +330,17 @@ impl NativeEndpoint {
     }
 
     pub(crate) fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
+        // Session rollback only holds a logical key. Name-only deletion
+        // cannot prove ownership of a paired generation. Leave it fenced
+        // until its generation expires or the endpoint stops.
+        #[cfg(feature = "control-zmq")]
+        if self.push.is_some() {
+            return Ok(false);
+        }
+        self.cleanup_wire(py, request_id)
+    }
+
+    fn cleanup_wire(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
         let Some(provider) = self.try_lease(py) else {
             return Ok(false);
         };
@@ -549,9 +591,9 @@ impl NativeEndpoint {
         to_stage: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
         match (from_stage, to_stage) {
-            (None, None) => self.cleanup(py, request_id),
+            (None, None) => self.cleanup_wire(py, request_id),
             #[cfg(feature = "control-zmq")]
-            (Some(from), Some(to)) if self.push.is_some() => self.cleanup(
+            (Some(from), Some(to)) if self.push.is_some() => self.cleanup_wire(
                 py,
                 &Self::_make_key(
                     request_id,

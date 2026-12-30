@@ -11,8 +11,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-fn tcp_v2() -> PyResult<()> {
+pub(super) fn tcp_v2() -> PyResult<()> {
     if std::env::var_os("MC_FORCE_TCP").as_deref() != Some(std::ffi::OsStr::new("1"))
         || std::env::var_os("MC_USE_TENT").is_some()
         || std::env::var_os("MC_TCP_PROTO").is_some_and(|s| s != "2")
@@ -87,10 +88,10 @@ impl Engine {
         peer: &Contact,
         target: Region,
         source: Dispatch,
-    ) -> PyResult<()> {
-        tcp_v2()?;
+    ) -> PyResult<(Duration, Duration)> {
         let endpoint = format!("{}:{}", peer.host, target.port);
         let src = self.memory().base + source.offset() as u64;
+        let start = Instant::now();
         let result = self.sdk(py).call_method1(
             "batch_transfer_sync_write",
             (
@@ -101,11 +102,14 @@ impl Engine {
             ),
         )?;
         success(&result)?;
+        let sdk = start.elapsed();
+        let verify = Instant::now();
         let (_, digest) = self
             .memory()
             .snapshot(py, source.operation(), source.lease())?;
+        let checked = verify.elapsed();
         source.complete(digest);
-        Ok(())
+        Ok((sdk, checked))
     }
 
     pub fn close(mut self, py: Python<'_>) -> PyResult<()> {

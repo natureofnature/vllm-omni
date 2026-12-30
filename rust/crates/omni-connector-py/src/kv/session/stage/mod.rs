@@ -76,6 +76,90 @@ fn fields(config: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<String>> {
         .map(Option::unwrap_or_default)
 }
 
+// A direct paired listener has one fixed direction. The model can
+// declare an incoming engine edge independent of its outgoing KV edge.
+// Check the payload requirements both before opening the SDK and again
+// against the stage's actual settings at bind time.
+fn check_pair(
+    cfg: &Settings,
+    stage: u32,
+    source: Option<u32>,
+    input: bool,
+    output: bool,
+) -> PyResult<()> {
+    if !cfg.paired() || (!input && !output) {
+        return Ok(());
+    }
+    if cfg.stage != Some(stage)
+        || cfg.source.is_none()
+        || cfg.target.is_none()
+        || cfg.source == cfg.target
+        || (input && (cfg.target != Some(stage) || source != cfg.source))
+        || (output && cfg.source != Some(stage))
+    {
+        return Err(invalid(
+            "paired diffusion payload direction does not match its configured edge",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn preflight_pair(
+    cfg: &Settings,
+    raw: &Bound<'_, PyDict>,
+    outer: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let fields_present = |name: &str| -> PyResult<bool> {
+        if let Some(outer) = outer {
+            return Ok(!fields(outer, name)?.is_empty());
+        }
+        raw.get_item(name)?
+            .filter(|v| !v.is_none())
+            .map(|v| names(&v).map(|keys| !keys.is_empty()))
+            .transpose()
+            .map(|v| v.unwrap_or(false))
+    };
+    let input = fields_present("stage_input_payload_keys")?;
+    let output = fields_present("stage_output_payload_keys")?;
+    let local = outer
+        .map(|o| attr(o, "stage_id"))
+        .transpose()?
+        .flatten()
+        .map(|id| settings::integer(&id))
+        .transpose()?;
+    if local.zip(cfg.stage).is_some_and(|(a, b)| a != b) {
+        return Err(invalid(
+            "paired diffusion stage and native endpoint disagree",
+        ));
+    }
+    if !input && !output {
+        return Ok(());
+    }
+    let local = local.or(cfg.stage).unwrap_or_default();
+    let source = input_source(cfg, raw, local, input)?;
+    check_pair(cfg, local, source, input, output)
+}
+
+fn input_source(
+    cfg: &Settings,
+    raw: &Bound<'_, PyDict>,
+    local: u32,
+    input: bool,
+) -> PyResult<Option<u32>> {
+    if let Some(sources) = raw
+        .get_item("engine_input_source")?
+        .filter(|v| !v.is_none())
+    {
+        if cfg.paired() && input && sources.len()? > 1 {
+            return Err(invalid("paired diffusion input requires a single source"));
+        }
+        if !sources.is_empty()? {
+            return settings::integer(&sources.get_item(0)?).map(Some);
+        }
+    }
+    Ok(cfg.source.filter(|s| *s != local))
+}
+
 fn request_id(req: &Bound<'_, PyAny>) -> PyResult<String> {
     request::id(req)?
         .filter(|s| !s.is_empty())
@@ -187,17 +271,16 @@ impl StageTransfer {
                     .map(|value| value.extract::<String>())
                     .transpose()?;
             }
-            if let Some(sources) = raw
-                .cast::<PyDict>()?
-                .get_item("engine_input_source")?
-                .filter(|v| !v.is_none())
-            {
-                if !sources.is_empty()? {
-                    source = Some(settings::integer(&sources.get_item(0)?)?)
-                }
-            }
+            source = input_source(&owner.cfg, raw.cast::<PyDict>()?, stage, !inputs.is_empty())?;
         }
         let target = owner.cfg.target.filter(|id| *id != stage);
+        check_pair(
+            &owner.cfg,
+            stage,
+            source,
+            !inputs.is_empty(),
+            !outputs.is_empty(),
+        )?;
         if !inputs.is_empty() || !outputs.is_empty() {
             if owner.cfg.connector.is_none() {
                 return Err(invalid("native diffusion stage requires a connector"));
@@ -218,6 +301,13 @@ impl StageTransfer {
         }
         let peer = if inputs.is_empty() && outputs.is_empty() {
             None
+        } else if owner.cfg.paired() {
+            // A publication receipt cannot authorize a callback or
+            // control address. Check the actual startup projection.
+            owner
+                .endpoint()?
+                .paired_sender()
+                .map(|(host, port)| Address { host, port })
         } else {
             route::configured_peer(config)?
         };

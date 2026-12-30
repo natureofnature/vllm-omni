@@ -587,3 +587,29 @@ def test_mapping_must_identify_the_exact_live_executable(sdk, fault, monkeypatch
         with _pair():
             pytest.fail("unqualified SDK started")
     assert not sdk.engines
+
+
+@pytest.mark.parametrize("role", ["consumer", "Sender", "receiver", "sender"])
+def test_invalid_role_or_conflicting_direction_is_refused(sdk, role):
+    a, b, c = _ports(3)
+    with pytest.raises(ValueError):
+        _open(a, role, receiver_host=HOST, receiver_zmq_port=b, sender_host=HOST, sender_zmq_port=c)
+    assert not sdk.engines
+
+
+def test_another_host_is_outside_the_paired_profile(sdk):
+    tx, rx = _ports()
+    with pytest.raises(ValueError, match="same-host"):
+        _open(tx, "sender", receiver_host="127.0.0.2", receiver_zmq_port=rx)
+    assert not sdk.engines
+
+
+def test_changed_environment_refused_before_dispatch(sdk, monkeypatch):
+    with _pair() as (tx, rx):
+        assert tx.put(0, 1, "k", b"must not dispatch")[0]
+        monkeypatch.setenv("MC_TCP_PROTO", "1")
+        with pytest.raises(PermanentTransferError):
+            rx.get(0, 1, "k")
+        assert tx.health()["writes"] == 0
+        assert tx.health()["quarantined"] == rx.health()["quarantined"] == 0
+        assert not sdk.engines[21001].calls

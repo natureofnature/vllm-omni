@@ -6,7 +6,7 @@
 
 use super::{config::Config, engine::Engine, payload::Memory};
 use omni_connector_runtime::control::{
-    transfer::{Arena, Completion, Job, Operation, Region, Request, Status, Transfers},
+    transfer::{Arena, Completion, Job, Operation, Region, Request, Transfers},
     Channel, Listener,
 };
 use pyo3::exceptions::PyRuntimeError;
@@ -29,6 +29,9 @@ pub(super) struct Service {
     pub guarded: AtomicU64,
     pub polls: AtomicU64,
     pub sdk_errors: AtomicU64,
+    pub sdk_write_ns: AtomicU64,
+    pub source_verify_ns: AtomicU64,
+    pub receive_verify_ns: AtomicU64,
 }
 
 impl Service {
@@ -54,12 +57,24 @@ impl Service {
             self.transfers.decline(op);
             return;
         };
+        if super::engine::tcp_v2().is_err() {
+            self.transfers.decline(op);
+            return;
+        }
         if let Some(permit) = self
             .transfers
             .begin(op, start + target.budget.min(self.cfg.query))
         {
-            if engine.write(py, peer, target, permit).is_err() {
-                self.sdk_errors.fetch_add(1, Ordering::Relaxed);
+            match engine.write(py, peer, target, permit) {
+                Ok((sdk, checked)) => {
+                    self.sdk_write_ns
+                        .fetch_add(sdk.as_nanos() as u64, Ordering::Relaxed);
+                    self.source_verify_ns
+                        .fetch_add(checked.as_nanos() as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    self.sdk_errors.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
@@ -71,6 +86,7 @@ impl Service {
         op: &Operation,
         completed: Completion,
     ) -> PyResult<Bound<'py, PyBytes>> {
+        let start = Instant::now();
         let result = memory
             .snapshot(py, op, &completed.lease)
             .and_then(|(data, digest)| {
@@ -84,6 +100,8 @@ impl Service {
             self.transfers.retain_failed(completed.lease);
         } else {
             self.guarded.fetch_add(1, Ordering::Relaxed);
+            self.receive_verify_ns
+                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         result
     }
@@ -100,8 +118,7 @@ impl Service {
             .channel
             .request(&peer.host, peer.port, &request, end)
             .ok()
-            .and_then(|v| op.status(&v))
-            .unwrap_or(Status::Pending);
+            .and_then(|v| op.status(&v));
         self.transfers.settle(op, status)
     }
 
@@ -227,6 +244,9 @@ impl Host {
             guarded: AtomicU64::default(),
             polls: AtomicU64::default(),
             sdk_errors: AtomicU64::default(),
+            sdk_write_ns: AtomicU64::default(),
+            source_verify_ns: AtomicU64::default(),
+            receive_verify_ns: AtomicU64::default(),
         });
         let (tx, rx) = mpsc::sync_channel(1);
         let threading = py.import("threading")?;

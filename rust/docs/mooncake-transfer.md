@@ -18,7 +18,9 @@ out of these ranks.
 
 The example uses loopback and two distinct control ports. Each side must
 trust the other side's configured endpoint. Reserve fresh ports on restart.
-Run the sender and receiver in separate processes.
+Use the same concrete local IPv4 address on both sides. A sender has
+only a receiver contact. A receiver has only a sender contact. Only
+`auto` can combine directions. Run the peers in separate processes.
 
 ```python
 from vllm_omni.distributed.omni_connectors import ConnectorSpec, OmniConnectorFactory
@@ -47,6 +49,39 @@ receipt as the optional fourth argument to `rx.get(0, 1, key, receipt)`.
 A read without a receipt discovers the generation by key. The receipt
 must match the configured peer and live publication. It cannot redirect
 the connection. Allow the reader to finish before closing the producer.
+
+## KV and diffusion stage payloads
+
+For a `rust_full` pair, the KV manager can share its endpoint with the
+synchronous diffusion payload worker. Both stages use the same
+`omni_kv_config.connector_config` declaration, with one rank per stage
+and replica zero. The example uses source stage zero and target stage one.
+
+```yaml
+type: MooncakeTransferEngineConnector
+implementation: rust
+protocol: tcp
+role: auto
+host: 127.0.0.1
+zmq_port: 51901
+receiver_host: 127.0.0.1
+receiver_zmq_port: 52002
+memory_pool_device: cpu
+memory_pool_size: 4194304
+```
+
+The shared `zmq_port` is a base. Startup adds 100 and the source stage
+ID exactly once for the sender, yielding 52001. The callback uses the
+configured final port 52002 directly. Per-request metadata can confirm
+these contacts. It cannot authorize a different peer. Both stages check
+the effective endpoint before accepting a KV session. A failed vote does
+not authorize deletion by logical key. The producer retains that generation
+until expiry or endpoint shutdown.
+
+KV reads deliver one verified, owned `uint8` vector to the native KV
+decoder. The packed header carries the layer shapes and dtypes. Diffusion
+objects retain their typed fields through the payload codec. The stage
+receipt binds the handle and exact sender generation.
 
 ## Build identity and scope
 
@@ -121,12 +156,16 @@ deadline is 30 seconds and individual control calls use up to 250 ms.
 Set `transfer_timeout_ms` and `control_timeout_ms` for the workload.
 A timeout after posting is a terminal read error. The endpoint reconciles
 an exposed destination in the background. After 64 unsuccessful
-reconciliation attempts it retains the unresolved region permanently.
+unanswered reconciliation attempts it retains the unresolved region
+permanently. An operation-matched pending reply resets this count.
 A failed SDK write pins both
 sides. Quarantined bytes and slots continue to count against capacity.
 `health()` reports writes, completion polls, verified guards, outstanding
 and quarantined bytes, and the largest payload that can still fit after
-temporary leases retire.
+temporary leases retire. It reports cumulative successful SDK write
+time in `sdk_write_ns` and the extra copies, guards and digest work in
+`source_verify_ns` and `receive_verify_ns`. Report these separately from
+end-to-end timing. Verification remains enabled in every run.
 
 Call `close()` and then `drain(timeout=...)`. Close stops admission
 and waits up to 100 ms for the owner. If drain stays false after the

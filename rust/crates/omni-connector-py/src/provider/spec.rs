@@ -186,6 +186,12 @@ pub(crate) fn resolve_native_spec<'py>(
             super::device::route::project(&out, purpose, local_rank, replica_id, request_scoped)?;
         }
     }
+    #[cfg(feature = "control-zmq")]
+    if name == "MooncakeTransferEngineConnector" {
+        if let Some(purpose) = purpose {
+            super::device::route::project_pair(&out, purpose, local_rank, replica_id)?;
+        }
+    }
     #[cfg(not(feature = "control-zmq"))]
     let _ = (purpose, local_rank, replica_id, request_scoped);
     Spec::parse(name, &out)?;

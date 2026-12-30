@@ -455,18 +455,25 @@ impl Transfers {
 
     /// Pending never releases memory. A late or abandoned completion
     /// proves safety but does not hand data to a different caller.
-    pub fn settle(&self, op: &Operation, status: Status) -> Option<Completion> {
+    pub fn settle(&self, op: &Operation, status: impl Into<Option<Status>>) -> Option<Completion> {
+        let status = status.into();
         let mut state = self.state();
         let dst = state.destinations.get_mut(&op.id)?;
         if &dst.op != op {
             return None;
         }
-        if status == Status::Pending && dst.repairs < MAX_REPAIRS {
+        // A live sender can still be completing a long synchronous
+        // write. Only unanswered requests consume the recovery budget.
+        if status == Some(Status::Pending) {
+            dst.repairs = 0;
+        }
+        if status.unwrap_or(Status::Pending) == Status::Pending && dst.repairs < MAX_REPAIRS {
             if dst.abandoned {
                 dst.retry = Some(Instant::now() + REPAIR);
             }
             return None;
         }
+        let status = status.unwrap_or(Status::Unknown);
         let dst = state.destinations.remove(&op.id)?;
         if let (Status::Complete(digest), true) = (status, dst.exposed) {
             if dst.abandoned {
@@ -600,6 +607,68 @@ impl Drop for Dispatch {
             }
             state.stats.quarantined += 1;
             state.stats.quarantined_bytes += self.lease.size();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_pending_resets_only_the_unanswered_budget() {
+        for complete in [true, false] {
+            let pair =
+                || Transfers::new(Arena::new(8192, 1).unwrap(), Protocol::MooncakeTcpV2).unwrap();
+            let sender = pair();
+            let receiver = pair();
+            let offer = sender
+                .publish("k", true, sender.allocate(1).unwrap(), None)
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let op = receiver
+                .receive(offer, receiver.allocate(1).unwrap(), 1, 4096, deadline)
+                .unwrap();
+            sender.handle(&op.request(Request::Pull).unwrap());
+            assert!(matches!(sender.next(Duration::ZERO), Some(Job::Write(_))));
+            receiver.handle(&op.request(Request::Region).unwrap());
+            let grant = sender.begin(&op, deadline).unwrap();
+            receiver.abandon(&op);
+            for _ in 0..=MAX_REPAIRS {
+                let mut state = receiver.state();
+                state.destinations.get_mut(&op.id).unwrap().retry = Some(Instant::now());
+                drop(state);
+                assert!(matches!(
+                    receiver.next(Duration::ZERO),
+                    Some(Job::Reconcile(_))
+                ));
+                let reply = sender.handle(&op.request(Request::Fence).unwrap());
+                assert_eq!(op.status(&reply), Some(Status::Pending));
+                assert!(receiver.settle(&op, op.status(&reply)).is_none());
+            }
+            assert_eq!(receiver.stats().quarantined, 0);
+            if complete {
+                grant.complete([3; 32]);
+                let reply = sender.handle(&op.request(Request::Fence).unwrap());
+                assert_eq!(
+                    receiver.settle(&op, op.status(&reply)).unwrap().digest,
+                    [3; 32]
+                );
+                assert_eq!(receiver.arena.usage().buffers, 0);
+            } else {
+                for _ in 0..MAX_REPAIRS {
+                    let mut state = receiver.state();
+                    state.destinations.get_mut(&op.id).unwrap().retry = Some(Instant::now());
+                    drop(state);
+                    assert!(matches!(
+                        receiver.next(Duration::ZERO),
+                        Some(Job::Reconcile(_))
+                    ));
+                    assert!(receiver.settle(&op, None).is_none());
+                }
+                assert_eq!(receiver.stats().quarantined, 1);
+                assert_eq!(receiver.arena.usage().buffers, 1);
+            }
         }
     }
 }

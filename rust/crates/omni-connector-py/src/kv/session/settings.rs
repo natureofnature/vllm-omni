@@ -137,6 +137,10 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub fn paired(&self) -> bool {
+        self.connector.as_deref() == Some("MooncakeTransferEngineConnector")
+    }
+
     pub fn parse(
         cfg: &Bound<'_, PyDict>,
         collector: bool,
@@ -199,6 +203,11 @@ impl Settings {
         if let Some(v) = cfg.get_item("connector_config")?.filter(|v| !v.is_none()) {
             let extra = v.cast::<PyDict>()?;
             connector = Some(required(extra, "type")?.extract::<String>()?);
+            if connector.as_deref() == Some("MooncakeTransferEngineConnector")
+                && topo.sizes() != (1, 1, 0)
+            {
+                return Err(invalid("paired transfer requires one rank per stage"));
+            }
             if recv && connector.as_deref() == Some("NixlConnector") {
                 // An explicitly configured cache sender advertises its
                 // already-projected rank-zero address, just like the engine.

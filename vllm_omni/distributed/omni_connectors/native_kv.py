@@ -168,7 +168,7 @@ def _groups() -> dict[str, Any]:
     return result
 
 
-def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
+def open_native_kv(cfg: dict[str, Any] | None, collector: Any, *, stage_config: Any = None) -> KVTransfer:
     if cfg is None:
         cfg = {}
     if not isinstance(cfg, dict):
@@ -179,6 +179,10 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
         if not isinstance(connector, dict) or not isinstance(connector.get("type"), str) or not connector["type"]:
             raise ValueError("native KV connector_config requires a type")
         name = connector["type"]
+        if name == "MooncakeTransferEngineConnector" and cfg.get("stage_id") is None:
+            # Inherit the model's stage without mutating the shared edge.
+            # Rust checks the stage and both transfer directions.
+            cfg = {**cfg, "stage_id": getattr(stage_config, "stage_id", None)}
     module = native_connector_module(name)
     if getattr(module, "KV_TRANSFER_API_VERSION", None) != 1:
         raise RuntimeError("rust_full requires native KV transfer API version 1")
@@ -191,7 +195,8 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any) -> KVTransfer:
         if name in TRANSFER_ENGINE_CONNECTOR_NAMES:
             from .utils.kv_utils import get_omni_replica_id
 
-            extra = module.KVTransfer.endpoint_config(cfg, groups, extra, get_omni_replica_id())
+            options = {"stage_config": stage_config} if name == "MooncakeTransferEngineConnector" else {}
+            extra = module.KVTransfer.endpoint_config(cfg, groups, extra, get_omni_replica_id(), **options)
         endpoint = OmniConnectorFactory.create_connector(ConnectorSpec(name=name, extra=extra))
     try:
         return cast(KVTransfer, module.KVTransfer(cfg, endpoint, groups, collector))

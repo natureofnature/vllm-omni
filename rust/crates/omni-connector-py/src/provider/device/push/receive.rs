@@ -12,7 +12,7 @@ use omni_connector_runtime::transport::monotonic;
 use omni_connector_shm::transfer::Deadline;
 use pyo3::exceptions::{PyBlockingIOError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyBool, PyDict};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -113,6 +113,34 @@ impl Push {
         }
     }
 
+    fn check_contact(&self, metadata: &Bound<'_, PyDict>) -> PyResult<()> {
+        let contact = self
+            .host
+            .service
+            .cfg
+            .sender
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("no configured sender"))?;
+        for (host, port) in [
+            ("source_host", "source_port"),
+            ("sender_host", "sender_zmq_port"),
+        ] {
+            match (metadata.get_item(host)?, metadata.get_item(port)?) {
+                (None, None) => {}
+                (Some(h), Some(p))
+                    if !p.is_instance_of::<PyBool>()
+                        && h.extract::<&str>()? == contact.host
+                        && p.extract::<u16>()? == contact.port => {}
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "native transfer receipt names an unconfigured peer",
+                    ))
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate(
         &self,
         py: Python<'_>,
@@ -166,6 +194,9 @@ impl Push {
         managed: bool,
     ) -> PyResult<Get> {
         self.host.check()?;
+        if let Some(input) = metadata {
+            self.check_contact(input).map_err(|e| permanent(py, e))?;
+        }
         let srv = &self.host.service;
         let start = Instant::now();
         let duration = match deadline {

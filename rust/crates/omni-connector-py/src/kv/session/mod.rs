@@ -160,6 +160,7 @@ impl KVTransfer {
         collector: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let pp = groups.get_item("pp")?.filter(|v| !v.is_none());
+        let input_groups = groups;
         let groups = Groups::read(groups)?;
         let cfg = Settings::parse(
             config,
@@ -172,6 +173,9 @@ impl KVTransfer {
         {
             return Err(invalid("KV connector and endpoint configuration disagree"));
         }
+        if cfg.paired() && groups.world.size != 1 {
+            return Err(invalid("paired transfer requires one rank per stage"));
+        }
         if cfg.send || cfg.recv {
             if let Some(pp) = pp {
                 if pp.getattr("world_size")?.extract::<usize>()? != 1 {
@@ -182,16 +186,23 @@ impl KVTransfer {
             }
         }
         if let Some(endpoint) = &connector {
-            // NIXL owns each publication and returns an independent tensor.
-            // A pooled provider would need an explicit release contract.
+            // Both direct providers return detached bytes to KV. The
+            // paired TCP endpoint verifies the owned copy and both
+            // registration guards before making it visible.
             let owns = endpoint.get().owns_kv_tensors();
-            if (cfg.send || cfg.recv)
+            if (cfg.send || cfg.recv || cfg.paired())
                 && (endpoint.get().supports_raw_data() != owns
-                    || owns != (cfg.connector.as_deref() == Some("NixlConnector")))
+                    || owns != (cfg.connector.as_deref() == Some("NixlConnector") || cfg.paired())
+                    || (owns && cfg.connector.as_deref() != Some(endpoint.get().provider_name())))
             {
                 return Err(invalid(
                     "KV endpoint and owned raw tensor configuration disagree",
                 ));
+            }
+            if cfg.paired() {
+                let extra = required(config, "connector_config")?.cast_into::<PyDict>()?;
+                let expected = Self::endpoint_config(config, input_groups, &extra, 0, None)?;
+                endpoint.get().validate_pair(&expected)?;
             }
         }
         Ok(Self(Arc::new(Session {
@@ -229,11 +240,13 @@ impl KVTransfer {
     /// Project a shared KV edge once, before creating a listener. Payload-only
     /// stages advertise their actual bind port independently of cache ports.
     #[staticmethod]
+    #[pyo3(signature=(config, groups, extra, replica_id, *, stage_config=None))]
     fn endpoint_config<'py>(
         config: &Bound<'py, PyDict>,
         groups: &Bound<'py, PyDict>,
         extra: &Bound<'py, PyDict>,
         replica_id: u32,
+        stage_config: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let groups = Groups::read(groups)?;
         let settings = Settings::parse(config, false, groups.tp.rank, groups.tp.size)?;
@@ -242,6 +255,12 @@ impl KVTransfer {
             .as_deref()
             .ok_or_else(|| invalid("missing KV transfer connector"))?;
         let (senders, receivers, rank) = settings.topo.sizes();
+        if settings.paired() && groups.world.size != 1 {
+            return Err(invalid("paired transfer requires one rank per stage"));
+        }
+        if settings.paired() {
+            stage::preflight_pair(&settings, config, stage_config)?;
+        }
         let cache = settings.send || settings.recv;
         if cache && (senders.max(receivers) > 64 || settings.source.is_some_and(|s| s >= 16)) {
             return Err(invalid(

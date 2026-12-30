@@ -37,6 +37,19 @@ impl Push {
         }))
     }
 
+    pub fn sender(&self) -> Option<(String, u16)> {
+        self.host
+            .service
+            .cfg
+            .sender
+            .as_ref()
+            .map(|peer| (peer.host.clone(), peer.port))
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.host.service.cfg
+    }
+
     pub fn put(&self, py: Python<'_>, key: &str, data: &Bound<'_, PyAny>) -> PyResult<Put> {
         self.host.check()?;
         let service = &self.host.service;
@@ -139,6 +152,15 @@ impl Push {
         metrics.set_item("fenced", stats.fenced)?;
         metrics.set_item("recovered", stats.recovered)?;
         metrics.set_item("sdk_errors", srv.sdk_errors.load(Ordering::Relaxed))?;
+        metrics.set_item("sdk_write_ns", srv.sdk_write_ns.load(Ordering::Relaxed))?;
+        metrics.set_item(
+            "source_verify_ns",
+            srv.source_verify_ns.load(Ordering::Relaxed),
+        )?;
+        metrics.set_item(
+            "receive_verify_ns",
+            srv.receive_verify_ns.load(Ordering::Relaxed),
+        )?;
         metrics.set_item("status_polls", srv.polls.load(Ordering::Relaxed))?;
         metrics.set_item("guards_verified", srv.guarded.load(Ordering::Relaxed))?;
         metrics.set_item("drained", self.host.join(py, Duration::ZERO)?)?;

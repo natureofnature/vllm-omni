@@ -138,3 +138,64 @@ pub(in crate::provider) fn project(
     }
     Ok(())
 }
+
+/// Both sides of a paired WRITE edge use the *sender's* shared base.
+/// The reverse lookup listener is a separate fixed contact selected by
+/// the deployment. It must never come from an incoming pull or prompt.
+pub(in crate::provider) fn project_pair(
+    extra: &Bound<'_, PyDict>,
+    purpose: &str,
+    rank: u32,
+    replica: u32,
+) -> PyResult<()> {
+    if !matches!(purpose, "stage_payload" | "kv_transfer") || rank != 0 || replica != 0 {
+        return Err(PyValueError::new_err(
+            "paired transfer supports one KV or payload rank per stage",
+        ));
+    }
+    let stage = extra
+        .get_item("from_stage")?
+        .map(|v| integer(&v))
+        .transpose()?
+        .ok_or_else(|| PyValueError::new_err("missing paired transfer source stage"))?;
+    let port = Route {
+        purpose: Purpose::KvTransfer,
+        rank,
+        replica,
+        stage,
+    }
+    .port(extra)?;
+    let role = extra
+        .get_item("role")?
+        .map(|v| v.extract::<String>())
+        .transpose()?;
+    if extra.contains("sender_host")?
+        || extra.contains("sender_zmq_port")?
+        || extra.contains("outgoing")?
+    {
+        return Err(PyValueError::new_err(
+            "paired transfer uses one shared source declaration and a fixed callback",
+        ));
+    }
+    let require = |key: &str| {
+        extra
+            .get_item(key)?
+            .ok_or_else(|| PyValueError::new_err(format!("missing paired transfer {key}")))
+    };
+    let host = require("host")?;
+    let callback_host = require("receiver_host")?;
+    let callback_port = require("receiver_zmq_port")?;
+    match role.as_deref() {
+        Some("sender") => extra.set_item("zmq_port", port)?,
+        Some("receiver") => {
+            extra.set_item("sender_host", host)?;
+            extra.set_item("sender_zmq_port", port)?;
+            extra.set_item("host", callback_host)?;
+            extra.set_item("zmq_port", callback_port)?;
+            extra.del_item("receiver_host")?;
+            extra.del_item("receiver_zmq_port")?;
+        }
+        _ => return Err(PyValueError::new_err("missing paired transfer direction")),
+    }
+    Ok(())
+}

@@ -87,15 +87,20 @@ impl Config {
         let sender = contact(extra, "sender_host", "sender_zmq_port")?;
         let receiver = contact(extra, "receiver_host", "receiver_zmq_port")?;
         let role = field(extra, "role")?.unwrap_or_else(|| "auto".to_string());
-        if (sender.is_none() && receiver.is_none())
-            || (role == "sender" && receiver.is_none())
-            || (role == "receiver" && sender.is_none())
-            || role == "none"
-            || sender.as_ref() == Some(&bind)
-            || receiver.as_ref() == Some(&bind)
+        let direction = match role.as_str() {
+            "sender" => receiver.is_some() && sender.is_none(),
+            "receiver" => sender.is_some() && receiver.is_none(),
+            "auto" => sender.is_some() || receiver.is_some(),
+            _ => false,
+        };
+        if !direction
+            || sender
+                .iter()
+                .chain(receiver.iter())
+                .any(|peer| peer.host != bind.host || peer.port == bind.port)
         {
             return Err(PyValueError::new_err(
-                "expected distinct, configured native transfer peers for each active direction",
+                "expected same-host transfer peers with distinct ports for the configured direction",
             ));
         }
         let size = number(

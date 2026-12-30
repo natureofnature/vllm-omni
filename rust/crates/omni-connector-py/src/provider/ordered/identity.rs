@@ -77,7 +77,16 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     match kind {
         Kind::Shm => false,
         #[cfg(feature = "control-zmq")]
-        Kind::Push(_) => false,
+        Kind::Push(_) => matches!(
+            key,
+            "zmq_port"
+                | "receiver_zmq_port"
+                | "memory_pool_size"
+                | "max_pending_transfers"
+                | "transfer_timeout_ms"
+                | "control_timeout_ms"
+                | "buffer_ttl_seconds"
+        ),
         #[cfg(feature = "control-zmq")]
         Kind::Nixl(cfg) => key == "zmq_port" || (key == "sender_zmq_port" && cfg.sender.is_some()),
         Kind::Store(Config::Mooncake { .. }) => matches!(
@@ -115,12 +124,25 @@ pub(super) fn claim(
         Some(if sending { "sender" } else { "receiver" }),
         Some(source),
         Some(target),
-        None,
+        (name == "MooncakeTransferEngineConnector").then_some("kv_transfer"),
         0,
         0,
         false,
     )?;
     let mut spec = Spec::parse(name, &config)?;
+    // An edge declaration describes the sender base and the receiver's
+    // callback. Validate each side as actually deployed, then compare in
+    // the same orientation before collapsing duplicate declarations.
+    #[cfg(feature = "control-zmq")]
+    if let Kind::Push(endpoint) = &mut spec.kind {
+        if !sending {
+            let sender = endpoint
+                .sender
+                .take()
+                .ok_or_else(|| PyValueError::new_err("missing paired source"))?;
+            endpoint.receiver = Some(std::mem::replace(&mut endpoint.bind, sender));
+        }
+    }
     if matches!(spec.kind, Kind::Store(_)) && extra.contains("atomic_chunk_shm")? {
         return Err(PyValueError::new_err("invalid store atomic_chunk_shm"));
     }

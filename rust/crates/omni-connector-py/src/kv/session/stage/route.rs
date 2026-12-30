@@ -233,7 +233,10 @@ impl StageTransfer {
                 }
             }
         }
-        if pinned.is_some() && self.owner.cfg.connector.as_deref() != Some("NixlConnector") {
+        if pinned.is_some()
+            && self.owner.cfg.connector.as_deref() != Some("NixlConnector")
+            && !self.owner.cfg.paired()
+        {
             return Err(invalid("provider cannot validate this stage generation"));
         }
         if metadata.is_none() || (pinned.is_some() && !supplied) {
