@@ -10,7 +10,7 @@ use crate::receiver::Receiver;
 use omni_connector_runtime::{Id, Runtime};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{MutexGuard, TryLockError};
@@ -33,6 +33,9 @@ pub(super) struct Active {
 #[derive(Default)]
 pub(super) struct Registry {
     pub current: HashMap<String, Active>,
+    // Names from the current model step that have not been re-admitted.
+    // A replacement may itself be retired before the caller resumes.
+    pub installing: Option<HashSet<String>>,
     // A replacement can precede completion of the previous output cohort.
     // Keep the old fence until its producer has stopped submitting work.
     pub retiring: HashMap<u64, (String, Active)>,
@@ -114,6 +117,9 @@ impl Registry {
         }
         let epoch = self.next_epoch;
         self.signal_epochs.remove(req);
+        if let Some(names) = self.installing.as_mut() {
+            names.remove(req);
+        }
         self.current.insert(
             req.to_owned(),
             Active {

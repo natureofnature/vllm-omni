@@ -524,6 +524,15 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if isinstance(plane, RustFullDataPlane) and plane.awaiting_start:
             return
         gpu_keys: set[tuple[str, str]] = getattr(self.model, "gpu_resident_buffer_keys", set())
+        if isinstance(plane, RustFullDataPlane):
+            if scheduler_output.num_scheduled_tokens:
+                plane.install_payloads(
+                    scheduler_output.num_scheduled_tokens,
+                    self.req_states.req_id_to_index,
+                    self.model_state.intermediate_buffer.buffers,
+                    gpu_keys,
+                )
+            return
         for req_id in scheduler_output.num_scheduled_tokens:
             req_idx = self.req_states.req_id_to_index.get(req_id)
             if req_idx is None:

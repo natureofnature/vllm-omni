@@ -97,6 +97,8 @@ def _extension() -> Any:
     missing = [name for name in required if not callable(getattr(native, name, None))]
     if missing or getattr(native, "SNAPSHOT_API_VERSION", None) != 1:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
+    if not all(callable(getattr(native.Endpoint, name, None)) for name in ("install_payloads", "install_counts")):
+        raise RuntimeError("Incompatible rust_full extension (native model buffer installation required)")
     prefix_api = getattr(native, "PREFIX_OVERLAY_API_VERSION", None)
     if type(prefix_api) is not int or prefix_api != 1:
         raise RuntimeError("Incompatible rust_full extension (prefix overlay ABI 1 required)")
@@ -675,6 +677,18 @@ class RustFullDataPlane:
 
     def pop_local_stage_payload(self, req_id: str) -> Any:
         return self._endpoint.pop(req_id) if self._route.inbound is not None else None
+
+    def install_payloads(
+        self,
+        scheduled: Iterable[str],
+        indices: dict[str, int],
+        buffers: list[dict[str, Any]],
+        gpu_keys: set[Any],
+    ) -> None:
+        """Resolve scheduler slots only. The endpoint owns the entire connector handoff."""
+        if self._route.inbound is not None:
+            rows = [(req, idx) for req in scheduled if (idx := indices.get(req)) is not None]
+            self._endpoint.install_payloads(rows, indices, buffers, gpu_keys)
 
     def update_pending_generation_recv_hold(self, req_ids: Iterable[str], pending_req_ids: set[str]) -> None:
         if self.awaiting_start:

@@ -90,6 +90,18 @@ def _snapshot_backend(runner: object) -> ModuleType | None:
     return None
 
 
+def _uses_native_tx(plane: object) -> bool:
+    # Client-only stages and TP followers have no publishing producer.
+    return getattr(plane, "backend", None) == "rust_full" and getattr(plane, "_can_send", False) is True
+
+
+def _validate_tx_output(native: ModuleType | None) -> None:
+    version = getattr(native, "TX_OUTPUT_API_VERSION", None)
+    required = ("tx_counts", "tx_channels", "tx_mask", "tx_output_counts")
+    if type(version) is not int or version != 1 or any(not callable(getattr(native, key, None)) for key in required):
+        raise RuntimeError("Incompatible rust_full extension (TX output ABI 1 required)")
+
+
 def _copy_mm_to_snapshot_slot(value: Any, slot: dict[tuple[Any, ...], torch.Tensor], path: tuple[Any, ...] = ()) -> Any:
     if not path and isinstance(value, dict):
         packed = pack_output_snapshot(value, slot, max_buckets=_ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT)
@@ -171,6 +183,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        if _uses_native_tx(getattr(self, "_omni_data_plane", None)):
+            _validate_tx_output(_snapshot_backend(self))
         self._native_cache_warmup = False
         self.kv_transfer_manager: KVTransfer | None = None
         self._kv_extracted_req_ids: list[str] | None = None
@@ -760,6 +774,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
             native_snapshots=snapshots,
+            tx_sender=_uses_native_tx(plane),
         )
         self._release_multimodal_snapshot(snapshot_slot, async_output.copy_event)
         _guard_graph_replay_for_pooler_copy(
@@ -1710,7 +1725,11 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
         take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
         native_snapshots: ModuleType | None = None,
+        tx_sender: bool = False,
     ):
+        if tx_sender and native_snapshots is None:
+            raise RuntimeError("rust_full sender requires native TX snapshots")
+        self._native_tx = native_snapshots if tx_sender else None
         self._native_snapshots = native_snapshots
         self.take_kv_transfer_results = take_kv_transfer_results
         self.model_runner_output = model_runner_output
@@ -1986,13 +2005,15 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 f"timed out during dispatch/combine. Mask: {mask.cpu().tolist()}"
             )
 
-        # Pooler output. Populate two channels from the same per-request payloads:
-        #   * pooler_output -> sync/full-payload path (inline pooling_output bridge)
-        #   * multimodal_outputs -> wire multimodal_output, which the async_chunk
-        #     stage-input processor (e.g. talker2code2wav_async_chunk) reads for codes.
+        # The producer reads inter_stage_outputs. Full payloads and inline
+        # bridges also expose those rows via pooler_output. Client-only fields
+        # such as opt-in teacher hidden states go to multimodal_outputs.
         native = getattr(self, "_native_snapshots", None)
+        tx = getattr(self, "_native_tx", None)
         num_output_rows = self._num_scheduled_tokens
-        if num_output_rows is not None and self._num_rejected_np is not None:
+        if tx is not None:
+            num_output_rows = tx.tx_counts(num_output_rows, self._num_rejected_np, self._num_reqs)
+        elif num_output_rows is not None and self._num_rejected_np is not None:
             num_output_rows = num_output_rows.copy()
             num_output_rows[: self._num_reqs] -= self._num_rejected_np[: self._num_reqs]
         if self._need_pooler and (
@@ -2052,8 +2073,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # An orchestrator bridge such as llm2tts reads pooling_output.
             # Copying that payload onto multimodal_output as well makes the
             # output processor accumulate every latent row twice.
-            self.model_runner_output.pooler_output = None if self._partition_async_payload else pooler_inter
-            self.model_runner_output.inter_stage_outputs = pooler_inter
+            self._install_transfer_rows(pooler_inter, num_output_rows, full=False)
             if native is not None and pooler_client:
                 copy_tensor = _async_copy_tensor if self._streaming_audio is None else None
                 self.model_runner_output.multimodal_outputs = native.client_output(pooler_client, copy_tensor)
@@ -2089,9 +2109,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._engine_output_type,
                     owned_snapshot=self._defer_full_payload_d2h,
                 )
-            pooler_payload = cast(list[dict[str, Any] | None], pooler_output) if pooler_output else None
-            self.model_runner_output.pooler_output = pooler_payload
-            self.model_runner_output.inter_stage_outputs = pooler_payload
+            pooler_payload = self._install_transfer_rows(pooler_output, num_output_rows, full=True)
             if not pooler_payload or self._defer_full_payload_d2h:
                 self.model_runner_output.multimodal_outputs = None
             elif native is not None:
@@ -2100,9 +2118,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 self.model_runner_output.multimodal_outputs = [
                     _ensure_tensor_values(p) if p else {} for p in pooler_payload
                 ]
-            token_ranges = self._full_payload_token_ranges(num_output_rows)
-            if token_ranges is not None:
-                self.model_runner_output.full_payload_token_ranges = token_ranges
+            if tx is None:
+                token_ranges = self._full_payload_token_ranges(num_output_rows)
+                if token_ranges is not None:
+                    self.model_runner_output.full_payload_token_ranges = token_ranges
         if self._need_pooler and self._engine_output_type == "text":
             self._restrict_text_stage_output()
 
@@ -2113,7 +2132,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             flags, reason = self._request_errors
             output = self.model_runner_output
             output.request_errors = {}
-            for index, (req_id, failed) in enumerate(zip(output.req_ids, flags.tolist(), strict=True)):
+            failures = flags.tolist()
+            for index, (req_id, failed) in enumerate(zip(output.req_ids, failures, strict=True)):
                 if not failed:
                     continue
                 output.request_errors[req_id] = (
@@ -2122,17 +2142,48 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 # Never publish failed audio or an ordinary EOS to the native
                 # data plane; the scheduler supplies the ERROR termination.
                 output.sampled_token_ids[index] = []
-                for payloads in (output.pooler_output, output.inter_stage_outputs):
-                    if payloads is not None:
-                        payloads[index] = None
+                if tx is None:
+                    self._clear_failed_transfer_row(index)
                 if output.multimodal_outputs is not None:
                     output.multimodal_outputs[index] = {}
+            if tx is not None:
+                tx.tx_mask(output, failures)
 
         if self.take_kv_transfer_results is not None:
             self.take_kv_transfer_results(self.model_runner_output)
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output
+
+    def _install_transfer_rows(self, rows: Any, counts: Any, *, full: bool) -> list[dict[str, Any] | None] | None:
+        tx = getattr(self, "_native_tx", None)
+        if tx is None:
+            return self._route_transfer_rows(rows, full=full)
+        return tx.tx_channels(
+            self.model_runner_output,
+            rows,
+            self._engine_output_type,
+            self._partition_async_payload,
+            self._req_ids,
+            self._num_computed_tokens_np,
+            counts,
+            full=full,
+            num_reqs=self._num_reqs,
+        )
+
+    def _route_transfer_rows(self, rows: Any, *, full: bool) -> list[dict[str, Any] | None] | None:
+        if full and not rows:
+            rows = None
+        output = self.model_runner_output
+        output.pooler_output = rows if full or not self._partition_async_payload else None
+        output.inter_stage_outputs = rows
+        return rows
+
+    def _clear_failed_transfer_row(self, index: int) -> None:
+        output = self.model_runner_output
+        for payloads in (output.pooler_output, output.inter_stage_outputs):
+            if payloads is not None:
+                payloads[index] = None
 
     def _restrict_text_stage_output(self) -> None:
         """Publish only model-declared client keys from a text stage.
@@ -2141,9 +2192,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         the runner only because the model declared client keys.
         """
         output = self.model_runner_output
-        output.pooler_output = None
-        output.inter_stage_outputs = None
-        output.full_payload_token_ranges = None
+        if getattr(self, "_native_tx", None) is None:
+            output.pooler_output = None
+            output.inter_stage_outputs = None
+            output.full_payload_token_ranges = None
         keys = self._client_output_keys
         client = [
             {key: value for key, value in payload.items() if key in keys} for payload in output.multimodal_outputs or ()

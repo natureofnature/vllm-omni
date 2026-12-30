@@ -10,6 +10,7 @@ mod qwen;
 mod routing;
 mod rows;
 mod tree;
+mod tx;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -18,6 +19,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SNAPSHOT_API_VERSION", 1)?;
     prefix::register(module)?;
+    tx::register(module)?;
     module.add_class::<SnapshotPlan>()?;
     module.add_function(wrap_pyfunction!(copy_prepacked_output, module)?)?;
     module.add_function(wrap_pyfunction!(rows::row_snapshot_partitioned, module)?)?;

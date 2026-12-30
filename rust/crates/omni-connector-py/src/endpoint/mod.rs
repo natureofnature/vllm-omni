@@ -5,6 +5,7 @@
 //! the model-facing PyO3 methods. Only the receive pump consumes runtime events.
 
 mod config;
+mod install;
 mod lifecycle;
 mod receive;
 mod send;
@@ -19,7 +20,7 @@ use lifecycle::Registry;
 use omni_connector_runtime::Runtime;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -83,6 +84,7 @@ pub(crate) struct Endpoint {
     wakeup: Mutex<Wake>,
     started: AtomicBool,
     stats: Stats,
+    installs: install::Installs,
 }
 
 impl Endpoint {
@@ -189,6 +191,33 @@ impl Endpoint {
         }
     }
 
+    /// Both direct pop and the runner's bulk handoff consume exactly one
+    /// visible row. The optional owner check follows any wait for the lock.
+    fn take_payload(
+        &self,
+        py: Python<'_>,
+        req: &str,
+        validate: impl FnOnce() -> PyResult<bool>,
+    ) -> PyResult<Option<Py<PyDict>>> {
+        let mut rx = self.rx(py);
+        if !validate()? {
+            return Ok(None);
+        }
+        let payload = rx.pop(py, req)?;
+        let rearm = self.arm(&mut rx, req);
+        drop(rx);
+        // Reporting a failed next operation must not undo the handoff.
+        match rearm {
+            Ok(false) => {}
+            Ok(true) => {
+                // wake() already fences a broken sink and retains its fault.
+                let _ = self.wake(py);
+            }
+            Err(error) => self.quarantine(py, &error.to_string()),
+        }
+        Ok(payload)
+    }
+
     fn transition(
         &self,
         py: Python<'_>,
@@ -274,6 +303,7 @@ impl Endpoint {
             wakeup: Mutex::default(),
             started: AtomicBool::new(false),
             stats: Stats::default(),
+            installs: install::Installs::default(),
         })
     }
 
@@ -416,20 +446,21 @@ impl Endpoint {
     }
 
     fn pop(&self, py: Python<'_>, req: &str) -> PyResult<Option<Py<PyDict>>> {
-        let mut rx = self.rx(py);
-        let payload = rx.pop(py, req)?;
-        let rearm = self.arm(&mut rx, req);
-        drop(rx);
-        // Reporting a failed next operation must not undo the handoff.
-        match rearm {
-            Ok(false) => {}
-            Ok(true) => {
-                // wake() already fences a broken sink and retains its fault.
-                let _ = self.wake(py);
-            }
-            Err(error) => self.quarantine(py, &error.to_string()),
-        }
-        Ok(payload)
+        self.take_payload(py, req, || Ok(true))
+    }
+
+    fn install_payloads<'py>(
+        &self,
+        rows: Vec<(String, usize)>,
+        indices: &Bound<'py, PyDict>,
+        buffers: &Bound<'py, PyList>,
+        gpu_keys: &Bound<'py, PyAny>,
+    ) -> PyResult<()> {
+        self.installs.batch(self, rows, indices, buffers, gpu_keys)
+    }
+
+    fn install_counts(&self) -> HashMap<&'static str, u64> {
+        self.installs.counts()
     }
 
     fn full_inputs(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
