@@ -66,6 +66,7 @@ pub(super) enum Context {
     Segment,
     Utterance,
     Model,
+    Hf,
     Diffusion,
 }
 
@@ -271,6 +272,14 @@ static FISH_QWEN: Input = Input::new(
     bridge::fish::qwen,
 );
 
+static NVC_THINKER_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.nemotron_voicechat.thinker2talker_token_only",
+    nemotron::thinker_input,
+);
+static NVC_TALKER_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.nemotron_voicechat.talker2code2wav_token_only",
+    nemotron::talker_input,
+);
 static QWEN25_THINKER_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.qwen2_5_omni.thinker2talker_token_only",
     qwen25::thinker_input,
@@ -841,6 +850,43 @@ static EDGES: &[Edge] = &[
             input: Some(&TTS_INPUT),
         }),
     },
+    engine_bridge((THINKER, TALKER), (Mode::Full, Mode::Full), &NVC_THINKER_INPUT, Context::Hf, false, true),
+    Edge {
+        from: THINKER,
+        to: TALKER,
+        mode: Mode::Stream,
+        can_start: true,
+        can_end: false,
+        carrier: Carrier::Worker(Builder {
+            path: nemotron::THINKER,
+            construct: nemotron::construct,
+            input: None,
+        }),
+    },
+    Edge {
+        from: TALKER,
+        to: CODE2WAV,
+        mode: Mode::Stream,
+        can_start: false,
+        can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: nemotron::TALKER,
+            construct: nemotron::construct,
+            input: None,
+        }),
+    },
+    Edge {
+        from: TALKER,
+        to: CODE2WAV,
+        mode: Mode::Full,
+        can_start: false,
+        can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: nemotron::FULL,
+            construct: nemotron::construct,
+            input: Some(&NVC_TALKER_INPUT),
+        }),
+    },
     Edge {
         from: THINKER,
         to: TALKER,
@@ -1344,6 +1390,19 @@ impl StageRoute {
     #[getter]
     fn processor(&self) -> Option<&'static str> {
         self.worker.map(|worker| worker.path)
+    }
+
+    #[pyo3(signature = (model, extra, source=None))]
+    fn validate_options(
+        &self,
+        model: &Bound<'_, PyAny>,
+        extra: &Bound<'_, PyDict>,
+        source: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<()> {
+        if self.processor() == Some(nemotron::TALKER) {
+            nemotron::validate(model, extra, source)?;
+        }
+        Ok(())
     }
 
     fn owners(&self) -> HashMap<&'static str, &'static str> {

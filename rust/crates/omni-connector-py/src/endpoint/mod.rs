@@ -9,7 +9,7 @@ mod lifecycle;
 mod receive;
 mod send;
 
-pub(crate) use send::{Decision, Delivery};
+pub(crate) use send::{Decision, Delivery, Progress, Window};
 
 use crate::provider::ordered::{Bindings, DirectShm};
 use crate::receiver::{Receiver, Signals};
@@ -79,7 +79,7 @@ pub(crate) struct Endpoint {
     direct_shm: DirectShm,
     registry: Mutex<Registry>,
     receiver: Mutex<Receiver>,
-    sender: Mutex<()>,
+    sender: send::Writer,
     wakeup: Mutex<Wake>,
     started: AtomicBool,
     stats: Stats,
@@ -269,7 +269,7 @@ impl Endpoint {
             direct_shm,
             registry: Mutex::default(),
             receiver: Mutex::new(receiver),
-            sender: Mutex::new(()),
+            sender: send::Writer::default(),
             wakeup: Mutex::default(),
             started: AtomicBool::new(false),
             stats: Stats::default(),

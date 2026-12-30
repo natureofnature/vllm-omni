@@ -26,6 +26,17 @@ pub type Id = (u64, u64);
 pub type Outcome = &'static str;
 pub type Report = (Outcome, bool, Option<String>);
 
+/// Non-consuming progress. The caller remains responsible for observing
+/// and acknowledging each accepted operation, including during teardown.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendProgress {
+    Completed(Id),
+    Space,
+    Expired,
+    Closed,
+    Unknown(Id),
+}
+
 fn now() -> Duration {
     monotonic().expect("CLOCK_MONOTONIC unavailable")
 }
@@ -112,6 +123,7 @@ struct ReceiveEntry {
 
 #[derive(Default)]
 struct State {
+    producer_revision: u64,
     sequence: u64,
     turn: u64,
     closing: bool,
@@ -527,6 +539,83 @@ impl Runtime {
         "accepted"
     }
 
+    /// Wait for an owned decision or room to admit another frame. A
+    /// different producer may free the only other slot. Check all three
+    /// predicates under the condition mutex, without observing foreign ops.
+    /// With no admission deadline only the outstanding sends are of interest.
+    pub fn wait_send_progress(
+        &self,
+        owned: impl Iterator<Item = Id> + Clone,
+        end: Option<Duration>,
+        targets: &[(&str, u64, &str)],
+    ) -> SendProgress {
+        self.wait_send_activity(owned, end, targets, None)
+            .expect("unwatched sender cannot be interrupted by producer input")
+    }
+
+    /// Sample before examining the producer queue. Never hold that queue
+    /// while sampling or notifying this condition.
+    pub fn producer_revision(&self) -> u64 {
+        self.shared.lock().producer_revision
+    }
+
+    pub fn notify_producer_input(&self) {
+        let mut s = self.shared.lock();
+        s.producer_revision = s.producer_revision.wrapping_add(1);
+        drop(s);
+        self.shared.signal();
+    }
+
+    /// None asks the pump to inspect its own queue again. Checking revision
+    /// under the wait mutex closes the gap between queue inspection and wait.
+    /// An already settled owned operation always has priority.
+    pub fn wait_send_activity(
+        &self,
+        owned: impl Iterator<Item = Id> + Clone,
+        end: Option<Duration>,
+        targets: &[(&str, u64, &str)],
+        revision: Option<u64>,
+    ) -> Option<SendProgress> {
+        let mut s = self.shared.lock();
+        loop {
+            for id in owned.clone() {
+                let Some(send) = s.sends.iter().find(|t| t.req.op == id) else {
+                    return Some(SendProgress::Unknown(id));
+                };
+                if send.outcome.is_some() {
+                    return Some(SendProgress::Completed(id));
+                }
+            }
+            if let Some(deadline) = end {
+                if s.closing || s.stopped {
+                    return Some(SendProgress::Closed);
+                }
+                if now() >= deadline {
+                    return Some(SendProgress::Expired);
+                }
+                // Admission checks fencing before capacity. A cancelled
+                // target can therefore be removed even with no free slot.
+                let space = s.sends.len() < self.shared.send_slots;
+                if (space && targets.is_empty())
+                    || targets.iter().any(|&(stream, generation, key)| {
+                        s.fenced.contains(&(stream.to_owned(), generation))
+                            || (space && !s.busy(stream, generation, key))
+                    })
+                {
+                    return Some(SendProgress::Space);
+                }
+            } else if owned.clone().next().is_none() {
+                return Some(SendProgress::Closed);
+            }
+            // A producer update interrupts a blocking wait. It must not
+            // starve a ready lane when inputs keep arriving.
+            if revision.is_some_and(|value| value != s.producer_revision) {
+                return None;
+            }
+            s = self.shared.wait(s, end);
+        }
+    }
+
     pub fn wait_send_space(&self, end: Duration, target: Option<(&str, u64, &str)>) -> bool {
         let mut s = self.shared.lock();
         while !(s.stopped || s.closing) && now() < end {
@@ -703,6 +792,9 @@ impl Drop for Runtime {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod send_progress;
 
 #[cfg(test)]
 mod tests {

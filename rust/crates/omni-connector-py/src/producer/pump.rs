@@ -6,6 +6,7 @@
 //! of withheld prefill, codec context, sequence indices and commit queues.
 
 mod grouped;
+mod terminal;
 
 use super::*;
 use crate::codec;
@@ -34,6 +35,8 @@ struct State {
 struct Snapshot {
     #[pyo3(get)]
     external_req_id: String,
+    #[pyo3(get)]
+    prompt_token_count: usize,
     #[pyo3(get)]
     prompt_token_ids: Vec<i64>,
     #[pyo3(get)]
@@ -115,6 +118,7 @@ impl State {
     ) -> Snapshot {
         Snapshot {
             external_req_id: epoch.stream.to_string(),
+            prompt_token_count: self.request.prompt.len(),
             prompt_token_ids: if history {
                 self.request.prompt.clone()
             } else {
@@ -224,7 +228,7 @@ impl Worker {
         py.detach(|| {
             let mut shared = owner.lock();
             owner.endpoint.get().retire(&epoch.request, epoch.id)?;
-            shared.order.finish(epoch);
+            shared.order.settled(epoch);
             Ok(())
         })
     }
@@ -314,7 +318,7 @@ impl Worker {
                 || state.request.resumable
                 || state.index == 0
                 || segment.is_some());
-        let sampled = PyList::new(py, frame.sampled)?;
+        let sampled = PyList::new(py, frame.sampled.iter().copied())?;
         let snapshot = Bound::new(py, state.snapshot(py, epoch, history, finished, &sampled))?;
         let segment_end = segment.unwrap_or(false);
         // A scheduler commit, including the final non-resumable segment,
@@ -325,7 +329,10 @@ impl Worker {
             finished || segment_end,
             state.index,
             segment.map(|_| sampled.as_any()),
-            crate::policy::Origin::Live(&state.history.ids),
+            crate::policy::Origin::Live {
+                history: &state.history.ids,
+                accepted: &frame.sampled,
+            },
         )?;
         let packet = match payload {
             Some(packet) => {
@@ -500,7 +507,7 @@ impl Worker {
                     Decision::Failed(message) => {
                         self.fail_request(py, owner, &epoch, client, message)?
                     }
-                    Decision::Skipped if owner.role.grouped => {
+                    Decision::Skipped if owner.role.grouped || owner.role.drips => {
                         if let Some(state) = self.states.get_mut(&epoch.id) {
                             state.failed = true;
                         }
@@ -641,6 +648,11 @@ impl Worker {
         owner: &Producer,
         work: Work<Batch, Command>,
     ) -> PyResult<()> {
+        if owner.role.drips
+            && matches!(work, Work::Batch(..) | Work::Control(Command::Terminal(..)))
+        {
+            return self.drive_timeline(py, owner, work);
+        }
         let mut group = Cohort::default();
         match work {
             Work::Retire(epoch) => return self.retire(py, owner, &epoch),
@@ -668,7 +680,7 @@ impl Worker {
                 }
                 return Ok(());
             }
-            Work::Control(Command::Terminal(terminals)) => {
+            Work::Control(Command::Terminal(terminals, _)) => {
                 for terminal in terminals {
                     self.terminal(py, owner, terminal, &mut group)?;
                 }

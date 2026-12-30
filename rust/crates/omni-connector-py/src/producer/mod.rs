@@ -49,6 +49,7 @@ struct Role {
     allows_segments: bool,
     suppress_client: bool,
     grouped: bool,
+    drips: bool,
 }
 
 struct Terminal {
@@ -62,7 +63,7 @@ enum Command {
     Replay(Epoch),
     Reset(Epoch, usize, u64),
     Commit(Epoch, Commit),
-    Terminal(Vec<Terminal>),
+    Terminal(Vec<Terminal>, Option<Duration>),
 }
 
 impl Command {
@@ -76,7 +77,7 @@ impl Command {
                 }
                 false
             }
-            Self::Terminal(ts) => {
+            Self::Terminal(ts, _) => {
                 ids.extend(
                     ts.iter()
                         .filter(|t| order.terminal_matches(&t.epoch, t.revision))
@@ -98,7 +99,7 @@ struct Shared {
     order: Order<Batch, Command>,
     running: bool,
     processing: bool,
-    draining_rows: bool,
+    held_batches: usize,
     closed: bool,
     fault: Option<String>,
     signals: HashMap<String, Signals>,
@@ -113,10 +114,23 @@ struct Shared {
 }
 
 impl Shared {
+    fn handoff(&mut self, mut work: Work<Batch, Command>, role: Role) -> Work<Batch, Command> {
+        if let Work::Control(Command::Terminal(entries, Some(_))) = &mut work {
+            entries.retain(|entry| {
+                self.order
+                    .claim_terminal(&entry.epoch, Some(entry.revision))
+            });
+        }
+        if (role.drips || role.grouped) && matches!(work, Work::Batch(..)) {
+            self.held_batches += 1;
+        }
+        work
+    }
+
     fn reserved(&self) -> usize {
-        // Order releases its queue slot when popped. Continue charging a
-        // grouped job while its sole cursor set remains on the worker.
-        self.order.reserved() + usize::from(self.draining_rows)
+        // Popping transfers each charged batch to the worker until the last
+        // grouped row or the last independent frame has settled.
+        self.order.reserved() + self.held_batches
     }
 
     fn new(capacity: usize) -> Self {
@@ -124,7 +138,7 @@ impl Shared {
             order: Order::new(capacity),
             running: false,
             processing: false,
-            draining_rows: false,
+            held_batches: 0,
             closed: false,
             fault: None,
             signals: HashMap::new(),
@@ -269,6 +283,13 @@ impl Producer {
         }
     }
 
+    // This takes the runtime condition mutex. Call after unlocking Order.
+    fn notify_input(&self) {
+        if self.role.drips {
+            self.endpoint.get().notify_producer_input();
+        }
+    }
+
     fn edit<T: Send>(
         &self,
         py: Python<'_>,
@@ -293,6 +314,8 @@ impl Producer {
             self.endpoint.get().check()?;
             let result = update(&mut shared);
             self.notify();
+            drop(shared);
+            self.notify_input();
             result
         })
     }
@@ -371,8 +394,7 @@ impl Producer {
             if let Some(work) = work {
                 self.endpoint.get().check()?;
                 shared.processing = true;
-                shared.draining_rows = self.role.grouped && matches!(work, Work::Batch(..));
-                return Ok(Some(work));
+                return Ok(Some(shared.handoff(work, self.role)));
             }
             // A stop request cannot wait for a lifecycle mutation blocked
             // on the receiver. Unpark retains its permit even when close()
@@ -397,6 +419,7 @@ impl Producer {
             true
         });
         if first {
+            self.notify_input();
             self.endpoint.get().quarantine(py, &reason);
         }
     }
@@ -409,7 +432,7 @@ impl Producer {
             shared.closed = true;
             shared.running = false;
             shared.processing = false;
-            shared.draining_rows = false;
+            shared.held_batches = 0;
             shared.pending_commits = 0;
             let old = std::mem::replace(&mut shared.order, Order::new(self.capacity));
             self.changed.notify_all();
@@ -435,7 +458,7 @@ impl Producer {
             py.detach(|| {
                 let mut shared = self.lock();
                 shared.processing = false;
-                shared.draining_rows = false;
+                shared.held_batches = 0;
                 shared.last_progress = Instant::now();
                 shared.record_progress(worker);
                 self.changed.notify_all();
@@ -497,7 +520,13 @@ impl Producer {
             allows_segments: policy.as_ref().is_none_or(Compiled::allows_segments),
             suppress_client: !streaming && policy.as_ref().is_some_and(Compiled::suppress_client),
             grouped: policy.as_ref().is_some_and(Compiled::grouped),
+            drips: policy.as_ref().is_some_and(Compiled::drips),
         };
+        if role.drips && role.resumable {
+            return Err(PyValueError::new_err(
+                "frame-locked duplex cannot defer segment commits",
+            ));
+        }
         let delivery = endpoint.get().deadline()?.saturating_sub(monotonic()?);
         let processor = policy.as_ref().map(|p| p.processor);
         let worker = Worker::new(py, policy)?;
@@ -558,7 +587,7 @@ impl Producer {
         let request = Request::read(request_data, self.role.stage)?;
         // The inline reply holds exactly one packet for the entire request.
         // Even single-row callbacks can produce audio followed by a marker.
-        if self.role.grouped && request.return_data {
+        if (self.role.grouped || self.role.drips) && request.return_data {
             return Err(PyValueError::new_err(
                 "grouped streams cannot use the single inline payload slot",
             ));
@@ -640,6 +669,10 @@ impl Producer {
                 shared.order.reserve(req_ids)
             };
             self.notify();
+            drop(shared);
+            if matches!(token, Ok(id) if id != 0) {
+                self.notify_input();
+            }
             token.map_err(PyRuntimeError::new_err)
         });
         if let Err(error) = &result {
@@ -727,6 +760,11 @@ impl Producer {
         let mut ids = strings(req_ids)?;
         ids.sort_unstable();
         let start = self.role.synchronous_terminal.then(Instant::now);
+        let deadline = self
+            .role
+            .drips
+            .then(|| self.endpoint.get().deadline())
+            .transpose()?;
         let (count, wait) = self.edit_until(py, start, |shared| {
             let mut terminals = Vec::new();
             let mut wait = Vec::new();
@@ -767,7 +805,7 @@ impl Producer {
             }
             let n = terminals.len();
             if n != 0 {
-                shared.order.command(Command::Terminal(terminals));
+                shared.order.command(Command::Terminal(terminals, deadline));
             }
             Ok((n, wait))
         })?;
@@ -810,6 +848,8 @@ impl Producer {
                 self.endpoint.get().cancel_receiver(&req)?;
             }
             self.notify();
+            drop(shared);
+            self.notify_input();
             Ok::<_, PyErr>(())
         })?;
         self.endpoint.get().flush_releases(py)
@@ -911,6 +951,7 @@ impl Producer {
             return Ok(());
         }
         py.detach(|| self.endpoint.get().stop_senders());
+        self.notify_input();
         self.notify();
         if self.pump_thread.get().is_none() {
             let initial = py.detach(|| {

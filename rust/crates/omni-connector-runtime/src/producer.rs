@@ -393,6 +393,23 @@ impl<P, C> Order<P, C> {
         if let Some(epoch) = self.retiring.pop_front() {
             return Some(Work::Retire(epoch));
         }
+        self.pop_queued()
+    }
+
+    /// A window can still own the last operation of a withdrawn epoch.
+    /// Keep it in outstanding() until that operation is actually settled.
+    pub fn retiring(&self) -> impl Iterator<Item = &Epoch> {
+        self.retiring.iter()
+    }
+
+    pub fn settled(&mut self, epoch: &Epoch) {
+        if !self.finish(epoch) {
+            self.retiring.retain(|entry| entry != epoch);
+        }
+    }
+
+    /// Like pop(), but the caller coordinates retirement with its open IDs.
+    pub fn pop_queued(&mut self) -> Option<Work<P, C>> {
         loop {
             match self.queue.front()? {
                 Entry::Reserved(r) if r.payload.is_none() && self.owns_live_row(r) => return None,

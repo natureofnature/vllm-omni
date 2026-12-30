@@ -183,7 +183,10 @@ impl Projection {
             || fish
             || matches!(nodes[0].role(), ASR | JOY)
             || nodes[0].role() == ("personaplex", "ar")
-            || nodes[0].processor.as_deref() == Some(QWEN3_STREAM) && nodes.len() == 3;
+            || matches!(
+                nodes[0].processor.as_deref(),
+                Some(QWEN3_STREAM | nemotron::THINKER)
+            ) && nodes.len() == 3;
         if nodes.iter().any(|n| n.session != session)
             || !(session == "turn" && !fish || session == "duplex" && duplex)
         {

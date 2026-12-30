@@ -9,6 +9,7 @@ mod bridge;
 mod diffusion;
 pub(crate) use diffusion::validate_worker_frame;
 mod minicpm;
+mod nemotron;
 mod omni;
 pub(crate) mod ops;
 mod qwen25;
@@ -50,7 +51,10 @@ struct Config<'a, 'py> {
 /// The production pump can lend its token prefix directly. Replays read
 /// the supplied request and optionally inject a deterministic timestamp.
 pub(crate) enum Origin<'a> {
-    Live(&'a [i64]),
+    Live {
+        history: &'a [i64],
+        accepted: &'a [i64],
+    },
     Replay(Option<f64>),
 }
 
@@ -62,6 +66,7 @@ struct Step<'a, 'py> {
     new_token_ids: Option<&'a Bound<'py, PyAny>>,
     observed_at: Option<f64>,
     history: Option<&'a [i64]>,
+    accepted: Option<&'a [i64]>,
     counts: &'a mut Counts,
 }
 
@@ -83,6 +88,12 @@ trait StagePolicy: Send + Sync {
     }
     fn allows_segments(&self) -> bool {
         true
+    }
+    fn drips(&self) -> bool {
+        false
+    }
+    fn terminal_backlog(&self, _stream: &str) -> usize {
+        0
     }
     fn terminal_sent(&self, _stream: &str) -> bool {
         false
@@ -198,6 +209,12 @@ impl Compiled {
     pub(crate) fn suppress_client(&self) -> bool {
         self.policy.suppress_client()
     }
+    pub(crate) fn drips(&self) -> bool {
+        self.policy.drips()
+    }
+    pub(crate) fn terminal_backlog(&self, stream: &str) -> usize {
+        self.policy.terminal_backlog(stream)
+    }
     pub(crate) fn terminal_sent(&self, stream: &str) -> bool {
         self.policy.terminal_sent(stream)
     }
@@ -215,9 +232,9 @@ impl Compiled {
         new_token_ids: Option<&Bound<'py, PyAny>>,
         origin: Origin<'_>,
     ) -> PyResult<Payload<'py>> {
-        let (history, observed_at) = match origin {
-            Origin::Live(history) => (Some(history), None),
-            Origin::Replay(stamp) => (None, stamp),
+        let (history, accepted, observed_at) = match origin {
+            Origin::Live { history, accepted } => (Some(history), Some(accepted), None),
+            Origin::Replay(stamp) => (None, None, stamp),
         };
         if observed_at.is_some_and(|now| !now.is_finite() || now < 0.0) {
             return Err(PyValueError::new_err("invalid policy replay timestamp"));
@@ -233,6 +250,7 @@ impl Compiled {
             new_token_ids,
             observed_at,
             history,
+            accepted,
             counts: &mut self.counts,
         });
         match &result {
@@ -385,11 +403,16 @@ impl InputPolicy {
     }
 
     #[getter]
+    fn wants_next_stage_hf_config(&self) -> bool {
+        self.context == Some(registry::Context::Hf)
+    }
+
+    #[getter]
     fn wants_sampling_params(&self) -> bool {
         self.policy.wants_sampling_params()
     }
 
-    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false,streaming_context=None,target_model_config=None,sampling_params=None))]
+    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false,streaming_context=None,target_model_config=None,sampling_params=None,next_stage_hf_config=None))]
     #[allow(clippy::too_many_arguments)]
     fn transform<'py>(
         slf: &Bound<'py, Self>,
@@ -401,6 +424,7 @@ impl InputPolicy {
         streaming_context: Option<&Bound<'py, PyAny>>,
         target_model_config: Option<&Bound<'py, PyAny>>,
         sampling_params: Option<&Bound<'py, PyAny>>,
+        next_stage_hf_config: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Drop the Python borrow before entering tokenizers or model code.
         // A synchronous callback may invoke the same processor recursively.
@@ -441,7 +465,11 @@ impl InputPolicy {
                     streaming,
                     snapshot: new_prompt_len_snapshot,
                     multimodal: requires_multimodal_data,
-                    target: target_model_config,
+                    target: if context == Some(registry::Context::Hf) {
+                        next_stage_hf_config
+                    } else {
+                        target_model_config
+                    },
                     sampling: sampling_params,
                     context: streaming_context,
                 }),

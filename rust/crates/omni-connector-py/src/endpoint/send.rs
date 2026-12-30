@@ -4,8 +4,12 @@
 //! Ordered native delivery. Capacity is freed by acknowledging decisions;
 //! never wait for a slot held by our own unobserved cohort.
 
+mod window;
+pub(super) use window::Writer;
+pub(crate) use window::{Progress, Window};
+
 use super::{lock, Endpoint};
-use omni_connector_runtime::{Id, Outcome, Request};
+use omni_connector_runtime::{Id, Outcome, Request, SendProgress};
 use omni_connector_shm::transfer::monotonic;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -51,19 +55,19 @@ impl Endpoint {
     }
 
     fn ordered(&self, items: Vec<Delivery>) -> PyResult<Vec<Decision>> {
-        let _writer = lock(&self.sender);
+        let _writer = self.sender.acquire()?;
         let mut cohort = Cohort {
             pending: VecDeque::new(),
             decisions: (0..items.len()).map(|_| Decision::Skipped).collect(),
         };
-        let mut result = Ok(());
-        for (index, mut item) in items.into_iter().enumerate() {
-            let data = Arc::new(std::mem::take(&mut item.data));
-            if let Err(error) = self.submit(&mut cohort, index, &item, data) {
-                result = Err(error);
-                break;
+        let mut result = catch_unwind(AssertUnwindSafe(|| {
+            for (index, mut item) in items.into_iter().enumerate() {
+                let data = Arc::new(std::mem::take(&mut item.data));
+                self.submit(&mut cohort, index, &item, data)?;
             }
-        }
+            Ok(())
+        }))
+        .unwrap_or_else(|_| Err(PyRuntimeError::new_err("native admission panicked")));
         // Even a fatal admission error cannot abandon already accepted I/O.
         while let Some((index, op)) = cohort.pending.pop_front() {
             let settled = self.settle(op).map(|d| cohort.decisions[index] = d);
@@ -133,12 +137,29 @@ impl Endpoint {
             }
             let begin = Instant::now();
             self.stats.stalls.fetch_add(1, Relaxed);
-            let retry = if let Some((slot, accepted)) = cohort.pending.pop_front() {
-                cohort.decisions[slot] = self.settle(accepted)?;
-                true
-            } else {
-                self.engine
-                    .wait_send_space(item.deadline, Some((&stream, op.0, &item.key)))
+            // A stalled FIFO head cannot hold a slot already settled for
+            // another stream. Keep admissions and result slots in input order.
+            let retry = match self.engine.wait_send_progress(
+                cohort.pending.iter().map(|entry| entry.1),
+                Some(item.deadline),
+                &[(&stream, op.0, &item.key)],
+            ) {
+                SendProgress::Completed(id) => {
+                    let i = cohort
+                        .pending
+                        .iter()
+                        .position(|entry| entry.1 == id)
+                        .ok_or_else(|| PyRuntimeError::new_err("foreign send completion"))?;
+                    let decision = self.settle(id);
+                    let (slot, _) = cohort.pending.remove(i).unwrap();
+                    cohort.decisions[slot] = decision?;
+                    true
+                }
+                SendProgress::Space => true,
+                SendProgress::Closed | SendProgress::Expired => false,
+                SendProgress::Unknown(_) => {
+                    return Err(PyRuntimeError::new_err("missing native send decision"))
+                }
             };
             self.stats
                 .stall_ns

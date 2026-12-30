@@ -723,3 +723,94 @@ for atomic in (False, True):
             assert not pump.is_alive()
 """
     subprocess.run([sys.executable, "-c", script], timeout=60, check=True)
+
+
+@pytest.mark.parametrize("held_index", [0, 1])
+def test_oversized_cohort_refills_after_any_owned_completion_in_order(native, held_index):
+    scope = uuid.uuid4().hex
+    opts = dict(wakeup_scope=scope, rust_send_slots=2, max_send_retries=10000, delivery_timeout_s=0.5)
+    tx = native.Endpoint(0, "ar", True, opts, 1)
+    peer = native.ShmBackend(scope, 1, False)
+    blocker = "ab"[held_index]
+    lock = Path("/dev/shm", f"shm_{peer.name(f'{blocker}_0_0')}_lockfile.lock")
+    try:
+        items = [(k, tx.activate(k, k), f"{k}_0_0", k.encode(), None) for k in "abcd"]
+        with lock.open("xb+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            results = tx.deliver(items)
+        assert len(results) == len(items)
+        for (req, epoch, key, data, _), (decision, detail) in zip(items, results, strict=True):
+            if req == blocker:
+                assert decision == "failed" and "expired" in detail
+                assert peer.claim(key)[0] == "miss"
+            else:
+                assert decision == "delivered" and detail is None
+                assert peer.claim(key)[:2] == ("claimed", data)
+            assert tx.retire(req, epoch)
+        assert tx.counters()["send_errors"] == 1
+        assert tx.counters()["sent"] == 3
+    finally:
+        lock.unlink(missing_ok=True)
+        peer.close()
+        assert tx.close() == "clean"
+
+
+@pytest.mark.parametrize("action", ["release", "deadline", "close", "quarantine"])
+def test_saturated_cohort_waits_for_progress_preserving_fifo_and_result_slots(native, action):
+    from contextlib import ExitStack
+
+    scope = uuid.uuid4().hex
+    opts = dict(wakeup_scope=scope, rust_send_slots=2, max_send_retries=100000, delivery_timeout_s=5.0)
+    tx = native.Endpoint(0, "ar", True, opts, 1)
+    peer = native.ShmBackend(scope, 1, False)
+    try:
+        # Force a key collision when b is released. A remains blocked.
+        assert peer.publish(0, "b_0_0", b"original")[0] == "published"
+        with ThreadPoolExecutor(1) as pool, ExitStack() as gates:
+            locks = []
+            for k in "ab":
+                lock = Path("/dev/shm", f"shm_{peer.name(f'{k}_0_0')}_lockfile.lock")
+                gates.callback(lock.unlink, missing_ok=True)
+                held = gates.enter_context(lock.open("ab+"))
+                fcntl.flock(held, fcntl.LOCK_EX)
+                locks.append(held)
+            items: list[tuple[str, int, str, bytes, float | None]] = [
+                (k, tx.activate(k, k), f"{k}_0_0", k.encode(), None) for k in "ab"
+            ]
+            a = items[0][1]
+            if action == "deadline":
+                items.append(("a", a, "a_0_1", b"later", 0.0))
+            else:
+                items.append(("c", tx.activate("c", "c"), "c_0_0", b"c", None))
+                items.append(("a", a, "a_0_1", b"later", None))
+            pending = pool.submit(tx.deliver, items)
+            _until(lambda: tx.counters()["stalls"] > 0)
+            assert tx.counters()["submitted"] == 2 and not pending.done()
+            if action == "close":
+                assert tx.close() == "clean"
+                assert pending.result(5) == [("skipped", None)] * len(items)
+            elif action == "quarantine":
+                tx.quarantine("external failure")
+                with pytest.raises(RuntimeError, match="quarantined"):
+                    pending.result(5)
+            else:
+                locks[1].close()
+                if action == "release":
+                    _until(lambda: peer.claim("c_0_0")[:2] == ("claimed", b"c"))
+                    _until(lambda: tx.counters()["submitted"] == 4)
+                    assert not pending.done() and peer.claim("a_0_1")[0] == "miss"
+                    locks[0].close()
+                results = pending.result(5)
+                assert results[1][0] == "failed" and "AlreadyExists" in results[1][1]
+                assert peer.claim("b_0_0")[:2] == ("claimed", b"original")
+                if action == "release":
+                    assert results[0] == ("delivered", None)
+                    assert results[2:] == [("delivered", None)] * 2
+                    assert peer.claim("a_0_0")[:2] == ("claimed", b"a")
+                    assert peer.claim("a_0_1")[:2] == ("claimed", b"later")
+                else:
+                    assert results[0][0] == "skipped"
+                    assert results[2][0] == "failed" and "admission expired" in results[2][1]
+    finally:
+        assert tx.close() == ("quarantined" if action == "quarantine" else "clean")
+        peer.close()

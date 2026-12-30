@@ -66,7 +66,10 @@ impl Worker {
             false,
             state.index,
             None,
-            crate::policy::Origin::Live(&state.history.ids),
+            crate::policy::Origin::Live {
+                history: &state.history.ids,
+                accepted: &[],
+            },
         )?
         else {
             return Ok(None);

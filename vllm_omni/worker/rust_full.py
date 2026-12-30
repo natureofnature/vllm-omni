@@ -184,6 +184,7 @@ class NativeInputProcessor:
         signature = inspect.signature(self.__call__)
         optional = {
             "target_model_config": self.engine_only and self._engine_policy.wants_target_model_config,
+            "next_stage_hf_config": self.engine_only and self._engine_policy.wants_next_stage_hf_config,
             "sampling_params": self.engine_only and self._engine_policy.wants_sampling_params,
         }
         return signature.replace(parameters=[p for p in signature.parameters.values() if optional.get(p.name, True)])
@@ -205,6 +206,7 @@ class NativeInputProcessor:
         streaming_context: Any = None,
         *,
         target_model_config: Any = None,
+        next_stage_hf_config: Any = None,
         sampling_params: Any = None,
     ) -> list[Any] | dict[str, Any] | None:
         streaming = bool(getattr(streaming_context, "enabled", False))
@@ -217,6 +219,7 @@ class NativeInputProcessor:
                 requires_multimodal_data=requires_multimodal_data,
                 streaming_context=streaming_context,
                 target_model_config=target_model_config,
+                next_stage_hf_config=next_stage_hf_config,
                 sampling_params=sampling_params,
             )
         states = streaming_context.bridge_states if streaming else {}
@@ -362,6 +365,8 @@ class RustFullDataPlane:
         self._transport = self._route.needs_transport and not self.tp_follower
         extra = _connector_extra(model_config, stage, self._route, self._width) if self._transport else None
         self._ordered = extra is not None and "runtime_links" in extra
+        if extra is not None:
+            self._route.validate_options(model_config, extra)
         self._provider_links = describe_links(native, self._route, stage, extra) if extra is not None else {}
         self._can_send = self._route.outbound is not None and not self.tp_follower
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
@@ -900,6 +905,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     descriptions = []
     live_providers = []
+    options: dict[int, dict[str, Any]] = {}
     edges: dict[tuple[int, int], tuple[str, bool | None, bool]] = {}
     for stage, pool in enumerate(pools):
         replicas = list(pool.live_replica_ids())
@@ -909,6 +915,8 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         providers = {}
         if route.needs_transport:
             extra = _connector_extra(model, stage, route)
+            options[stage] = extra
+            route.validate_options(model, extra, options[route.inbound[0]] if route.inbound is not None else None)
             providers = describe_links(native, route, stage, extra)
             signature = (extra["wakeup_scope"], bool(extra.get("atomic_chunk_shm")), bool(model.async_chunk))
             # An atomic SHM link can be adjacent to a store link. Compare
