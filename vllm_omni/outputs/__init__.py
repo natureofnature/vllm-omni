@@ -109,8 +109,8 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
     # AR full-payload steps: executed input-token range [start, end) per request.
     # Absent for one-shot generation, which keeps append/replace accumulation.
     full_payload_token_ranges: dict[str, tuple[int, int]] | None = None
-    # Keys replaced by the prefix-cache merge for each request. Only those
-    # tensors may contain rows from before this step.
+    # Fields adjusted by local prefix assembly or the joint Mooncake cache.
+    # Their first position is end minus row count, including trimmed replays.
     full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None
     # Per-request serialized capture payloads, indexed by req_index; ``None`` = off.
     action_capture_payloads: list[bytes | None] | None = None

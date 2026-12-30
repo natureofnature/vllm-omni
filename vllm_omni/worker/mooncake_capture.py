@@ -4,15 +4,16 @@
 
 The connector owns restored rows and save buffers. This bridge snapshots the
 step's token positions before sampling advances them, and rewrites the two
-Thinker capture fields before the ordinary Thinker-to-Talker handoff. It stays
-on the worker side because it reads ``req_states``, writes per-row output
-channels and needs ``is_warmup_request``.
+Thinker capture fields before the ordinary Thinker-to-Talker handoff.
+``rust_full`` owns the row rewrite. The connector still authorizes each
+attempt under its lock and owns the restored rows and save buffers.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -26,7 +27,7 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.kv_transfer.mooncake.connector import OmniMooncakeStoreConnector
     from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
-    from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
+    from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin, PrefixCacheRewrite
 
 OutputFinalizer = Callable[["OmniModelRunnerOutput"], "OmniModelRunnerOutput"]
 
@@ -77,27 +78,50 @@ class MooncakeOutputRewrite:
             if channel and row < len(channel):
                 channel[row] = {}
 
-    def apply(self, output: OmniModelRunnerOutput) -> None:
+    def apply(
+        self,
+        output: OmniModelRunnerOutput,
+        *,
+        snapshots: ModuleType | None = None,
+        prefix: PrefixCacheRewrite | None = None,
+    ) -> None:
         if self._consumed:
             raise RuntimeError("Mooncake output step was already consumed")
         self._consumed = True
+        try:
+            if snapshots is not None:
+                snapshots.rewrite_mooncake_captures(output, self.rows, self.connector, torch.Tensor)
+            else:
+                self._apply_python(output)
+        except BaseException:
+            # The next finalizer hasn't taken its step. Once it starts, the
+            # prefix cache owns release even if materialization itself fails.
+            if prefix is not None:
+                prefix.discard()
+            raise
+
+    def _apply_python(self, output: OmniModelRunnerOutput) -> None:
         keys = {"embedding": "hidden_states.layer_0", "hidden": f"hidden_states.layer_{self.connector.hidden_layer}"}
         channels = (output.inter_stage_outputs, output.pooler_output, output.multimodal_outputs)
         for entry in self.rows:
             if output.request_errors and entry.req_id in output.request_errors:
                 continue
-            payloads: list[dict[str, Any]] = []
+            payloads: dict[int, dict[str, Any]] = {}
             for channel in channels:
                 payload = channel[entry.row] if channel and entry.row < len(channel) else None
                 if isinstance(payload, dict) and payload:
-                    payloads.append(payload)
-            source = next((payload for payload in payloads if all(key in payload for key in keys.values())), None)
+                    payloads[id(payload)] = payload
+            source = next(
+                (payload for payload in payloads.values() if all(key in payload for key in keys.values())), None
+            )
             try:
                 if source is None:
                     raise ValueError("Missing Thinker captures for Mooncake")
                 values = {name: source[key] for name, key in keys.items()}
                 if any(not isinstance(value, torch.Tensor) or value.device.type != "cpu" for value in values.values()):
                     raise ValueError("Mooncake output rewrite requires CPU Thinker captures")
+                if any(value.ndim == 0 for value in values.values()):
+                    raise ValueError("Mooncake captures require a row dimension")
                 captures = cast(dict[str, torch.Tensor], values)
                 merged = self.connector.capture_step(
                     entry.req_id, entry.attempt_id, entry.start_token, entry.prompt_len, captures
@@ -106,23 +130,49 @@ class MooncakeOutputRewrite:
                 # Restored objects are validated before the forward. An
                 # invalid fresh capture is a request error, never a reason
                 # to send incomplete conditioning or terminate healthy rows.
-                if output.request_errors is None:
-                    output.request_errors = {}
-                output.request_errors[entry.req_id] = str(exc)
+                if self.connector.current_attempt(entry.req_id) == entry.attempt_id:
+                    if output.request_errors is None:
+                        output.request_errors = {}
+                    output.request_errors[entry.req_id] = str(exc)
                 self._discard_row(output, entry.row)
                 continue
             if merged is None:
                 # D2H can finish after cancellation or request-ID reuse.
                 self._discard_row(output, entry.row)
                 continue
-            for payload in payloads:
-                for name, key in keys.items():
+            # A successful capture is committed. A preempted stream can
+            # resume from this watermark before the output thread returns.
+            replacements = {key: merged[name] for name, key in keys.items()}
+            changed = frozenset(key for name, key in keys.items() if len(replacements[key]) != len(captures[name]))
+            if changed:
+                stamped = dict(output.full_payload_prefix_cache_keys or {})
+                stamped[entry.req_id] = changed | stamped.get(entry.req_id, frozenset())
+                output.full_payload_prefix_cache_keys = stamped
+            for payload in payloads.values():
+                if any(
+                    other is payload and row != entry.row
+                    for channel in channels
+                    if channel
+                    for row, other in enumerate(channel)
+                ):
+                    copy = payload.copy()
+                    for channel in channels:
+                        if channel and entry.row < len(channel) and channel[entry.row] is payload:
+                            channel[entry.row] = copy
+                    payload = copy
+                for key, value in replacements.items():
                     if key in payload:
-                        payload[key] = merged[name]
+                        payload[key] = value
 
-    def finalize(self, base: OutputFinalizer | None) -> OutputFinalizer:
+    def finalize(
+        self,
+        base: OutputFinalizer | None,
+        *,
+        snapshots: ModuleType | None = None,
+        prefix: PrefixCacheRewrite | None = None,
+    ) -> OutputFinalizer:
         def finish(output: OmniModelRunnerOutput) -> OmniModelRunnerOutput:
-            self.apply(output)
+            self.apply(output, snapshots=snapshots, prefix=prefix)
             return output if base is None else base(output)
 
         return finish

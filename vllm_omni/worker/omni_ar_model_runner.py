@@ -488,8 +488,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # The raw forward cannot publish this state: make_omni_output()
             # above creates the current feedback frame.
             self.model_state.run_postprocess(text_hidden, input_batch, multimodal_outputs)
-        prefix_cache_rewrite = self._prefix_cache_save_mrv2(input_batch, text_hidden, multimodal_outputs)
+        # Resolve the Mooncake attempt before acquiring a local cache step.
         mooncake_rewrite = snapshot_mooncake_output(self, input_batch)
+        prefix_cache_rewrite = self._prefix_cache_save_mrv2(input_batch, text_hidden, multimodal_outputs)
 
         uses_scheduler_speculative_payload = self._uses_scheduler_speculative_payload()
         if (
@@ -695,7 +696,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if mooncake_rewrite is not None:
             if finalize_multimodal is not None or streaming_audio is not None:
                 raise ValueError("Mooncake Thinker captures cannot use model-owned output materialization")
-            finalize_output = mooncake_rewrite.finalize(finalize_output)
+            finalize_output = mooncake_rewrite.finalize(
+                finalize_output, snapshots=snapshots, prefix=prefix_cache_rewrite
+            )
         defer_full_payload_d2h = (
             need_pooler
             and not (snapshots is not None and isinstance(multimodal_outputs, _PACKED_TYPES))

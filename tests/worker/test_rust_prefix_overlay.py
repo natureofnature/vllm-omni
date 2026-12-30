@@ -229,13 +229,15 @@ def test_mooncake_then_prefix_then_publish(native, cancelled):
             for rows in (out.inter_stage_outputs, out.pooler_output, out.multimodal_outputs):
                 assert rows[0]["hidden_states.layer_0"] is merged
                 assert rows[0]["hidden_states.layer_24"].shape == (6, 2)
-            assert out.full_payload_prefix_cache_keys == {"a": frozenset({"hidden_states.layer_0"})}
+            assert out.full_payload_prefix_cache_keys == {
+                "a": frozenset({"hidden_states.layer_0", "hidden_states.layer_24"})
+            }
         return out
 
     finish = prefix.MRv2PrefixCacheMixin._prefix_cache_output_finalizer(
         local, publish, mergeable=True, snapshots=native
     )
-    assert external.finalize(finish)(output) is output
+    assert external.finalize(finish, snapshots=native, prefix=local)(output) is output
     with pytest.raises(RuntimeError, match="already consumed"):
         local.discard()
 

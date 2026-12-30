@@ -56,7 +56,8 @@ prompt positions: the input embeddings and the hidden states of
 | `OmniMooncakeStoreConnector`, scheduler role | Engine core | Lookup deadlines, recovery bypass, load-attempt tokens, cancellation notices |
 | `JointStoreWorker` | Worker rank 0 | Joint KV/HS lookup over the native lookup channel |
 | `OmniMooncakeStoreConnector`, worker role | Worker | HS reads and writes, staging budget, restored rows, receive completion |
-| `vllm_omni/worker/mooncake_capture.py` | Worker | Step snapshots and the Thinker capture rewrite before output publication |
+| `vllm_omni/worker/mooncake_capture.py` | Worker | Step snapshots, finalizer order and the reference Thinker capture rewrite |
+| `rust/crates/omni-connector-py/src/mooncake.rs` | Worker with `rust_full` | Capture selection, validation, callback dispatch and output row updates |
 
 With vLLM's extensible KV allocation, warmup runs before the native connector
 is activated. The local capture pool can be created earlier, but promotion is
@@ -158,6 +159,30 @@ before its first computed token. Each prompt row reaches Talker once, in order:
 the restored prefix is consumed once, a replayed final prompt token replaces
 its restored row, and a delivered-row watermark drops rows that an earlier,
 preempted attempt already handed to Talker.
+
+With joint KV/HS capture enabled, the runner snapshots the attempt and
+token positions before sampling. After the host copy, the rewrite visits
+requests in batch order. It selects the first channel containing both
+Thinker tensors and passes those tensors to `capture_step` without copying
+them. The `rust_full` backend requires the native capture adapter at startup.
+The other backends use the Python rewrite. Both use the same Python
+connector for attempt state, `RequestHS` assembly, save budgets and promotion.
+
+A successful `capture_step` under the connector lock commits the delivered
+watermark. A resume on the same stream must retain those rows. A cancelled
+or superseded attempt returns no capture. Its output row and sampled tokens
+are cleared before the local cache overlay. A malformed stale capture cannot
+fail a replacement attempt. Publication after this commit relies on the
+sender's output reservation. The native producer fences abort and reuse by
+generation. An unexpected rewrite exception discards the still-pending
+local prefix step.
+
+For external-only hits and preemption replay, every capture whose row
+count changed is added to `full_payload_prefix_cache_keys`. The accumulator
+locates those fields at `end - rows`. For example, after delivering
+`[0, 5)`, replaying `[0, 4)` emits no rows, and computing `[4, 9)`
+contributes only `[5, 9)`. Unchanged fields keep the scheduler's start
+position. The local overlay can add its own keys afterward.
 
 ### Save
 
@@ -357,7 +382,9 @@ No universal performance improvement is assumed.
 
 CPU tests cover HS encoding and row assembly (`tests/distributed/test_mooncake_thinker_captures.py`),
 the connector protocol (`tests/distributed/test_mooncake_connector.py`), the
-runner rewrite (`tests/worker/test_mooncake_capture.py`), and configuration
+runner rewrite (`tests/worker/test_mooncake_capture.py`), native and reference
+publication over CPU SHM with a simulated store
+(`tests/worker/test_rust_mooncake_capture.py`), and configuration
 (`tests/engine/test_map_offload_config.py`). The connector tests include a
 stalled lookup driven through the production AR scheduler and the pinned
 lookup client, saves waiting for KV on real worker threads, completion records

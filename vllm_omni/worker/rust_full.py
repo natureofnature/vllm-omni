@@ -82,6 +82,7 @@ def _extension() -> Any:
         "encode_payload",
         "decode_payload",
         "SnapshotPlan",
+        "rewrite_mooncake_captures",
         "copy_prepacked_output",
         "row_snapshot_partitioned",
         "copy_row_snapshot",
@@ -103,6 +104,9 @@ def _extension() -> Any:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
     if getattr(native, "CONTROLLER_COUNTER_ABI", None) != 2:
         raise RuntimeError("Incompatible rust_full extension (controller ABI 2 required)")
+    capture_api = getattr(native, "MOONCAKE_CAPTURE_API_VERSION", None)
+    if type(capture_api) is not int or capture_api != 1:
+        raise RuntimeError("Incompatible rust_full extension (Mooncake capture ABI 1 required)")
     if not hasattr(native.StageRoute, "duplex_language"):
         raise RuntimeError("Incompatible rust_full extension (duplex language admission required)")
     if not hasattr(native.StageRoute, "source_tp"):

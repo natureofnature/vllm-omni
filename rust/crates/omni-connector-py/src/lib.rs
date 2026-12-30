@@ -107,6 +107,7 @@ fn claim_batch(
 mod codec;
 mod endpoint;
 mod kv;
+mod mooncake;
 mod policy;
 mod producer;
 mod provider;
@@ -142,6 +143,7 @@ fn _omni_shm(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(xgmi::_attest_xgmi, module)?)?;
     provider::register(module)?;
     kv::register(module)?;
+    mooncake::register(module)?;
     module.add_function(wrap_pyfunction!(codec::encode_payload, module)?)?;
     module.add_function(wrap_pyfunction!(codec::decode_payload, module)?)?;
     module.add_class::<ShmBackend>()?;
