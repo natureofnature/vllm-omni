@@ -67,6 +67,7 @@ class _CodecPool:
 
 def _orchestrator(output_kind=RequestOutputKind.DELTA, *, registered=True, replica_id=2, final_stage_id=1):
     obj = Orchestrator.__new__(Orchestrator)
+    obj._preparing_worker_frames = {}
     obj.stage_pools = [
         SimpleNamespace(final_output=False, schedule_release_request_resources=lambda request_ids: None),
         _CodecPool(output_kind, registered, replica_id),
@@ -264,7 +265,7 @@ async def test_first_audio_flush_uses_set_with_real_raw_terminal_handlers(termin
     await obj._route_upstream_first_audio(0, 0, _raw(first=True, samples=(10, 11)))
 
     obj._finish_raw_terminal_requests.assert_awaited_once()
-    stage, replica, terminals = obj._finish_raw_terminal_requests.await_args.args
+    stage, replica, terminals = obj._finish_raw_terminal_requests.await_args_list[0].args
     assert (stage, replica) == (1, 2)
     assert isinstance(terminals, set)
     assert terminals == ({"r"} if terminal else set())
