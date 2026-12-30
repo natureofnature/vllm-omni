@@ -1394,6 +1394,20 @@ impl StageRoute {
         self.inbound().is_some() || self.outbound().is_some()
     }
 
+    /// A pure text prompt edge has no worker pumps or transport even
+    /// when tensor-parallel workers produce its engine output.
+    #[getter]
+    fn prompt_handoff(&self) -> Option<&'static str> {
+        let p = self.projection.as_ref()?;
+        let link = p.incoming.or(p.outgoing)?;
+        let input = link.edge.input()?;
+        (link.source == 0
+            && link.target == 1
+            && !self.needs_transport()
+            && std::ptr::eq(input, &MING_FLASH_INPUT))
+        .then_some(input.path)
+    }
+
     /// H3 assembles complete conditioning only on TP rank zero. Other
     /// worker models need a separately verified gather or receive fanout.
     #[getter]

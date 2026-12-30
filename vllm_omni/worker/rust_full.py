@@ -905,6 +905,23 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         _verify_prewarm(native, route.prewarm, prewarm)
         routes.append(route)
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
+    if any(route.prompt_handoff is not None for route in routes):
+        from vllm_omni.worker.rust_prompt import PromptStage
+        from vllm_omni.worker.rust_request import check_request_ranks, request_edge
+
+        for index, pool in enumerate(pools):
+            config = pool.stage_vllm_config
+            edge = request_edge(config)
+            if (
+                not isinstance(edge, PromptStage)
+                or edge.route.stage != index
+                or list(pool.live_replica_ids()) != [0]
+                or (local_stages and local_stages[index].parallel_config.tensor_parallel_size != edge.width)
+            ):
+                raise RuntimeError("inconsistent engine-only text deployment")
+            reports = await pool.collective_rpc(replica_id=0, method="get_omni_connector_coverage", timeout=30.0)
+            check_request_ranks(edge, config, reports)
+        return
     descriptions = []
     live_providers = []
     options: dict[int, dict[str, Any]] = {}

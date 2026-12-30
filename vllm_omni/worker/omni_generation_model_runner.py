@@ -280,14 +280,19 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._prev_step_idle = False
-        self._failed_optional_model_hooks: set[str] = set()
-        self._gen_model_output: Any = None
-        self._gen_input_batch: Any = None
-        # Placeholder for ExecuteModelState.hidden_states — allocated
-        # once and reused every step to avoid per-forward allocation.
-        self._dummy_hidden = torch.zeros(1, dtype=self.dtype, device=self.device)
-        self._retains_state_across_chunks = bool(getattr(self.model_config, "retains_state_across_chunks", False))
+        try:
+            self._prev_step_idle = False
+            self._failed_optional_model_hooks: set[str] = set()
+            self._gen_model_output: Any = None
+            self._gen_input_batch: Any = None
+            # Placeholder for ExecuteModelState.hidden_states — allocated
+            # once and reused every step to avoid per-forward allocation.
+            self._dummy_hidden = torch.zeros(1, dtype=self.dtype, device=self.device)
+            self._retains_state_across_chunks = bool(getattr(self.model_config, "retains_state_across_chunks", False))
+        except BaseException:
+            # Base initialization may already have installed worker-scoped tripwires.
+            self._remove_connector_probe()
+            raise
 
     def _call_optional_model_hook(self, name: str, *args: object) -> None:
         """Keep optional cache warmup failures from terminating the engine."""

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replica_id
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, worker_graph
 from vllm_omni.worker.rust_full import _digest, _extension, enabled
+from vllm_omni.worker.rust_prompt import PromptStage, check_prompt_ranks, prompt_coverage, prompt_stage
 from vllm_omni.worker.rust_sender import local_tp_rank
 
 logger = init_logger(__name__)
@@ -24,8 +25,10 @@ def request_edge(config: Any) -> Any:
     if model is None:
         return None
     graph = worker_graph(model)
-    if not graph or "collector" not in graph[-1]:
+    if not graph:
         return None
+    if "collector" not in graph[-1]:
+        return prompt_stage(config, graph)
     edge = _extension().RequestEdge.resolve(graph)
     if edge is None:
         raise ValueError("Missing registered native request edge")
@@ -85,6 +88,8 @@ def request_coverage(runner: Any) -> dict[str, Any]:
 
     native = _extension()
     edge = runner._native_request_edge
+    if isinstance(edge, PromptStage):
+        return prompt_coverage(runner, edge, native)
     config = runner.vllm_config
     rank, width = local_tp_rank(config.parallel_config)
     manager = getattr(runner, "kv_transfer_manager", None)
@@ -171,6 +176,10 @@ def _cache_report(edge: Any, spec: dict[str, Any], report: Any, stage: int, rank
 def check_request_ranks(edge: Any, config: Any, reports: Any) -> list[dict[str, Any]]:
     native = _extension()
     resolved = request_edge(config)
+    if isinstance(edge, PromptStage):
+        if not isinstance(resolved, PromptStage):
+            raise RuntimeError("Mismatched text prompt binding")
+        return check_prompt_ranks(resolved, reports, native)
     if resolved is None or edge.signature != resolved.signature:
         raise RuntimeError("Mismatched AR request edge")
     if not isinstance(reports, list) or len(reports) != edge.source_tp:
@@ -192,14 +201,11 @@ def bind_request_ranks(executor: Any, edge: Any) -> None:
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
+    width = edge.width if isinstance(edge, PromptStage) else edge.source_tp
     if isinstance(executor, MultiprocExecutor):
-        if (
-            executor.world_size != edge.source_tp
-            or executor.local_world_size != edge.source_tp
-            or executor.output_rank != 0
-        ):
+        if executor.world_size != width or executor.local_world_size != width or executor.output_rank != 0:
             raise RuntimeError("Native request edges require local TP with output rank zero")
-    elif not isinstance(executor, UniProcExecutor) or edge.source_tp != 1:
+    elif not isinstance(executor, UniProcExecutor) or width != 1:
         raise RuntimeError("Native request edges require a local executor")
     try:
         reports = executor.collective_rpc(_request_report, timeout=45)

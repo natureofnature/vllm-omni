@@ -345,9 +345,19 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             )
         try:
             if rust_full_enabled():
+                from vllm_omni.worker.rust_prompt import PromptStage
                 from vllm_omni.worker.rust_request import request_edge
 
                 self._native_request_edge = request_edge(self.vllm_config)
+                if (
+                    isinstance(self._native_request_edge, PromptStage)
+                    and os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1"
+                ):
+                    from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
+
+                    self._omni_connector_probe = WorkerTripwires(
+                        strict=True, processor=self._native_request_edge.route.prompt_handoff
+                    )
                 self._omni_data_plane = (
                     None
                     if self._native_request_edge is not None
