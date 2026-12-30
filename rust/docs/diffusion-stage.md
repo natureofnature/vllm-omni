@@ -21,12 +21,31 @@ A stage payload cannot turn a terminal KV error into a successful forward.
 | --- | --- | --- |
 | Wan 2.2 EG | Encode to denoise and decode | Receives `prompt_embeds` and any available negative embedding, image condition and conditioning metadata |
 | Wan 2.2 EGD | Encode to denoise, then denoise to decode | Uses the same conditioning contract and a second receipt for `latents`. The middle stage resolves its incoming source independently of its outgoing edge |
-| MiniMax H3 disaggregated and Turbo | AR encoder to DiT | Waits for `encoder_output` under the implicit wire key when the completion omits conditioning |
-| MiniMax H3 disaggregated decode, including the 16-card profile | AR encoder to DiT, then DiT to VAE | Uses the same implicit encoder key. Decoder options and latents use the model's inline handoff |
+| MiniMax H3 disaggregated and Turbo | AR encoder to DiT | The TP leader publishes `encoder_output` under a worker admission UUID. The DiT leader claims the terminal frame and broadcasts conditioning |
+| MiniMax H3 disaggregated decode, including the 16-card profile | AR encoder to DiT, then DiT to VAE | Uses the same verified encoder handoff. Decoder options and latents travel inline |
 
 The SHM and NIXL profile variants select their respective endpoint
 implementations. An unavailable provider fails at startup. The endpoint's
 own binary and device requirements still apply.
+
+### Startup and external routing
+
+The engine checks the complete local graph and all worker reports before
+accepting mixed-stage requests. Each stage has one local replica. Only an
+explicitly declared H3 worker edge can select the default SHM provider.
+Direct SHM and store peers compare their effective layout or store identity.
+For H3 each DiT rank verifies the actual encoder deployment. The leader also
+probes a NIXL source at its bound address and checks its incarnation. The
+engine retains the resulting authorization and binds each handoff to its
+own stream. A missing or changed binding is an error.
+
+A public `run()` call returning input for a later stage carries the actual
+data. The H3 encoder returns a terminal frame. Wan preserves the gathered
+fields inline on that step and skips publication on every rank. The next
+call validates the returned payload before admitting a new request and
+issues a fresh, internal inline receipt. Returned handles, endpoint
+addresses and receipts cannot select an existing connector object.
+These rules apply to both inline and subprocess clients.
 
 ### Explicit receipts
 
@@ -131,7 +150,7 @@ remote workers use a five-minute limit and check the death sentinel.
 Full-forward
 and stepwise runners release request state on both success and failure.
 
-Run `pytest tests/diffusion/test_native_stage_payload.py` with the compiled
+Run `pytest tests/diffusion/test_native_stage_payload.py tests/worker/test_rust_mixed_diffusion.py` with the compiled
 extension on the Python path. It exercises both directions of Python/Rust
 SHM interchange, sender rejection, stale handles, mesh agreement,
 cancellation, model handoffs and concurrent KV prefetch. Building with

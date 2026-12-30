@@ -49,6 +49,7 @@ from vllm_omni.engine import (
     PayloadSenderInfo,
 )
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
+from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
@@ -82,6 +83,7 @@ from vllm_omni.watermarking.utils import watermark_outputs
 
 if TYPE_CHECKING:
     from vllm_omni.engine.orchestrator import OrchestratorRequestState
+    from vllm_omni.worker.rust_diffusion import DiffusionBinding
 
 logger = init_logger(__name__)
 
@@ -378,6 +380,7 @@ class StagePool:
         self._audio_sample_rate_by_request: dict[str, int] = {}
         # Run requests' stage payloads that came back on the stage output instead of a connector.
         self._stage_payloads: dict[str, bytes] = {}
+        self._native_diffusion_binding: DiffusionBinding | None = None
         # Tracks which requests should apply watermarking
         self._request_watermarking: dict[str, bool] = {}
 
@@ -457,6 +460,8 @@ class StagePool:
     @property
     def takes_full_payload_input(self) -> bool:
         """Whether this stage receives each request's input as one full payload from the previous stage."""
+        if self._native_diffusion_binding is not None:
+            return self._native_diffusion_binding.worker_origin is not None
         # Diffusion stages have no vllm config.
         return self._stage_vllm_config is not None and uses_full_payload_input_coordinator(
             self._stage_vllm_config.model_config
@@ -1031,6 +1036,10 @@ class StagePool:
         if sender_client is None:
             return None
         return cast(StagePoolLLMClient, sender_client).get_payload_sender_info()
+
+    def returned_stage_payload(self, request_id: str) -> bytes | None:
+        """Only returned bytes can cross a public stage boundary."""
+        return self._stage_payloads.get(request_id)
 
     def release_bindings(self, request_ids: list[str]) -> None:
         """Drop route bindings for the given request ids in this stage."""
@@ -1778,9 +1787,13 @@ class StagePool:
                     "Diffusion list-prompt batch requests are no longer supported. "
                     "Submit multiple independent requests to use scheduler batching."
                 )
-            payload_sender_info = getattr(request, "payload_sender_info", None)
-            if payload_sender_info is not None:
-                submit_kwargs.setdefault("payload_sender_info", payload_sender_info)
+            binding = self._native_diffusion_binding
+            if binding is None:
+                payload_sender_info = getattr(request, "payload_sender_info", None)
+                if payload_sender_info is not None:
+                    submit_kwargs.setdefault("payload_sender_info", payload_sender_info)
+            elif binding.inputs and not submit_kwargs.get("stage_payload_receipt"):
+                raise NativeKVHandoffError("missing admission for verified native diffusion stage")
             # A reset is executed on the current holder so its worker releases KV and grants.
             session_id = session_id_of(params)
             resetting = session_id is not None and session_reset_requested(params)
@@ -1824,7 +1837,10 @@ class StagePool:
                 req_state.trace.start_stage(self.stage_id, replica_id, self.stage_type)
             client = self._diffusion_client(replica_id)
             self.maybe_update_watermarking_state(request_id, params)
-            await client.add_request_async(request_id, request, params, **submit_kwargs)
+            if binding is not None and binding.outputs and req_state.yield_stage_id == self.stage_id:
+                await client.add_request_async(request_id, request, params, return_stage_payload=True, **submit_kwargs)
+            else:
+                await client.add_request_async(request_id, request, params, **submit_kwargs)
             return replica_id
 
         if requested_replica_id is not None:

@@ -15,6 +15,19 @@ fn bad(message: impl Into<String>) -> PyErr {
 
 struct Encoder;
 
+/// Public run() inputs bypass the model runner. Require a complete
+/// conditioning payload before granting the resumed request a worker row.
+pub(crate) fn validate_worker_frame(frame: &Bound<'_, PyDict>) -> PyResult<()> {
+    if frame.len() != 2 || !frame.contains("meta")? {
+        return Err(bad("unexpected external diffusion worker payload"));
+    }
+    let value = frame
+        .get_item("encoder_output")?
+        .ok_or_else(|| bad("external diffusion worker payload has no encoder output"))?;
+    h3::normalize(&value)?;
+    Ok(())
+}
+
 pub(super) fn builder(_: &str, _: Config<'_, '_>) -> PyResult<Box<dyn StagePolicy>> {
     Ok(Box::new(Encoder))
 }

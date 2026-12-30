@@ -907,7 +907,13 @@ def _stage_message(prompt, inline, streaming, *, name="r", target=1, **kwargs):
             proc._engine = Engine()
             args = (msg["request_id"], msg["prompt"], msg["sampling_params"])
             assert msg.get("stage_payload_receipt") == kwargs.get("stage_payload_receipt")
-            relay = {"stage_payload_receipt": msg.get("stage_payload_receipt")}
+            assert msg.get("return_stage_payload", False) == kwargs.get("return_stage_payload", False)
+            assert msg.get("payload_sender_info") == kwargs.get("payload_sender_info")
+            relay = {
+                "stage_payload_receipt": msg.get("stage_payload_receipt"),
+                "return_stage_payload": msg.get("return_stage_payload", False),
+                "payload_sender_info": msg.get("payload_sender_info"),
+            }
             if streaming:
                 assert [value async for value in proc._process_streaming_request(*args, **relay)]
             else:

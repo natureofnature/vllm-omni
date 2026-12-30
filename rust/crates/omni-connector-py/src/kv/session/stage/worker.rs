@@ -174,7 +174,17 @@ pub(super) fn authorize<'py>(
     let (origin, encoded) = stage.vote(
         py,
         "stage worker binding",
-        (|| candidate(stage, edge.extract()?, provider.extract()?, report.cast()?))(),
+        (|| {
+            // Msgpack transports tuple arguments as lists.
+            let [source, target, replica] = edge.extract::<[u32; 3]>()?;
+            let [name, scope] = provider.extract::<[String; 2]>()?;
+            candidate(
+                stage,
+                (source, target, replica),
+                (name, scope),
+                report.cast()?,
+            )
+        })(),
         |(_, bytes)| vec![format!("{:x}", Sha256::digest(bytes))],
     )?;
     // The rank-zero probe can release the GIL. Use the agreed immutable

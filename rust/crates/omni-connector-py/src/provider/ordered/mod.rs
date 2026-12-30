@@ -28,6 +28,55 @@ use std::time::{Duration, Instant};
 const STARTUP: Duration = Duration::from_secs(30);
 
 impl super::NativeEndpoint {
+    /// Measure the effective provider contract on the endpoint owning
+    /// the I/O. A device handoff carries its exact peer separately.
+    pub(crate) fn payload_identity(
+        &self,
+        py: Python<'_>,
+        edge: (u32, u32),
+        local: u32,
+        scope: &str,
+    ) -> PyResult<Option<String>> {
+        let extra = self.config.bind(py);
+        let spec = Spec::parse(&self.name, extra)?;
+        if spec.stage.is_some_and(|s| s != local) || spec.scope.as_deref() != Some(scope) {
+            return Err(PyValueError::new_err(
+                "diffusion endpoint scope or stage mismatch",
+            ));
+        }
+        #[cfg(feature = "control-zmq")]
+        if let Kind::Nixl(cfg) = &spec.kind {
+            let live = self.get_connection_info(py)?;
+            if local == edge.0 {
+                let host = live
+                    .get_item("host")?
+                    .and_then(|v| v.extract::<String>().ok());
+                let port = live
+                    .get_item("zmq_port")?
+                    .and_then(|v| v.extract::<u16>().ok());
+                if host
+                    .as_deref()
+                    .is_none_or(|h| matches!(h, "" | "auto" | "0.0.0.0" | "*" | "::"))
+                    || !port.is_some_and(|p| p > 0)
+                {
+                    return Err(PyValueError::new_err("missing bound diffusion NIXL source"));
+                }
+            }
+            return Ok(Some(Identity::direct_nixl(
+                edge,
+                scope,
+                &cfg.backends,
+                cfg.max_payload,
+            )));
+        }
+        if !matches!(spec.kind, Kind::Shm | Kind::Store(_)) {
+            return Ok(None);
+        }
+        Ok(Some(
+            Identity::new(&self.name, edge.0, edge.1, scope, &spec, extra)?.shared,
+        ))
+    }
+
     /// Resolve a direct receiver's actual SHM or store settings with the
     /// same canonical identity used by ordered senders. NIXL verifies the
     /// sender's identity and incarnation through its control handshake.
@@ -38,15 +87,10 @@ impl super::NativeEndpoint {
         provider: (&str, &str),
         expected: &str,
     ) -> PyResult<()> {
-        let (source, target) = edge;
         let (name, scope) = provider;
-        let extra = self.config.bind(py);
-        let spec = Spec::parse(&self.name, extra)?;
         if self.name != name
-            || spec.stage.is_some_and(|s| s != target)
-            || spec.scope.as_deref() != Some(scope)
-            || !matches!(spec.kind, Kind::Shm | Kind::Store(_))
-            || Identity::new(name, source, target, scope, &spec, extra)?.shared != expected
+            || name == "NixlConnector"
+            || self.payload_identity(py, edge, edge.1, scope)?.as_deref() != Some(expected)
         {
             return Err(PyValueError::new_err(
                 "ordered diffusion provider identity mismatch",

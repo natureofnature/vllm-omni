@@ -133,6 +133,7 @@ class StagePoolDiffusionClient(StagePoolClient, Protocol):
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: PayloadSenderInfo | None = None,
         stage_payload_receipt: bytes | None = None,
+        return_stage_payload: bool = False,
     ) -> None: ...
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None: ...

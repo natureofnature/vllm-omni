@@ -6,6 +6,8 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
+const VERSION: u8 = 3;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StageReceipt {
@@ -115,7 +117,7 @@ impl StageTransfer {
             None
         };
         let receipt = StageReceipt {
-            version: 3,
+            version: VERSION,
             publication,
             request: request.to_owned(),
             from: self.stage,
@@ -189,7 +191,7 @@ impl StageTransfer {
     ) -> PyResult<StageReceipt> {
         let record: StageReceipt = serde_json::from_slice(raw.cast::<PyBytes>()?.as_bytes())
             .map_err(|e| invalid(e.to_string()))?;
-        if record.version != 3
+        if record.version != VERSION
             || record.request != wire
             || record.from != from
             || record.to != to
@@ -232,4 +234,32 @@ impl StageTransfer {
         }
         Ok(record)
     }
+}
+
+/// Mint an inline-only decision. No provider can be consulted when an
+/// optional field is absent from a caller-returned stage payload.
+pub(super) fn inline<'py>(
+    prompt: &Bound<'py, PyDict>,
+    request: &str,
+    source: u32,
+    target: u32,
+    fields: Vec<String>,
+) -> PyResult<(Bound<'py, PyDict>, Option<Bound<'py, PyBytes>>)> {
+    let key = route::opaque(format!("{request}_{source}_0"))?;
+    let (_, publication) = publication(&key)?;
+    let record = StageReceipt {
+        version: VERSION,
+        publication,
+        request: request.to_string(),
+        from: source,
+        to: target,
+        key,
+        fields,
+        delivery: None,
+    };
+    let bytes = serde_json::to_vec(&record).map_err(|e| invalid(e.to_string()))?;
+    let receipt = PyBytes::new(prompt.py(), &bytes);
+    let staged = prompt.copy()?;
+    staged.set_item(MARKER, marker(&receipt)?)?;
+    Ok((staged, Some(receipt)))
 }

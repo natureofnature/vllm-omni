@@ -312,6 +312,19 @@ fn address(raw: &str, credentials: &mut bool) -> PyResult<String> {
 }
 
 impl Identity {
+    /// Direct NIXL listeners may bind an ephemeral port. Their receipts
+    /// carry the per-publication contact. Both deployed peers must still
+    /// agree on the edge, namespace, transfer backend and size contract.
+    #[cfg(feature = "control-zmq")]
+    pub(super) fn direct_nixl(
+        edge: (u32, u32),
+        scope: &str,
+        backends: &[String],
+        max_payload: usize,
+    ) -> String {
+        digest(("direct-nixl-v1", edge, scope, backends, max_payload))
+    }
+
     pub(super) fn shared_memory(
         source: u32,
         target: u32,

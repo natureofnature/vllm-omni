@@ -118,6 +118,15 @@ impl StageTransfer {
             {
                 return Err(failed("diffusion stage input has not committed"));
             }
+            // A yielded run returns self-contained values to the caller.
+            // Exclude the row on every rank before the admission vote.
+            if attr(&request, "return_stage_payload")?
+                .map(|v| v.extract::<bool>())
+                .transpose()?
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let key = key(&request, &id, self.stage)?;
             if !keys.insert(key.clone()) {
                 return Err(invalid("duplicate diffusion publication key"));

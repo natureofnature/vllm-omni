@@ -867,7 +867,10 @@ def _verify_prewarm(native: Any, expected: str | None, prewarm: Any) -> None:
 async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[Any] = ()) -> None:
     """Validate the resolved model graph and installed workers before admission."""
     if any(pool.stage_type == "diffusion" for pool in pools):
-        raise ValueError("rust_full requires verified diffusion stage bindings before admission")
+        from vllm_omni.worker.rust_diffusion import verify_diffusion_stages
+
+        await verify_diffusion_stages(pools, local_stages)
+        return
     native = _extension()
     digest = _digest(native)
     routes = []

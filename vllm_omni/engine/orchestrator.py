@@ -3794,10 +3794,23 @@ class OrchestratorBase:
             else:
                 diffusion_prompt = req_state.prompt
 
-            submit_kwargs = self._diffusion_submit_kwargs(req_id, src_stage_id, next_metadata, req_state, output)
-            payload_sender_info = self._build_payload_sender_info(src_stage_id, request_id=req_id, req_state=req_state)
-            if payload_sender_info is not None:
-                submit_kwargs["payload_sender_info"] = payload_sender_info
+            binding = getattr(next_pool, "_native_diffusion_binding", None) if native_streams_enabled() else None
+            if binding is not None:
+                diffusion_prompt, submit_kwargs = binding.forward(
+                    self.stage_pools[src_stage_id],
+                    src_replica_id,
+                    req_id,
+                    req_state,
+                    output,
+                    diffusion_prompt,
+                )
+            else:
+                submit_kwargs = self._diffusion_submit_kwargs(req_id, src_stage_id, next_metadata, req_state, output)
+                payload_sender_info = self._build_payload_sender_info(
+                    src_stage_id, request_id=req_id, req_state=req_state
+                )
+                if payload_sender_info is not None:
+                    submit_kwargs["payload_sender_info"] = payload_sender_info
             await self._submit_to_stage(
                 req_id,
                 req_state,
@@ -4649,6 +4662,9 @@ class Orchestrator(OrchestratorBase):
         receiver_stage_id = msg.receiver_stage_id
         if native_streams_enabled() and await self._native_id_conflict(req_id, receiver_stage_id, (req_id,)):
             return
+        stage_requests = msg.requests
+        submit_kwargs = msg.submit_kwargs
+        native_streams: tuple[WorkerStream, ...] | None = None
         try:
             msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
             if native_streams_enabled() and (
@@ -4656,6 +4672,12 @@ class Orchestrator(OrchestratorBase):
                 or any((getattr(p, "n", 1) or 1) != 1 for p in msg.sampling_params_list[receiver_stage_id:])
             ):
                 raise ValueError("native stage handoff requires one request and one receiver sample")
+            if native_streams_enabled():
+                native_streams = admit_samples(req_id)
+                binding = getattr(self.stage_pools[receiver_stage_id], "_native_diffusion_binding", None)
+                if binding is not None:
+                    prompt, submit_kwargs = binding.admit_external(msg, native_streams[0])
+                    stage_requests = [prompt]
         except ValueError as exc:
             await self._fail_request_client_error(req_id, receiver_stage_id, str(exc))
             return
@@ -4678,10 +4700,10 @@ class Orchestrator(OrchestratorBase):
         # be determinable from output modalities, e.g., thinker vs code2wav for qwen3omni
         final_stage_id = self.num_stages - 1
         yield_stage_id = receiver_stage_id if receiver_stage_id < final_stage_id else None
-        requests = cast(list[OmniEngineCoreRequest], msg.requests)
+        requests = cast(list[OmniEngineCoreRequest], stage_requests)
         streams: tuple[str | WorkerStream, ...]
-        if native_streams_enabled():
-            streams = admit_samples(req_id)
+        if native_streams is not None:
+            streams = native_streams
         else:
             streams = self._new_shm_streams(receiver_stage_id, final_stage_id)
         req_state = OrchestratorRequestState(
@@ -4709,13 +4731,13 @@ class Orchestrator(OrchestratorBase):
             lambda: self._submit_to_stage(
                 req_id,
                 req_state,
-                msg.requests,
+                stage_requests,
                 source_stage_id=msg.source_stage_id,
                 source_replica_id=None,
                 receiver_stage_id=receiver_stage_id,
                 already_submitted=False,
                 t_submit_start=_time.perf_counter(),
-                submit_kwargs=msg.submit_kwargs,
+                submit_kwargs=submit_kwargs,
                 requested_replica_id=msg.requested_replica_id,
             ),
             req_id=req_id,

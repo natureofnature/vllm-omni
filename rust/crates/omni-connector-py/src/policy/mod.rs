@@ -7,6 +7,7 @@
 mod audio;
 mod bridge;
 mod diffusion;
+pub(crate) use diffusion::validate_worker_frame;
 mod minicpm;
 mod omni;
 pub(crate) mod ops;

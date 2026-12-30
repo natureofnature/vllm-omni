@@ -150,8 +150,61 @@ class ResolvedEdges:
         return {edge: spec for edge, spec in connectors.items() if edge in workers}
 
 
+def diffusion_routes(stages: Sequence[Any]) -> list[Any]:
+    """Resolve full worker and engine edges from the declared local model graph."""
+    if len(stages) < 2 or any(_get(stage, "stage_pipeline_config") is None for stage in stages):
+        raise ValueError("rust_full requires verified diffusion stage bindings before admission")
+    native = import_module("_omni_shm")
+    hooks = native.engine_edge_counts()
+    routes = []
+    for stage in stages:
+        full = bool(stage.model_config.requires_full_payload_input)
+        worker = stage.worker_type
+        if stage.stage_type == "diffusion":
+            worker = "diffusion"
+            hook = stage.custom_process_input_func
+            full = hook is not None and hook not in hooks
+        routes.append(
+            native.StageRoute(
+                stage.stage_id,
+                stage.model_stage,
+                worker,
+                bool(stage.connector_config.async_chunk),
+                stage.custom_process_next_stage_input_func,
+                requires_full_payload_input=full,
+                has_downstream_stages=bool(stage.model_config.has_downstream_stages),
+                session=stage.model_config.session_mode,
+            )
+        )
+    native.check_topology(
+        routes,
+        [list(s.input_sources) for s in stages],
+        [s.custom_process_input_func for s in stages],
+        requires_multimodal_data=[bool(s.requires_multimodal_data) for s in stages],
+    )
+    return routes
+
+
 def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
     """Resolve worker edges only when all local stage descriptions are available."""
+    if len(local_stages) > 1 and any(_get(s, "stage_type") == "diffusion" for s in local_stages):
+        # A mixed deployment may omit the default SHM provider on an
+        # explicitly declared worker edge. A decoder-only prompt travels
+        # via the engine and must not add a second worker connection.
+        if not all(_get(stage, "stage_pipeline_config") is not None for stage in local_stages):
+            return None
+        if all(s.stage_type == "diffusion" for s in local_stages):
+            return None
+        validate_declarations({}, local_stages)
+        routes = diffusion_routes(local_stages)
+        workers = tuple(
+            (source, target, False)
+            for route in routes
+            if route.worker_to_diffusion
+            for source, target in [route.outbound]
+        )
+        logical = frozenset((str(src), str(s.stage_id)) for s in local_stages for src in s.input_sources)
+        return ResolvedEdges(workers, logical)
     if not _local_llm_graph(local_stages) or len(local_stages) < 2:
         return None
     validate_declarations({}, local_stages)

@@ -5,9 +5,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replica_id
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.messages import NextStageInputMessage
+    from vllm_omni.engine.orchestrator import OrchestratorRequestState
+    from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.engine.worker_stream import WorkerStream
 
 
 def rank_coverage(worker: Any) -> dict[str, Any]:
@@ -49,3 +58,319 @@ def rank_coverage(worker: Any) -> dict[str, Any]:
         "deployment": deployment,
         "stats": transfer.stats(),
     }
+
+
+@dataclass(frozen=True)
+class DiffusionBinding:
+    """Admission authority owned by a verified local pool, never by a prompt."""
+
+    stage: int
+    inputs: tuple[str, ...]
+    optional: tuple[str, ...]
+    outputs: tuple[str, ...]
+    worker_origin: bytes | None
+
+    def _worker_handoff(
+        self,
+        prompt: Any,
+        request: str,
+        stream: WorkerStream,
+        frame: bytes | None = None,
+    ) -> tuple[Any, DiffusionSubmitKwargs]:
+        from vllm_omni.worker.rust_full import _extension
+
+        if stream.owner != request or stream.sample or stream.suffix or not self.worker_origin:
+            raise ValueError("unbound diffusion worker admission")
+        staged, receipt = _extension().StageTransfer._worker_input(
+            prompt,
+            request,
+            stream.wire,
+            (self.stage - 1, self.stage, 0, 0),
+            self.worker_origin,
+            frame,
+        )
+        submit: DiffusionSubmitKwargs = {"stage_payload_receipt": receipt}
+        if frame is not None:
+            submit["payload_sender_info"] = frame
+        return staged, submit
+
+    def forward(
+        self,
+        source: StagePool,
+        replica: int | None,
+        request: str,
+        state: OrchestratorRequestState,
+        output: Any,
+        prompt: Any,
+    ) -> tuple[Any, DiffusionSubmitKwargs]:
+        """Forward only evidence issued by the verified source of this edge."""
+        from vllm_omni.engine.errors import NativeKVHandoffError
+        from vllm_omni.engine.worker_stream import WorkerStream
+
+        if source.stage_id != self.stage - 1 or replica not in (0, None) or not isinstance(prompt, dict):
+            raise NativeKVHandoffError("unexpected native diffusion source or prompt")
+        yielded = state.yield_stage_id == source.stage_id
+        if self.worker_origin is not None:
+            if yielded:
+                frame = source.returned_stage_payload(request)
+                if not frame:
+                    raise NativeKVHandoffError("native worker did not return a self-contained stage payload")
+                return prompt, {"payload_sender_info": frame}
+            streams = source._admission_streams(request, state)
+            if len(streams) != 1 or not isinstance(streams[0], WorkerStream):
+                raise NativeKVHandoffError("missing native worker stream for diffusion")
+            try:
+                return self._worker_handoff(prompt, request, streams[0])
+            except (ValueError, TypeError, RuntimeError) as exc:
+                raise NativeKVHandoffError(str(exc)) from exc
+        receipt = getattr(output, "stage_payload_receipt", None)
+        if yielded or not self.inputs:
+            if receipt is not None or "_stage_payload_transfer" in prompt or "_stage_receipt_transfer" in prompt:
+                raise NativeKVHandoffError("unexpected connector authority on an inline diffusion edge")
+            return prompt, {}
+        if type(receipt) is not bytes or not receipt:
+            raise NativeKVHandoffError("lost native diffusion stage receipt")
+        return prompt, {"stage_payload_receipt": receipt}
+
+    def admit_external(
+        self,
+        msg: NextStageInputMessage,
+        stream: WorkerStream,
+    ) -> tuple[Any, DiffusionSubmitKwargs]:
+        """A public run() can return only data. Mint a new admission after validation."""
+        from vllm_omni.worker.rust_full import _extension
+
+        submit = msg.submit_kwargs or {}
+        worker = self.worker_origin is not None
+        frame = submit.get("payload_sender_info")
+        if (
+            msg.source_stage_id != self.stage - 1
+            or set(submit) != ({"payload_sender_info"} if worker else set())
+            or (worker and (type(frame) is not bytes or not frame))
+            or type(msg.requests[0]) is not dict
+        ):
+            raise ValueError("a native external diffusion handoff requires self-contained data")
+        try:
+            staged, receipt = _extension().StageTransfer._external_input(
+                msg.requests[0],
+                msg.request_id,
+                self.stage,
+                self.inputs,
+                self.optional,
+                frame,
+                msg.prompt,
+            )
+            if worker and isinstance(frame, bytes):
+                return self._worker_handoff(staged, msg.request_id, stream, frame)
+            if receipt is None:
+                if self.inputs:
+                    raise ValueError("no diffusion inputs were returned")
+                return staged, {}
+            return staged, {"stage_payload_receipt": receipt}
+        except (ValueError, TypeError, KeyError, RuntimeError, OverflowError) as exc:
+            raise ValueError(f"invalid external diffusion data: {exc}") from exc
+
+
+def _rows(reply: Any, size: int) -> list[dict[str, Any]]:
+    if not isinstance(reply, list) or len(reply) != 1 or not isinstance(reply[0], dict):
+        raise RuntimeError("Missing native diffusion worker RPC reply")
+    rows = reply[0].get("worker_reports")
+    if not isinstance(rows, list) or len(rows) != size or size < 1:
+        raise RuntimeError("Incomplete diffusion rank reports")
+    ranks = set(range(size))
+    for row in rows:
+        rank = row.get("rank") if isinstance(row, dict) else None
+        if type(rank) is not int or rank not in ranks:
+            raise RuntimeError("Invalid or duplicate diffusion rank")
+        ranks.remove(rank)
+    return sorted(rows, key=lambda r: r["rank"])
+
+
+def _deployment(stage: Any, rank: int) -> dict[str, Any]:
+    from vllm_omni.distributed.omni_connectors.utils.ordered import SHM, STORES
+
+    topology = stage.stage_pipeline_config
+    config = stage.connector_config.omni_kv_config or {}
+    spec = config.get("connector_config") or {}
+    index = stage.stage_id
+    size = int(stage.parallel_config.world_size)
+    active = bool(spec)
+    inputs = list(topology.stage_input_payload_keys)
+    outputs = list(topology.stage_output_payload_keys)
+    if (inputs or outputs) and (not active or not spec.get("wakeup_scope")):
+        raise ValueError(f"Missing scoped native provider for diffusion stage {index}")
+    # This verifier covers the deployed mixed handoffs only. The standalone
+    # paired KV/payload service uses a distinct two-contact protocol.
+    if (inputs or outputs) and spec.get("type") not in {SHM, *STORES, "NixlConnector"}:
+        raise ValueError(f"Unverified native diffusion provider at stage {index}")
+    return {
+        "stage": index,
+        "rank": rank if active else 0,
+        "world_size": size if active else 1,
+        "ranks": list(range(size if active else 1)),
+        "inputs": inputs,
+        "outputs": outputs,
+        "optional": sorted(topology.stage_input_optional_payload_keys),
+        "active": active,
+        "endpoint": active and rank == 0,
+        "provider": spec.get("type"),
+        "scope": spec.get("wakeup_scope"),
+        "source": index - 1 if inputs else None,
+        "target": index + 1 if outputs else None,
+    }
+
+
+def _check_diffusion_worker(stage: Any, reports: Any, digest: str, native: Any) -> list[dict[str, Any]]:
+    from vllm_omni.distributed.omni_connectors.utils.topology import same_topology
+
+    width = int(stage.parallel_config.world_size)
+    rows = _rows(reports, width)
+    spec = (stage.connector_config.omni_kv_config or {}).get("connector_config") or {}
+    for rank, row in enumerate(rows):
+        deployment = row.get("deployment")
+        stats = row.get("stats")
+        if not isinstance(deployment, dict) or type(deployment.get("authorized")) is not bool:
+            raise RuntimeError("Missing diffusion endpoint ownership report")
+        expected = _deployment(stage, rank)
+        expected["authorized"] = deployment["authorized"]
+        for edge, field in (("source", "inbound_identity"), ("target", "outbound_identity")):
+            required = expected["endpoint"] and expected[edge] is not None
+            identity = deployment.get(field)
+            if required and (
+                not isinstance(identity, str)
+                or len(identity) != 64
+                or any(c not in "0123456789abcdef" for c in identity)
+            ):
+                raise RuntimeError("Missing diffusion provider identity")
+            expected[field] = identity if required else None
+        if (
+            row.get("stage") != stage.stage_id
+            or row.get("size") != width
+            or row.get("model_stage") != stage.model_stage
+            or row.get("replica_id") != 0
+            or row.get("extension_sha256") != digest
+            or row.get("transfer_abi") != native.STAGE_TRANSFER_API_VERSION
+            or row.get("policy_abi") != native.POLICY_API_VERSION
+            or row.get("provider_abi") != native.RUNTIME_PROVIDER_API_VERSION
+            or row.get("atomic") is not bool(spec.get("atomic_chunk_shm"))
+            or not isinstance(stats, dict)
+            or any(stats.get(key) != 0 for key in ("errors", "active", "failed", "fenced", "uncertain"))
+            or not same_topology(deployment, expected)
+        ):
+            raise RuntimeError(f"Invalid native diffusion stage {stage.stage_id} rank {rank}")
+    return rows
+
+
+async def _seal(pool: Any, index: int, before: list[dict[str, Any]], sender: dict[str, Any]) -> bytes:
+    from vllm_omni.distributed.omni_connectors.utils.topology import same_topology
+
+    provider = (sender["name"], sender["scope"])
+    reply = await pool.collective_rpc(
+        replica_id=0,
+        method="authorize_ordered_stage_source",
+        timeout=30.0,
+        args=((index - 1, index, 0), provider, sender),
+    )
+    rows = _rows(reply, len(before))
+    origin = rows[0].get("origin")
+    for old, new in zip(before, rows, strict=True):
+        if not (
+            isinstance(origin, bytes)
+            and origin
+            and new.get("origin") == origin
+            and same_topology(new.get("deployment"), dict(old["deployment"], authorized=True))
+        ):
+            raise RuntimeError(f"Conflicting native source binding for diffusion stage {index}")
+    assert isinstance(origin, bytes)
+    return origin
+
+
+async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -> None:
+    """Check every declared model edge, live endpoint and rank before admitting a request."""
+    from vllm_omni.distributed.omni_connectors.utils.topology import diffusion_routes
+    from vllm_omni.worker.rust_full import NativeInputProcessor, _digest, _extension
+    from vllm_omni.worker.rust_sender import check_sender_ranks, sender_settings
+
+    if not stages or len(pools) != len(stages):
+        raise ValueError("rust_full requires verified diffusion stage bindings before admission")
+    native = _extension()
+    if getattr(native, "STAGE_TRANSFER_API_VERSION", None) != 1:
+        raise RuntimeError("Missing native diffusion stage transfer ABI")
+    digest = _digest(native)
+    routes = diffusion_routes(stages)
+    hooks = native.engine_edge_counts()
+    senders: dict[int, dict[str, Any]] = {}
+    workers: dict[int, list[dict[str, Any]]] = {}
+    for index, (pool, stage, route) in enumerate(zip(pools, stages, routes, strict=True)):
+        if pool.stage_id != index or pool.stage_type != stage.stage_type or list(pool.live_replica_ids()) != [0]:
+            raise ValueError(f"Expected one local replica for diffusion graph stage {index}")
+        client = pool.stage_client
+        hook = client.custom_process_input_func
+        path = stage.custom_process_input_func
+        if (
+            client.model_stage != stage.model_stage
+            or list(client.engine_input_source or ()) != list(stage.input_sources)
+            or bool(getattr(client, "requires_multimodal_data", False)) != bool(stage.requires_multimodal_data)
+            or getattr(client, "async_chunk_prewarm_payload_func", None) is not None
+            or (hook is None) != (path is None)
+            or (
+                hook is not None
+                and (
+                    type(hook) is not NativeInputProcessor
+                    or hook.path != path
+                    or hook.engine_only is not (path in hooks)
+                )
+            )
+        ):
+            raise ValueError(f"Mismatched diffusion graph processor or source at stage {index}")
+        reports = await pool.collective_rpc(replica_id=0, method="get_omni_connector_coverage", timeout=30.0)
+        if pool.stage_type == "diffusion":
+            workers[index] = _check_diffusion_worker(stage, reports, digest, native)
+        else:
+            actual, width, runtime, providers = sender_settings(native, pool.stage_vllm_config)
+            if (
+                actual.stage != index
+                or actual.model_stage != stage.model_stage
+                or actual.processor != route.processor
+                or width != stage.parallel_config.tensor_parallel_size
+            ):
+                raise ValueError("Worker sender does not match declared diffusion edge")
+            senders[index] = check_sender_ranks(reports, width, actual, digest, runtime, providers)["worker_source"]
+
+    bindings: dict[int, DiffusionBinding] = {}
+    for index, rows in workers.items():
+        local = rows[0]["deployment"]
+        source = senders.get(index - 1)
+        origin = None
+        if source is not None:
+            if local["inputs"] != ["encoder_output"] or local["optional"]:
+                raise ValueError("Worker conditioning input must be present and required")
+            # Ordered NIXL peers verify the live contact and incarnation
+            # during _seal. The direct NIXL digest is a different protocol.
+            if local["provider"] != "NixlConnector" and local["inbound_identity"] != source.get("shared_sha256"):
+                raise ValueError("Mismatched worker conditioning provider identity")
+            origin = await _seal(pools[index], index, rows, source)
+        elif any(row["deployment"]["authorized"] for row in rows):
+            raise RuntimeError("Engine-only diffusion edge unexpectedly bound to a worker")
+        elif local["inputs"]:
+            peer = workers[index - 1][0]["deployment"]
+            if (
+                peer["target"] != index
+                or peer["outputs"] != local["inputs"]
+                or peer["scope"] != local["scope"]
+                or peer["provider"] != local["provider"]
+                or not local["inbound_identity"]
+                or peer["outbound_identity"] != local["inbound_identity"]
+                or workers[index - 1][0]["atomic"] != rows[0]["atomic"]
+            ):
+                raise ValueError(f"Conflicting diffusion providers or payload fields at stage {index}")
+        binding = DiffusionBinding(
+            index, tuple(local["inputs"]), tuple(local["optional"]), tuple(local["outputs"]), origin
+        )
+        existing = getattr(pools[index], "_native_diffusion_binding", None)
+        if existing is not None and binding != existing:
+            raise RuntimeError("Cannot change a live native diffusion edge")
+        bindings[index] = binding
+    # No local admissions see an incomplete set of validated rank reports.
+    for index, binding in bindings.items():
+        pools[index]._native_diffusion_binding = binding

@@ -56,7 +56,7 @@ class OmniDiffusionRequest:
     sampling_params: OmniDiffusionSamplingParams
     request_id: str
     kv_sender_info: dict[int, dict[str, Any]] | dict[str, Any] | None = None
-    payload_sender_info: dict[str, Any] | None = None
+    payload_sender_info: dict[str, Any] | bytes | None = None
     # Optional opaque, model-owned input prepared before Scheduler admission.
     # Model code validates its concrete type when consuming it on the Worker.
     prepared_layout: Any | None = None
@@ -92,6 +92,7 @@ class OmniDiffusionRequest:
     # copying the descriptor or the payload into another prompt.
     _stage_payload_tag: str | None = field(default=None, kw_only=True, repr=False, compare=False)
     stage_payload_receipt: bytes | None = field(default=None, kw_only=True, repr=False, compare=False)
+    return_stage_payload: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     @classmethod
     def _from_stage_message(cls, **fields: Any) -> OmniDiffusionRequest:

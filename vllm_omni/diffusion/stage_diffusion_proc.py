@@ -182,8 +182,9 @@ class StageDiffusionProc:
         kv_sender_info: dict[str, Any] | None = None,
         on_request_started: Callable[[OmniRequestOutput], Awaitable[None]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
-        payload_sender_info: dict[str, Any] | None = None,
+        payload_sender_info: dict[str, Any] | bytes | None = None,
         stage_payload_receipt: bytes | None = None,
+        return_stage_payload: bool = False,
     ) -> OmniRequestOutput:
         """Build a diffusion request and consume DiffusionEngine.step_streaming() to completion."""
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
@@ -196,6 +197,7 @@ class StageDiffusionProc:
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
             stage_payload_receipt=stage_payload_receipt,
+            return_stage_payload=return_stage_payload,
         )
 
         # Non-streaming callers share the streaming engine path but only
@@ -223,8 +225,9 @@ class StageDiffusionProc:
         sampling_params_dict: dict,
         kv_sender_info: dict[str, Any] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
-        payload_sender_info: dict[str, Any] | None = None,
+        payload_sender_info: dict[str, Any] | bytes | None = None,
         stage_payload_receipt: bytes | None = None,
+        return_stage_payload: bool = False,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Process a streaming diffusion request and yield the results from DiffusionEngine.step_streaming()."""
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
@@ -237,6 +240,7 @@ class StageDiffusionProc:
             kv_transfer_params=kv_transfer_params,
             payload_sender_info=payload_sender_info,
             stage_payload_receipt=stage_payload_receipt,
+            return_stage_payload=return_stage_payload,
         )
 
         assert self._engine is not None
@@ -459,8 +463,9 @@ class StageDiffusionProc:
             sampling_params_dict: dict,
             kv_sender_info: dict[str, Any] | None = None,
             kv_transfer_params: dict[str, Any] | None = None,
-            payload_sender_info: dict[str, Any] | None = None,
+            payload_sender_info: dict[str, Any] | bytes | None = None,
             stage_payload_receipt: bytes | None = None,
+            return_stage_payload: bool = False,
         ) -> None:
             """Process a single diffusion request and send the response."""
             try:
@@ -478,6 +483,7 @@ class StageDiffusionProc:
                         kv_transfer_params=kv_transfer_params,
                         payload_sender_info=payload_sender_info,
                         stage_payload_receipt=stage_payload_receipt,
+                        return_stage_payload=return_stage_payload,
                     )
                     await response_socket.send(encoder.encode({"type": "result", "output": result}))
                 else:
@@ -489,6 +495,7 @@ class StageDiffusionProc:
                         kv_transfer_params=kv_transfer_params,
                         payload_sender_info=payload_sender_info,
                         stage_payload_receipt=stage_payload_receipt,
+                        return_stage_payload=return_stage_payload,
                     ):
                         await response_socket.send(encoder.encode({"type": "result", "output": result}))
             except DiffusionRequestAbortedError as e:
@@ -618,6 +625,7 @@ class StageDiffusionProc:
                             kv_transfer_params=msg.get("kv_transfer_params"),
                             payload_sender_info=msg.get("payload_sender_info"),
                             stage_payload_receipt=msg.get("stage_payload_receipt"),
+                            return_stage_payload=msg.get("return_stage_payload", False),
                         )
                     )
                     tasks[request_id] = task

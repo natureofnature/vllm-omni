@@ -357,8 +357,9 @@ class StageDiffusionClient(StageClientBase):
         sampling_params: OmniDiffusionSamplingParams,
         kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
-        payload_sender_info: dict[str, Any] | None = None,
+        payload_sender_info: dict[str, Any] | bytes | None = None,
         stage_payload_receipt: bytes | None = None,
+        return_stage_payload: bool = False,
     ) -> None:
         if self._engine_dead:
             raise EngineDeadError()
@@ -379,6 +380,7 @@ class StageDiffusionClient(StageClientBase):
                     "kv_transfer_params": kv_transfer_params,
                     "payload_sender_info": payload_sender_info,
                     **({"stage_payload_receipt": stage_payload_receipt} if stage_payload_receipt is not None else {}),
+                    **({"return_stage_payload": True} if return_stage_payload else {}),
                 }
             )
         )

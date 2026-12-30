@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 
 mod groups;
 mod ownership;
+mod public;
 mod receipt;
 mod receive;
 mod route;
@@ -358,6 +359,20 @@ impl StageTransfer {
         worker::issue(prompt, request_id, stream, edge, origin, frame)
     }
 
+    #[staticmethod]
+    #[pyo3(signature=(prompt,request,stage,inputs,optional,frame=None,original=None))]
+    fn _external_input<'py>(
+        prompt: &Bound<'py, PyDict>,
+        request: &str,
+        stage: u32,
+        inputs: Vec<String>,
+        optional: Vec<String>,
+        frame: Option<&Bound<'py, PyBytes>>,
+        original: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<(Bound<'py, PyDict>, Option<Bound<'py, PyBytes>>)> {
+        public::external(prompt, request, stage, inputs, optional, frame, original)
+    }
+
     fn authorize_worker<'py>(
         &self,
         edge: &Bound<'py, PyAny>,
@@ -394,6 +409,23 @@ impl StageTransfer {
         report.set_item("scope", self.scope.as_deref())?;
         report.set_item("source", self.source)?;
         report.set_item("target", self.target)?;
+        let identity = |edge: Option<(u32, u32)>| -> PyResult<Option<String>> {
+            match (edge, self.scope.as_deref()) {
+                (Some(edge), Some(scope)) if self.leader() && self.supported => self
+                    .owner
+                    .endpoint()?
+                    .payload_identity(py, edge, self.stage, scope),
+                _ => Ok(None),
+            }
+        };
+        report.set_item(
+            "inbound_identity",
+            identity(self.source.map(|s| (s, self.stage)))?,
+        )?;
+        report.set_item(
+            "outbound_identity",
+            identity(self.target.map(|t| (self.stage, t)))?,
+        )?;
         report.set_item("inputs", &self.inputs)?;
         report.set_item("outputs", &self.outputs)?;
         let mut optional: Vec<_> = self.optional.iter().collect();
