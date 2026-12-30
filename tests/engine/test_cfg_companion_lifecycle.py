@@ -110,6 +110,7 @@ def _make_orchestrator(num_stages: int = 2) -> Orchestrator:
     orch = Orchestrator.__new__(Orchestrator)
     orch._cfg_tracker = CfgCompanionTracker()
     orch.request_states = {}
+    orch._preparing_worker_frames = {}
     orch.stage_pools = [_FakePool("llm"), _FakePool("diffusion")][:num_stages]
     orch.stage_metadata = [
         make_stage_metadata(stage_id=stage_id, stage_type=pool.stage_type)

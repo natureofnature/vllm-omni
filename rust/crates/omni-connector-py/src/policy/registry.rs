@@ -5,6 +5,7 @@
 //! knows the resolved pipeline, so it verifies the complete directed graph
 //! before admission. Each worker also validates its local role independently.
 
+pub(super) mod default_input;
 mod graph;
 pub(super) mod replica;
 mod request;
@@ -144,6 +145,8 @@ impl Edge {
     }
 }
 
+const QWEN3_CODEC_FULL: &str =
+    "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_full_payload";
 const QWEN3_STREAM: &str =
     "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_async_chunk";
 const THINKER: Role = ("thinker", "ar");
@@ -985,7 +988,7 @@ static EDGES: &[Edge] = &[
         can_start: false,
         can_end: true,
         carrier: Carrier::Worker(Builder {
-            path: "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_full_payload",
+            path: QWEN3_CODEC_FULL,
             construct: omni::construct,
             input: None,
         }),
@@ -1566,6 +1569,19 @@ pub(super) fn check_topology(
         return Err(PyValueError::new_err(
             "rust_full requires complete multi-stage topology",
         ));
+    }
+    // Code2Wav receives its complete codec data from the Talker worker.
+    // Both projected and distributed deployments declare a token-only request.
+    if let Some(media) = &requires_multimodal_data {
+        if routes
+            .windows(2)
+            .enumerate()
+            .any(|(i, pair)| pair[0].get().processor() == Some(QWEN3_CODEC_FULL) && media[i + 1])
+        {
+            return Err(PyValueError::new_err(
+                "rust_full Code2Wav default input cannot require prompt media",
+            ));
+        }
     }
     if routes.iter().any(|route| route.get().projection.is_some()) {
         return graph::check(

@@ -38,6 +38,14 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(registry::policy_hooks, module)?)?;
     module.add_function(wrap_pyfunction!(connector_hook_inventory, module)?)?;
     module.add_function(wrap_pyfunction!(registry::input_policy_counts, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        registry::default_input::default_input_counts,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        registry::default_input::default_engine_inputs,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(registry::engine_edge_counts, module)?)?;
     Ok(())
 }

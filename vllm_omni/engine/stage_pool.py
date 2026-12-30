@@ -52,6 +52,7 @@ from vllm_omni.engine import (
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.messages import TextInputUpdate
+from vllm_omni.engine.output_ownership import OutputOwners
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
     WEIGHT_TRANSFER_RPC_METHODS,
@@ -185,6 +186,13 @@ class StageUnavailableError(RuntimeError):
     ``EngineDeadError`` handlers (teardown-on-dead, poll-path eviction) are
     not silently enrolled.
     """
+
+
+@dataclass(slots=True)
+class WorkerRollback:
+    """A forwarding dispatcher accepts responsibility for a rejected worker ADD."""
+
+    pending: bool = False
 
 
 @dataclass
@@ -599,6 +607,7 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        current_owner: Callable[[str], OrchestratorRequestState | None] | None = None,
     ) -> int:
         """Return a replica id for ``request_id``.
 
@@ -610,6 +619,9 @@ class StagePool:
         In non-distributed (legacy) mode: delegates to
         :meth:`select_replica_id`.
         """
+        owner = current_owner(request_id) if current_owner is not None else None
+        if current_owner is not None and owner is None:
+            raise StageUnavailableError("Worker admission retired before replica selection")
         if self._hub is None or self._lb is None:
             return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
 
@@ -661,6 +673,10 @@ class StagePool:
                     f"no UP replica for stage {self.stage_id} after {self.DISPATCH_WAIT_TIMEOUT_S:.1f}s"
                 )
             await asyncio.sleep(min(self.DISPATCH_RETRY_INTERVAL_S, deadline - now))
+            # A successor may already have pinned a different replica.
+            # Check before selecting a worker or writing either affinity.
+            if current_owner is not None and current_owner(request_id) is not owner:
+                raise StageUnavailableError("Worker admission retired during replica selection")
 
     def preselect_replica_id(
         self,
@@ -1837,6 +1853,8 @@ class StagePool:
         submit_kwargs: DiffusionSubmitKwargs | None = None,
         params_override: Any = None,
         expected_replica_id: int | None = None,
+        current_owner: Callable[[str], OrchestratorRequestState | None] | None = None,
+        worker_rollback: WorkerRollback | None = None,
     ) -> int:
         """Submit a stage-entry request into this pool."""
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
@@ -1901,6 +1919,7 @@ class StagePool:
                     request_id,
                     affinity_request_id=affinity_request_id,
                     session_id=session_id,
+                    current_owner=current_owner,
                 )
 
             if session_id is not None:
@@ -1928,7 +1947,10 @@ class StagePool:
             replica_id = await self._pick_or_select(
                 request_id,
                 affinity_request_id=affinity_request_id,
+                current_owner=current_owner,
             )
+        if current_owner is not None and current_owner(request_id) is not req_state:
+            raise StageUnavailableError("Worker admission retired during replica selection")
         # A request whose multimodal cache keys name a replica must not move: that
         # replica's sender-cache entries may omit media the new one never received.
         if expected_replica_id is not None and replica_id != expected_replica_id:
@@ -1979,8 +2001,15 @@ class StagePool:
                     rollback(added_request_id)
             raise
 
+        def still_owned() -> bool:
+            return (current_owner is None or current_owner(request_id) is req_state) and (
+                group is None or group.matches(request_id, streams)
+            )
+
         try:
             for index, engine_request in enumerate(engine_requests):
+                if index and not still_owned():
+                    raise StageUnavailableError("Worker admission retired between samples")
                 grant = group.owner(self, request_id, streams) if group is not None else None
                 wire = self._worker_request(engine_request, streams[index] if streams else None, owner=grant)
                 if group is None:
@@ -1988,14 +2017,23 @@ class StagePool:
                 else:
                     await group.submit(self, request_id, wire)
         except BaseException:
-            if group is not None and not group.matches(request_id, streams):
+            if not still_owned():
                 # The previous admission was already retired. Its late
                 # completion must not abort an identically named successor.
                 raise
-            # Sending can fail or be cancelled after the engine accepted the
-            # request. Abort while its replica binding is still available.
+            if worker_rollback is not None:
+                # The forwarding dispatcher owns this worker retirement.
+                # Keep its binding and processor prefix intact. An external
+                # abort must join the same RPC, not race a local rollback.
+                worker_rollback.pending = True
+                raise
+            # Direct callers have no controller retirement to join. Abort
+            # while the original replica binding is still available.
             try:
-                await self.abort_requests([request_id])
+                if current_owner is None:
+                    await self.abort_requests([request_id])
+                else:
+                    await self.abort_requests([request_id], current_owner=current_owner)
             except (Exception, asyncio.CancelledError) as abort_error:
                 # Keep routing and processor state so owner cleanup can retry.
                 # A second cancellation must not replace the submission error.
@@ -2006,7 +2044,7 @@ class StagePool:
                     abort_error,
                 )
             else:
-                if group is not None and not group.matches(request_id, streams):
+                if not still_owned():
                     raise
                 self.release_binding(request_id)
                 rollback = getattr(self.output_processor, "remove_request", None)
@@ -2034,6 +2072,7 @@ class StagePool:
         pinned_replica_id: int | None = None,
         requested_replica_id: int | None = None,
         submit_kwargs: DiffusionSubmitKwargs | None = None,
+        current_owner: Callable[[str], OrchestratorRequestState | None] | None = None,
     ) -> int:
         """Submit a streaming update to an already admitted request."""
         self._validate_requested_replica_pin(requested_replica_id, pinned_replica_id)
@@ -2061,10 +2100,12 @@ class StagePool:
         else:
             bound_replica_id = self.get_bound_replica_id(request_id)
             if bound_replica_id is None or self.clients[bound_replica_id] is None:
-                replica_id = await self._pick_or_select(request_id)
+                replica_id = await self._pick_or_select(request_id, current_owner=current_owner)
             else:
                 replica_id = bound_replica_id
 
+        if current_owner is not None and current_owner(request_id) is not req_state:
+            raise StageUnavailableError("Worker admission retired during replica selection")
         client = self.clients[replica_id]
         if client is None:
             raise StageUnavailableError(f"stage {self.stage_id} replica {replica_id} is not attached")
@@ -2096,6 +2137,8 @@ class StagePool:
                 else:
                     await group.submit(self, request_id, wire)
             except (Exception, asyncio.CancelledError) as error:
+                if current_owner is not None and current_owner(request_id) is not req_state:
+                    raise
                 if group is not None:
                     if not group.matches(request_id, streams):
                         raise
@@ -2159,10 +2202,13 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        current_owner: Callable[[str], OrchestratorRequestState | None] | None = None,
     ) -> int:
         """Bridge to ``pick`` in distributed mode or ``select_replica_id`` legacy."""
         if self.is_distributed:
-            return await self.pick(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
+            return await self.pick(
+                request_id, affinity_request_id=affinity_request_id, session_id=session_id, current_owner=current_owner
+            )
         return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
 
     # ---- Stage-local polling ----
@@ -2219,6 +2265,8 @@ class StagePool:
         poll: Any = None,
     ) -> list[Any]:
         """Run the shared LLM output processor on one raw poll result."""
+        local = isinstance(poll, OutputOwners)
+        had_rows = bool(raw_outputs.outputs)
         if self._replica_group is not None:
             if poll is None:
                 poll = self.accept_replica_poll(replica_id, raw_outputs)
@@ -2226,13 +2274,21 @@ class StagePool:
                 raise RuntimeError("mismatched replica poll")
             else:
                 poll.retain(raw_outputs)
+        elif local:
+            # Do not install payloads or mutate the processor for a new
+            # admission that arrived while a sibling was routed.
+            poll.retain(raw_outputs)
         raw_client = self.clients[replica_id]
         if raw_client is None:
             return []
         client = cast(StagePoolLLMClient, raw_client)
         for eco in raw_outputs.outputs:
             # A payload can arrive after its request was cleaned up (e.g. aborted); don't keep it then.
-            if eco.stage_payload is not None and self.get_bound_replica_id(eco.request_id) is not None:
+            if (
+                eco.stage_payload is not None
+                and (not local or poll.live(eco.request_id, require_owner=True))
+                and self.get_bound_replica_id(eco.request_id) is not None
+            ):
                 self._stage_payloads[eco.request_id] = eco.stage_payload
         processor = self.output_processor
         if poll is None:
@@ -2241,7 +2297,7 @@ class StagePool:
             watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs, poll=poll)
             poll.retain(raw_outputs)
             watermark_failed_request_ids = {k for k in watermark_failed_request_ids if poll.live(k)}
-            if not raw_outputs.outputs:
+            if not raw_outputs.outputs and (not local or had_rows):
                 if raw_outputs.scheduler_stats is not None:
                     processor.update_scheduler_stats(raw_outputs.scheduler_stats)
                 return []
@@ -2251,8 +2307,14 @@ class StagePool:
             iteration_stats,
             weight_version=raw_outputs.weight_version,
         )
+        if local:
+            # A processor can expose a separate external ID. Bind it now,
+            # before the abort RPC, without changing earlier owner records.
+            poll.capture(processed.request_outputs)
         if self._watermarkers:
-            self._discard_completed_llm_watermark_state(raw_outputs.outputs, processor.request_states, poll)
+            self._discard_completed_llm_watermark_state(
+                raw_outputs.outputs, processor.request_states, None if local else poll
+            )
         # Use the same wall-clock source as OrchestratorRequestState.stage_submit_ts.
         # EngineCoreOutputs.timestamp may use a different clock base, which would
         # make TTFO negative and get clamped to 0.
@@ -2261,14 +2323,17 @@ class StagePool:
         if processed.reqs_to_abort:
             worker_ids = (
                 poll.abort_ids(processed.reqs_to_abort)
-                if poll is not None
-                else [self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort]
+                if poll is not None and not local
+                else [self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort if not local or poll.live(r)]
             )
             if worker_ids:
                 await client.abort_requests_async(worker_ids)
             if self._watermarkers:
                 async with self._watermark_lock:
-                    self._discard_watermark_state(worker_ids if poll is not None else processed.reqs_to_abort)
+                    if local:
+                        self._discard_watermark_state([r for r in processed.reqs_to_abort if poll.live(r)])
+                    else:
+                        self._discard_watermark_state(worker_ids if poll is not None else processed.reqs_to_abort)
             if poll is not None:
                 poll.retain(raw_outputs)
                 watermark_failed_request_ids = {k for k in watermark_failed_request_ids if poll.live(k)}
@@ -2281,6 +2346,8 @@ class StagePool:
             # Replace outputs that could not be watermarked with terminal errors
             result = [output for output in result if output.request_id not in watermark_failed_request_ids]
             result.extend(self._watermark_error_output(request_id) for request_id in watermark_failed_request_ids)
+        if local:
+            return [row for row in result if poll.live(row.request_id)]
         return poll.results(result) if poll is not None else result
 
     async def poll_llm_raw_output(
@@ -2415,13 +2482,14 @@ class StagePool:
         watermarked in strict mode. If we aren't running in strict mode, return the
         empty set, since we'll just keep the unwatermarked outputs.
         """
+        aliases = None if isinstance(poll, OutputOwners) else poll
         watermark_failed_request_ids: set[str] = set()
         if self._watermarkers and (
             outputs := [
                 output
                 for output in outputs
                 if self._should_watermark(
-                    poll.admissions[output.request_id].request if poll is not None else output.request_id
+                    aliases.admissions[output.request_id].request if aliases is not None else output.request_id
                 )
             ]
         ):
@@ -2432,8 +2500,9 @@ class StagePool:
                     outputs = [o for o in outputs if poll.live(o.request_id)]
                     if not outputs:
                         return set()
+                if aliases is not None:
                     for item in outputs:
-                        item.request_id = poll.worker_ids[item.request_id]
+                        item.request_id = aliases.worker_ids[item.request_id]
                 try:
                     worker = asyncio.create_task(asyncio.to_thread(watermark_outputs, outputs, self._watermarkers))
                     try:
@@ -2442,11 +2511,11 @@ class StagePool:
                         await worker
                         raise
                 finally:
-                    if poll is not None:
+                    if aliases is not None:
                         for item in outputs:
-                            item.request_id = poll.processor_ids[item.request_id]
-                if poll is not None:
-                    watermark_failed_request_ids = {poll.processor_ids[k] for k in watermark_failed_request_ids}
+                            item.request_id = aliases.processor_ids[item.request_id]
+                if aliases is not None:
+                    watermark_failed_request_ids = {aliases.processor_ids[k] for k in watermark_failed_request_ids}
         return watermark_failed_request_ids if self._strict_watermarking else set()
 
     @staticmethod
@@ -2468,7 +2537,9 @@ class StagePool:
 
     # ---- Stage-local control plane ----
 
-    async def abort_requests(self, request_ids: list[str]) -> list[tuple[str, Any]]:
+    async def abort_requests(
+        self, request_ids: list[str], *, current_owner: Callable[[str], OrchestratorRequestState | None] | None = None
+    ) -> list[tuple[str, Any]]:
         """Abort the given requests in this stage pool.
 
         Request-bound abort routing stays inside the pool because route affinity
@@ -2486,6 +2557,10 @@ class StagePool:
         group = self._replica_group
         admissions = {k: group.active.get(k) for k in request_ids} if group is not None else {}
         for request_id in request_ids:
+            if current_owner is not None:
+                state = current_owner(request_id)
+                if state is None or self.stage_id in (getattr(state, "worker_abort_outputs", None) or {}):
+                    continue
             replica_id = (
                 self._replica_group.abort(request_id)
                 if self._replica_group is not None
@@ -2499,8 +2574,49 @@ class StagePool:
         abort_outputs: list[tuple[str, Any]] = []
         collected: dict[str, tuple[Any, ...]] = {}
         watermark_abort_ids: list[str] = []
+        watermark_owners: dict[str, str] = {}
+        processor = self._output_processor
+        snapshots: dict[str, dict[str, Any]] = {}
+
+        def processor_rows(name: str) -> dict[str, Any]:
+            states = getattr(processor, "request_states", {})
+            external = getattr(processor, "external_req_ids", {})
+            return {key: states.get(key) for key in external.get(name, ()) or (name,)}
+
+        def commit_captured(ids: list[str], commit: Callable[..., None]) -> None:
+            # A poll can finish one child while the RPC is in flight.
+            # Commit only the exact internal rows belonging to this abort.
+            external_ids = []
+            internal_ids: list[str] = []
+            for name in ids:
+                before = snapshots[name]
+                current = processor_rows(name)
+                if current.keys() == before.keys() and all(before[k] is row for k, row in current.items()):
+                    external_ids.append(name)
+                else:
+                    states = getattr(processor, "request_states", {})
+                    internal_ids.extend(
+                        key for key, row in before.items() if row is not None and states.get(key) is row
+                    )
+                    if not getattr(processor, "external_req_ids", {}).get(name) and states.get(name) is None:
+                        # The last sample finished before the abort ACK. Its
+                        # pending output can now be dropped before routing
+                        # drains the parent metrics. Preserve any live peer.
+                        pop_metrics = getattr(processor, "pop_native_text_metrics", None)
+                        if callable(pop_metrics):
+                            pop_metrics(name)
+            if external_ids:
+                commit(external_ids, internal=False)
+            if internal_ids:
+                commit(internal_ids, internal=True)
+
         is_diffusion = self.stage_type == "diffusion"
         for replica_id, replica_request_ids in request_ids_by_replica.items():
+            if current_owner is not None:
+                replica_request_ids = [k for k in replica_request_ids if current_owner(k) is not None]
+                if not replica_request_ids:
+                    continue
+                snapshots.update({k: processor_rows(k) for k in replica_request_ids})
             if group is not None:
                 replica_request_ids = [k for k in replica_request_ids if group.active.get(k) is admissions[k]]
                 if not replica_request_ids:
@@ -2521,10 +2637,12 @@ class StagePool:
                             internal=False,
                             commit_state=False,
                         )
-                        if group is not None:
+                        if group is not None or current_owner is not None:
                             collected[orch_req_id] = tuple(stage_outputs)
                         else:
                             abort_outputs.extend((orch_req_id, row) for row in stage_outputs)
+                        if current_owner is not None and self._watermarkers:
+                            watermark_owners.update(dict.fromkeys(collected_ids or (orch_req_id,), orch_req_id))
                         if collected_ids:
                             engine_abort_ids.extend(collected_ids)
                         else:
@@ -2546,6 +2664,10 @@ class StagePool:
                     else [self._worker_request_ids.get(r, r) for r in engine_abort_ids]
                 )
                 await client.abort_requests_async(worker_ids)
+            if current_owner is not None:
+                replica_request_ids = [k for k in replica_request_ids if current_owner(k) is not None]
+                if not replica_request_ids:
+                    continue
             if group is not None:
                 # A different replica may fail next. Retire this UUID's
                 # watermark state and checkpoint its OP prefix separately.
@@ -2562,7 +2684,31 @@ class StagePool:
             if not is_diffusion and self._output_processor is not None:
                 commit = getattr(self._output_processor, "commit_aborted_request_state", None)
                 if callable(commit):
-                    commit(replica_request_ids, internal=False)
+                    if current_owner is None:
+                        commit(replica_request_ids, internal=False)
+                    elif self._output_processor is processor:
+                        commit_captured(replica_request_ids, commit)
+            if current_owner is not None:
+                # Checkpoint per owner here, before the next replica or
+                # stage can fail. An empty tuple is still an ACK.
+                if self._watermarkers:
+                    async with self._watermark_lock:
+                        self._discard_watermark_state(
+                            [
+                                key
+                                for key in engine_abort_ids
+                                if current_owner(watermark_owners.get(key, key)) is not None
+                            ]
+                        )
+                for key in replica_request_ids:
+                    state = current_owner(key)
+                    if state is None:
+                        continue
+                    checkpoints = getattr(state, "worker_abort_outputs", None)
+                    if checkpoints is None:
+                        checkpoints = {}
+                        state.worker_abort_outputs = checkpoints
+                    checkpoints[self.stage_id] = collected.get(key, ())
             if group is not None:
                 for k in replica_request_ids:
                     admissions[k].abort_outputs = collected.get(k, ())
@@ -2573,6 +2719,13 @@ class StagePool:
                 for key, entry in admissions.items()
                 if entry is not None and group.active.get(key) is entry
                 for out in (entry.abort_outputs or ())
+            ]
+        if current_owner is not None:
+            return [
+                (key, out)
+                for key in request_ids
+                if (state := current_owner(key)) is not None
+                for out in (getattr(state, "worker_abort_outputs", None) or {}).get(self.stage_id, ())
             ]
         if self._watermarkers:
             async with self._watermark_lock:

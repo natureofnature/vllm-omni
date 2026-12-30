@@ -16,7 +16,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.messages import ErrorMessage
+from vllm_omni.engine.messages import ErrorMessage, InvalidateMMCache
 from vllm_omni.entrypoints.omni_base import OmniBase
 
 from .test_orchestrator import FakeStageClient, _build_stage_pools
@@ -68,13 +68,13 @@ async def test_cache_miss_preserves_metadata_and_invalidates_owning_sender(stage
             assert not sender_cache.is_cached_item("missing")
         if known_request or stage_id == 0:
             msg = queues[1].sync_q.get_nowait()
-            assert isinstance(msg, ErrorMessage)
-            assert msg.mm_cache_miss_hashes == ["missing"]
             if known_request:
+                assert isinstance(msg, ErrorMessage)
+                assert msg.mm_cache_miss_hashes == ["missing"]
                 assert (msg.status_code, msg.error_type, msg.fatal) == (503, "ServiceUnavailableError", False)
+                assert "cache" in msg.error.lower()
             else:
-                assert msg.status_code is None  # Cache feedback for an already-cancelled request.
-            assert "cache" in msg.error.lower()
+                assert isinstance(msg, InvalidateMMCache) and msg.hashes == ["missing"]
         assert "cache-drift" not in orchestrator.request_states
         assert sender_cache.is_cached_item("healthy")
     finally:
@@ -143,3 +143,50 @@ def test_cancelled_cache_feedback_does_not_fail_next_offline_request():
         )
     )
     assert handled is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection", ["sync", "async"])
+@pytest.mark.parametrize("when", ["before_processing", "before_drain"])
+async def test_replaced_request_invalidates_cache_without_failing_successor(collection, sender_cache, when):
+    from vllm_omni.engine.output_ownership import RawTerminals
+
+    pools = _build_stage_pools([[FakeStageClient(stage_type="llm")]])
+    orch, queues = _build_bare_orchestrator(pools)
+    engine = object.__new__(AsyncOmniEngine)
+    engine.input_processor = SimpleNamespace(renderer=SimpleNamespace(mm_processor_cache=sender_cache))
+    engine.output_queue = queues[1]
+    engine._output_sink = OutputQueueSink(engine.output_queue.sync_q)
+    engine.orchestrator_thread = SimpleNamespace(is_alive=lambda: True)
+    try:
+        _register_request(orch, "r")
+        raw = EngineCoreOutputs(
+            outputs=[
+                EngineCoreOutput(
+                    request_id="r", new_token_ids=[], finish_reason=FinishReason.ERROR, mm_cache_miss_hashes=["missing"]
+                )
+            ]
+        )
+        terminal = RawTerminals(orch.request_states, pools[0], raw)
+        await orch._cleanup_request_ids(["r"], abort=True)
+        if when == "before_processing":
+            _register_request(orch, "r")
+        assert await orch._process_llm_stage_outputs(0, 0, raw, terminal) == []
+        assert not terminal and queues[1].sync_q.qsize() == 1
+        if when == "before_drain":
+            _register_request(orch, "r")
+        assert "r" in orch.request_states
+        frontend = object.__new__(OmniBase)
+        frontend.request_states = {"r": object()}
+        if collection == "sync":
+            delivered = [engine.try_get_output()]
+        else:
+            delivered = await engine.get_outputs_async(timeout=0.01)
+        for message in delivered:
+            assert frontend._handle_output_message(message)[0] is True
+        assert not any(delivered)
+        assert not sender_cache.is_cached_item("missing")
+        assert sender_cache.is_cached_item("healthy")
+    finally:
+        for queue in queues:
+            queue.close()

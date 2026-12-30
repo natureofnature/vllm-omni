@@ -120,6 +120,13 @@ class UnregisterRemoteReplicaMessage(EngineQueueMessage, kw_only=True):
     input_addr: str
 
 
+class InvalidateMMCache(EngineQueueMessage, kw_only=True):
+    """Stage-zero cache feedback from a retired request, consumed by the engine."""
+
+    type: Literal["invalidate_mm_cache"] = "invalidate_mm_cache"
+    hashes: list[str]
+
+
 class ErrorMessage(EngineQueueMessage, kw_only=True):
     type: Literal["error"] = "error"
     error: str

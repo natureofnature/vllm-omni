@@ -565,7 +565,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if runner is not None:
             runner.on_stage_failure(next_stage_id, exc, request_id=req_id)
         await self._cleanup_request_ids(
-            [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+            [req_id],
             abort=True,
             release_owners=close_session,
             trace_error=type(exc).__name__,
@@ -865,6 +865,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     def ensure_request(self, context: DuplexStageRequestContext) -> None:
         self._check_resident(context, self.request_states.get(context.request_id))
+        if self._worker_retiring(context.request_id):
+            raise StageUnavailableError(f"worker request {context.request_id} is still retiring")
         if self.replica_placement is not None:
             replica_id = self.replica_placement.route(context.session_id, context.stage_id)
             if not self.stage_pools[context.stage_id].is_replica_available(replica_id):

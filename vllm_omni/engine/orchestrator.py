@@ -78,6 +78,7 @@ from vllm_omni.engine.messages import (
     EngineQueueMessage,
     ErrorMessage,
     InteractionMessage,
+    InvalidateMMCache,
     NextStageInputMessage,
     OutputMessage,
     OutputQueueWriter,
@@ -94,12 +95,14 @@ from vllm_omni.engine.orchestrator_monitor import (
     create_orch_monitor,
     replica_key,
 )
+from vllm_omni.engine.output_ownership import OutputOwners, RawTerminals
+from vllm_omni.engine.request_retirement import Retirements
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.engine.shared_request_queue import SharedRequestQueue
 from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
-from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
+from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError, WorkerRollback
 from vllm_omni.engine.worker_stream import WorkerStream, admit_samples, native_streams_enabled
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
@@ -405,6 +408,9 @@ class OrchestratorRequestState:
     admitted_cfg_branches: dict[str, WorkerStream] = field(default_factory=dict)
     cfg_admission: str | None = None
     native_reserved_ids: tuple[str, ...] = ()
+    # Retained only on the retiring admission. An acknowledged stage must
+    # not be aborted again when a later stage fails and the caller retries.
+    worker_abort_outputs: dict[int, tuple[Any, ...]] | None = field(default=None, repr=False)
 
     # Wall-clock timestamp when the client-facing engine request was accepted.
     request_timestamp: float = 0.0
@@ -593,7 +599,7 @@ class OrchestratorBase:
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self.request_states: dict[str, OrchestratorRequestState] = {}
         self._native_worker_owners: dict[str, str] = {}
-        self._replica_retirements: Any = None
+        self._retirements: Retirements | None = None
         self._preparing_worker_frames: dict[str, object] = {}
         self._worker_frame_lock = asyncio.Lock()
         self._init_metrics_state(
@@ -1045,6 +1051,36 @@ class OrchestratorBase:
         """A resident resource may reserve future generations before their first ADD."""
         return False
 
+    def _worker_retiring(self, name: str, n: int | None = None) -> bool:
+        retirements = getattr(self, "_retirements", None)
+        if retirements is None or not retirements.closing:
+            return False
+        if name in retirements.closing:
+            return True
+        if n is None:
+            return False
+        # Only a new admission can collide with another sample's physical name.
+        for rid, entry in retirements.closing.items():
+            samples = len(getattr(entry.owner, "shm_stream_ids", ()))
+            if (samples > 1 and self._sample_name(name, rid, samples)) or (n > 1 and self._sample_name(rid, name, n)):
+                return True
+        return False
+
+    async def _reject_occupied_worker(
+        self, request_id: str, stage: int, artifact_dirs: list[str] | None = None, *, before_enqueue: bool = False
+    ) -> None:
+        # _fail_request_client_error would tear down the incumbent.
+        if artifact_dirs:
+            self._discard_unowned_artifacts(artifact_dirs, self._shared_requests if before_enqueue else None)
+        await self.output_async_queue.put(
+            ErrorMessage(
+                request_id=request_id,
+                stage_id=stage,
+                status_code=409,
+                error="Request ID or a worker child ID is already active",
+            )
+        )
+
     async def _native_id_conflict(
         self,
         request_id: str,
@@ -1068,19 +1104,7 @@ class OrchestratorBase:
                 )
             ):
                 continue
-            # _fail_request_client_error would tear down the incumbent.
-            if artifact_dirs:
-                # Only the rejected submission's private directories can
-                # be removed. The conflict may be with an unpublished child.
-                self._discard_unowned_artifacts(artifact_dirs, self._shared_requests if before_enqueue else None)
-            await self.output_async_queue.put(
-                ErrorMessage(
-                    request_id=request_id,
-                    stage_id=stage,
-                    status_code=409,
-                    error="Request ID or a worker child ID is already active",
-                )
-            )
+            await self._reject_occupied_worker(request_id, stage, artifact_dirs, before_enqueue=before_enqueue)
             return True
         return False
 
@@ -1154,10 +1178,22 @@ class OrchestratorBase:
         if not request_ids:
             return []
         abort_outputs: list[OutputMessage] = []
+
+        def active(key: str) -> bool:
+            return owners is None or (key in owners and self.request_states.get(key) is owners[key])
+
+        def current_owner(key: str) -> OrchestratorRequestState | None:
+            return self.request_states.get(key) if active(key) else None
+
         for pool in self.stage_pools:
             if owners is not None:
-                request_ids = [k for k in request_ids if self.request_states.get(k) is owners[k]]
-            stage_outputs = await pool.abort_requests(request_ids) or []
+                request_ids = [k for k in request_ids if active(k)]
+                if not request_ids:
+                    break
+            if owners is not None and isinstance(pool, StagePool) and pool._replica_group is None:
+                stage_outputs = await pool.abort_requests(request_ids, current_owner=current_owner)
+            else:
+                stage_outputs = await pool.abort_requests(request_ids) or []
             if bool(getattr(pool, "final_output", False)) and getattr(pool, "stage_type", None) != "diffusion":
                 final_output_type = getattr(pool.stage_client, "final_output_type", None) or "text"
                 for orch_req_id, request_output in stage_outputs:
@@ -1190,6 +1226,8 @@ class OrchestratorBase:
             # acknowledged abort. A failed RPC leaves a retryable admission.
             if owners is None:
                 pool.release_bindings(request_ids)
+        if owners is not None:
+            abort_outputs = [row for row in abort_outputs if active(row.request_id)]
         last_index_by_req: dict[str, int] = {}
         for index, output_msg in enumerate(abort_outputs):
             last_index_by_req[output_msg.request_id] = index
@@ -1414,26 +1452,39 @@ class OrchestratorBase:
         ``_finish_raw_terminal_requests`` once routing is done.
         """
         pool = self.stage_pools[stage_id]
-        poll = None
+        poll: Any = None
         if getattr(pool, "_replica_group", None) is not None:
-            # Dequeue is the first safe point for both loops. A batch may
-            # have waited in ready_q while a logical ID changed owners.
+            # Replica admissions are identified by the worker wire ID.
+            # Keep cache feedback even when resolving it drops a stale row.
+            misses = [row for row in raw_outputs.outputs if getattr(row, "mm_cache_miss_hashes", None)]
             poll = pool.accept_replica_poll(replica_id, raw_outputs)
-            await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs, poll=poll)
-            poll.retain(raw_outputs)
-            await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs, poll=poll)
+            if misses:
+                kept = {id(row) for row in raw_outputs.outputs}
+                for row in misses:
+                    if id(row) not in kept:
+                        await self._stale_cache_feedback(stage_id, row.mm_cache_miss_hashes)
         else:
-            await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs)
-            await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
+            poll = getattr(raw_terminal_request_ids, "owners", None)
+            if poll is None:
+                poll = OutputOwners(self.request_states, pool, raw_outputs.outputs, self._cfg_tracker)
+            else:
+                # Duplex workers may have resolved a turn-specific wire ID
+                # to the logical request while dispatching this batch.
+                poll.capture(raw_outputs.outputs)
+
+        await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs, poll=poll)
+        await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs, poll=poll)
         reported_session_errors: set[str] = set()
 
         for eco in raw_outputs.outputs:
-            if poll is not None and not poll.live(eco.request_id):
-                continue
             mm_cache_miss_hashes = getattr(eco, "mm_cache_miss_hashes", None)
+            if not poll.live(eco.request_id):
+                if mm_cache_miss_hashes:
+                    await self._stale_cache_feedback(stage_id, mm_cache_miss_hashes)
+                continue
             if mm_cache_miss_hashes and stage_id != 0:
                 await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, mm_cache_miss_hashes)
-                if poll is not None and not poll.live(eco.request_id):
+                if not poll.live(eco.request_id):
                     continue
             # Emit kv_wait_s before _handle_kv_ready_raw_outputs'
             # async_chunk early-return so it lands in all modes.
@@ -1451,7 +1502,7 @@ class OrchestratorBase:
             req_state = self.request_states.get(request_id) if request_id is not None else None
             if req_state is None and getattr(eco, "finish_reason", None) == FinishReason.ERROR:
                 # A failed sample of an n > 1 request fails the request, through the error branch below.
-                if poll is not None:
+                if not isinstance(poll, OutputOwners):
                     parent_id = poll.admissions[request_id].request
                 else:
                     parent_id = pool.parallel_sample_parent_id(request_id) if request_id is not None else None
@@ -1460,17 +1511,9 @@ class OrchestratorBase:
                     req_state = None
             if req_state is None:
                 # Stage 0's sender lives on the frontend. Deliver its cache
-                # feedback even after cancellation; consumers may drop the error
-                # only after the engine has invalidated those stale entries.
+                # feedback without an error that might reach a future owner.
                 if mm_cache_miss_hashes and stage_id == 0:
-                    await self.output_async_queue.put(
-                        ErrorMessage(
-                            request_id=request_id,
-                            stage_id=stage_id,
-                            error="Multi-modal processor cache miss.",
-                            mm_cache_miss_hashes=mm_cache_miss_hashes,
-                        )
-                    )
+                    await self._stale_cache_feedback(stage_id, mm_cache_miss_hashes)
                 continue
 
             segment_finished = bool(getattr(eco, "is_segment_finished", False))
@@ -1542,7 +1585,7 @@ class OrchestratorBase:
                 eco, "action_capture_expected", False
             ):
                 await self._route_capture_step(stage_id, eco, req_state, segment_finished)
-                if poll is not None and not poll.live(eco.request_id):
+                if not poll.live(eco.request_id):
                     continue
 
             if await self._apply_raw_terminal_stage_finish(
@@ -1551,9 +1594,9 @@ class OrchestratorBase:
                 req_state,
             ):
                 raw_terminal_request_ids.add(
-                    poll.terminal(req_state.request_id) if poll is not None else req_state.request_id
+                    req_state.request_id if isinstance(poll, OutputOwners) else poll.terminal(req_state.request_id)
                 )
-            if poll is not None and not poll.live(eco.request_id):
+            if not poll.live(eco.request_id):
                 continue
 
             if (
@@ -1568,7 +1611,7 @@ class OrchestratorBase:
                 reported_session_errors.add(req_state.request_id)
                 if request_id is not None:
                     reported_session_errors.add(request_id)
-            if isinstance(getattr(eco, "stage_work", None), list):
+            if poll.live(eco.request_id) and isinstance(getattr(eco, "stage_work", None), list):
                 self._collect_duplex_stage_work(stage_id, eco, req_state)
 
         iteration_stats = IterationStats() if self._stat_logger is not None and raw_outputs.outputs else None
@@ -1576,7 +1619,7 @@ class OrchestratorBase:
             replica_id,
             raw_outputs,
             iteration_stats=iteration_stats,
-            **({"poll": poll} if poll is not None else {}),
+            poll=poll,
         )
         if reported_session_errors:
             # Duplex already enqueued the client error. Drop a processor
@@ -1584,6 +1627,8 @@ class OrchestratorBase:
             processed = [
                 output for output in processed if getattr(output, "request_id", None) not in reported_session_errors
             ]
+            if not isinstance(poll, OutputOwners):
+                processed = poll.results(processed)
         self._stamp_poll_segment_finished(stage_id, raw_outputs, processed)
 
         if self._stat_logger is not None and (raw_outputs.scheduler_stats is not None or iteration_stats is not None):
@@ -1607,6 +1652,14 @@ class OrchestratorBase:
 
         return processed
 
+    async def _stale_cache_feedback(self, stage_id: int, hashes: list[str]) -> None:
+        if stage_id == 0:
+            # The sender cache lives on the frontend. This must not be a
+            # request error, since that ID may already name another owner.
+            await self.output_async_queue.put(InvalidateMMCache(hashes=hashes))
+        else:
+            await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, hashes)
+
     async def _route_upstream_first_audio(
         self, stage_id: int, replica_id: int, raw_outputs: Any, *, poll: Any = None
     ) -> None:
@@ -1617,9 +1670,13 @@ class OrchestratorBase:
         Cancellation and stage errors use ordinary request cleanup.
         """
         kept = []
+        if poll is None:
+            poll = OutputOwners(self.request_states, self.stage_pools[stage_id], raw_outputs.outputs)
         final_output = self.stage_pools[stage_id].final_output
         for eco in raw_outputs.outputs:
-            if poll is not None and not poll.live(eco.request_id):
+            if not poll.live(eco.request_id):
+                if getattr(eco, "mm_cache_miss_hashes", None):
+                    kept.append(eco)
                 continue
             mm = getattr(eco, "multimodal_output", None)
             is_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_KEY, False))
@@ -1640,7 +1697,7 @@ class OrchestratorBase:
                 if not isinstance(audio, torch.Tensor) or audio.numel() == 0:
                     await self._handle_stage_error(stage_id, eco, error="Invalid or empty first-audio payload")
                     continue
-                req_state.pending_upstream_first_audio = (stage_id, poll.hold(eco) if poll is not None else eco)
+                req_state.pending_upstream_first_audio = (stage_id, poll.hold(eco))
                 await self._flush_upstream_first_audio(req_state)
                 continue
             if (
@@ -1650,9 +1707,7 @@ class OrchestratorBase:
                 and (requires_first or req_state.pending_first_audio_outputs)
                 and getattr(eco, "finish_reason", None) != FinishReason.ERROR
             ):
-                req_state.pending_first_audio_outputs.append(
-                    (stage_id, replica_id, poll.hold(eco) if poll is not None else eco)
-                )
+                req_state.pending_first_audio_outputs.append((stage_id, replica_id, poll.hold(eco)))
                 continue
             kept.append(eco)
         raw_outputs.outputs = kept
@@ -1680,8 +1735,11 @@ class OrchestratorBase:
         req_state.pending_upstream_first_audio = None
         req_state.upstream_first_audio = True
         try:
-            processed = await pool.process_llm_raw_outputs(replica_id, OmniEngineCoreOutputs(outputs=[first_output]))
-            await self._handle_processed_outputs(codec_stage, replica_id, processed)
+            raw = OmniEngineCoreOutputs(outputs=[first_output])
+            poll = RawTerminals(self.request_states, pool, raw).owners
+            processed = await pool.process_llm_raw_outputs(replica_id, raw, poll=poll)
+            if self.request_states.get(req_state.request_id) is req_state:
+                await self._handle_processed_outputs(codec_stage, replica_id, processed)
         except EngineDeadError as error:
             await self._handle_dead_replica(codec_stage, replica_id, error)
             return
@@ -1700,10 +1758,9 @@ class OrchestratorBase:
         for pending_stage, pending_replica, output in ready:
             if self.request_states.get(req_state.request_id) is not req_state:
                 break
-            terminal: set[str] = set()
-            processed = await self._process_llm_stage_outputs(
-                pending_stage, pending_replica, OmniEngineCoreOutputs(outputs=[output]), terminal
-            )
+            raw = OmniEngineCoreOutputs(outputs=[output])
+            terminal = RawTerminals(self.request_states, self.stage_pools[pending_stage], raw, self._cfg_tracker)
+            processed = await self._process_llm_stage_outputs(pending_stage, pending_replica, raw, terminal)
             await self._handle_processed_outputs(pending_stage, pending_replica, processed)
             await self._finish_raw_terminal_requests(pending_stage, pending_replica, terminal)
 
@@ -1887,6 +1944,9 @@ class OrchestratorBase:
                             if raw_outputs is None:
                                 continue
 
+                            raw_terminal_request_ids = RawTerminals(
+                                self.request_states, pool, raw_outputs, self._cfg_tracker
+                            )
                             processed = await self._process_llm_stage_outputs(
                                 stage_id, replica_id, raw_outputs, raw_terminal_request_ids
                             )
@@ -1947,7 +2007,10 @@ class OrchestratorBase:
                     if raw_outputs is None:
                         await asyncio.sleep(0.001)
                         continue
-                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
+                    # A slow sibling can leave this poll queued across an
+                    # abort and re-admission. Capture its owner at read time.
+                    terminals = RawTerminals(self.request_states, pool, raw_outputs, self._cfg_tracker)
+                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, (raw_outputs, terminals)))
                     self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
             except asyncio.CancelledError:
                 raise
@@ -2153,6 +2216,7 @@ class OrchestratorBase:
                             pool.record_output_timestamps([payload])
                         processed = [payload]
                     else:
+                        payload, raw_terminal_request_ids = payload
                         processed = await self._process_llm_stage_outputs(
                             stage_id, replica_id, payload, raw_terminal_request_ids
                         )
@@ -2216,8 +2280,10 @@ class OrchestratorBase:
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
         poll = getattr(outputs, "replica_poll", None)
+        if poll is None:
+            poll = OutputOwners(self.request_states, self.stage_pools[stage_id], outputs)
         for output in outputs:
-            if poll is not None and not poll.live(output.request_id):
+            if not poll.live(output.request_id):
                 continue
             req_state = self.request_states.get(output.request_id)
             if req_state is None:
@@ -2239,7 +2305,7 @@ class OrchestratorBase:
                 stage_metrics = self._attach_finished_stage_metrics(stage_id, replica_id, output, req_state)
 
             await self._route_output(stage_id, replica_id, output, req_state, stage_metrics)
-            if poll is not None and not poll.live(output.request_id):
+            if not poll.live(output.request_id):
                 continue
             self._note_routed_stage_output(stage_id, output, req_state)
 
@@ -2320,7 +2386,7 @@ class OrchestratorBase:
         if self.request_states.get(request_id) is not owner:
             return
         await self._cleanup_request_ids(
-            [parent_id, *self._cfg_tracker.cleanup_parent(parent_id)],
+            [parent_id],
             abort=True,
             release_owners=True,
             trace_error=resolved_error_type or "stage_error",
@@ -2441,7 +2507,7 @@ class OrchestratorBase:
             if self.request_states.get(req_id) is not victims[req_id]:
                 continue
             await self._cleanup_request_ids(
-                [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+                [req_id],
                 abort=True,
                 # A session-owned request has an owner that outlives the stage
                 # request: without this the runner and its admission slot
@@ -2479,7 +2545,7 @@ class OrchestratorBase:
         if self.request_states.get(req_id) is not victim:
             return
         await self._cleanup_request_ids(
-            [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+            [req_id],
             abort=True,
             release_owners=True,
             trace_error="engine_dead",
@@ -2514,7 +2580,7 @@ class OrchestratorBase:
         if self.request_states.get(req_id) is not victim:
             return
         await self._cleanup_request_ids(
-            [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+            [req_id],
             abort=True,
             release_owners=release_owners,
             trace_error=error_type or DEFAULT_CLIENT_ERROR_TYPE,
@@ -2528,6 +2594,7 @@ class OrchestratorBase:
         stage_id: int,
         operation: str,
         dispatch_req_id: str | None = None,
+        worker_rollback: WorkerRollback | None = None,
     ) -> bool:
         """Run a dispatch action, converting stage unavailability into a
         single-request failure.
@@ -2554,14 +2621,26 @@ class OrchestratorBase:
         submitted under its parent's attribution) and is used to locate the
         replica that died.
         """
-        owner = None
-        if getattr(self, "stage_pools", ()) and getattr(self.stage_pools[0], "_replica_group", None) is not None:
-            owner = self.request_states.get(req_id)
+        owner = getattr(self, "request_states", {}).get(req_id)
+        if self._worker_retiring(req_id):
+            return False
+        # A duplex turn can rotate the worker without replacing its long-lived
+        # logical state. A rollback of this same turn may clear the binding.
+        bindings = getattr(self.stage_pools[stage_id], "_worker_request_ids", {}) if owner is not None else {}
+        worker_key = dispatch_req_id or req_id
+        worker = bindings.get(worker_key)
 
         def retired() -> bool:
-            return owner is not None and (
-                self.request_states.get(req_id) is not owner
-                or any(isinstance(s, WorkerStream) and s.admission.closed for s in owner.shm_stream_ids)
+            if owner is None:
+                return False
+            if self.request_states.get(req_id) is not owner:
+                return True
+            if worker is not None and bindings.get(worker_key, worker) != worker:
+                return True
+            streams = getattr(owner, "shm_stream_ids", ())
+            return bool(streams) and (
+                self._worker_retiring(req_id)
+                or any(isinstance(s, WorkerStream) and s.admission.closed for s in streams)
             )
 
         try:
@@ -2670,6 +2749,16 @@ class OrchestratorBase:
                 f"Request contains a value that cannot be serialized: {e}",
             )
             return False
+        except (Exception, asyncio.CancelledError):
+            # Classified errors above already trigger owner cleanup. Roll
+            # back a possibly delivered ADD on unexpected failure too,
+            # preserving the original failure and any retryable admission.
+            if worker_rollback is not None and worker_rollback.pending and not retired():
+                try:
+                    await self._cleanup_request_ids([req_id], abort=True, release_owners=True, trace_error="submission")
+                except (Exception, asyncio.CancelledError):
+                    logger.warning("Worker rollback incomplete for req=%s stage-%s", req_id, stage_id, exc_info=True)
+            raise
 
     # ---- Shared helpers ----
 
@@ -2707,56 +2796,68 @@ class OrchestratorBase:
         if not request_ids:
             return []
 
-        if getattr(self, "stage_pools", ()) and getattr(self.stage_pools[0], "_replica_group", None) is not None:
-            # The two dispatch loops can retire one request concurrently.
-            # Close even not-yet-bound streams before yielding to either.
-            if self._replica_retirements is None:
-                from vllm_omni.worker.rust_replicas import Retirements
-
-                self._replica_retirements = Retirements()
-
-            owners = {k: self.request_states.get(k) for k in request_ids}
-            for k, state in list(owners.items()):
+        # Discover the complete CFG bundle without deleting its links. An
+        # overlapping cleanup (or retry of a failed RPC) needs the same set.
+        keys = dict.fromkeys(request_ids)
+        orphaned: dict[str, str] = {}
+        for rid in keys:
+            pid = self._cfg_tracker.get_parent_id(rid)
+            if pid is not None and pid not in keys and not self._cfg_tracker.is_companion_done(rid):
+                orphaned.setdefault(pid, rid)
+        for pid in orphaned:
+            keys[pid] = None
+        for rid in list(keys):
+            for cid in self._cfg_tracker.get_companion_request_ids(rid).values():
+                keys[cid] = None
+        requests = list(keys)
+        retirements = getattr(self, "_retirements", None)
+        pending = retirements is not None and any(k in retirements.closing for k in requests)
+        replicated = (
+            bool(getattr(self, "stage_pools", ())) and getattr(self.stage_pools[0], "_replica_group", None) is not None
+        )
+        if (
+            replicated
+            or pending
+            or (
+                (abort or orphaned) and any(getattr(self.request_states.get(k), "shm_stream_ids", ()) for k in requests)
+            )
+        ):
+            owners = {k: self.request_states.get(k) for k in requests}
+            for state in owners.values():
                 for stream in getattr(state, "shm_stream_ids", ()):
                     if isinstance(stream, WorkerStream):
-                        # A failed abort may be retried only as an abort. An
-                        # overtaking ordinary finish must not erase its owner.
-                        if stream.admission.closed and not abort and k not in self._replica_retirements.pending:
-                            del owners[k]
-                            break
                         stream.admission.closed = True
-            request_ids = list(owners)
 
-            async def retire(keys: list[str]) -> list[OutputMessage]:
-                return await self._cleanup_request_batch(keys, abort, trace_error, owners)
+            async def retire(active: list[str]) -> list[OutputMessage]:
+                return await self._cleanup_request_batch(active, abort, trace_error, orphaned, owners)
 
-            # The approved graphs have no CFG expansion; an ordinary
-            # completion with no pending abort stays entirely synchronous.
-            if abort or self._replica_retirements.pending:
-                return await self._replica_retirements.settle(request_ids, retire)
-            return await retire(request_ids)
-        return await self._cleanup_request_batch(request_ids, abort, trace_error)
+            if abort or orphaned or pending:
+                if retirements is None:
+                    self._retirements = retirements = Retirements()
+                return await retirements.settle(owners, retire, abort=abort, notify_parent=bool(orphaned))
+            return await retire(requests)
+        return await self._cleanup_request_batch(requests, abort, trace_error, orphaned)
 
     async def _cleanup_request_batch(
         self,
         request_ids: list[str],
         abort: bool,
         trace_error: str | None,
+        orphaned: dict[str, str],
         owners: dict[str, Any] | None = None,
     ) -> list[OutputMessage]:
-        if owners is not None:
-            request_ids = [k for k in request_ids if self.request_states.get(k) is owners[k]]
-        self._discard_shared_requests(request_ids)
-        for req_id in request_ids:
+        def live() -> list[str]:
+            if owners is None:
+                return request_ids
+            return [k for k in request_ids if self.request_states.get(k) is owners[k]]
+
+        cleanup_ids = live()
+        self._discard_shared_requests(cleanup_ids)
+        for req_id in cleanup_ids:
             self._preparing_worker_frames.pop(req_id, None)
-        cleanup_ids = list(dict.fromkeys(request_ids))
-        batch = set(cleanup_ids)
-        orphaned_parents: dict[str, str] = {}
-        for rid in cleanup_ids:
-            pid = self._cfg_tracker.get_parent_id(rid)
-            if pid is not None and pid not in batch and not self._cfg_tracker.is_companion_done(rid):
-                orphaned_parents.setdefault(pid, rid)
-        for pid, cid in orphaned_parents.items():
+        for pid, cid in orphaned.items():
+            if pid not in cleanup_ids:
+                continue
             parent_state = self.request_states.get(pid)
             if parent_state is not None and parent_state.trace is not None:
                 parent_state.trace.fail("cfg_companion_lost")
@@ -2768,20 +2869,16 @@ class OrchestratorBase:
                     error=f"CFG companion {cid} was aborted or lost before its outputs arrived",
                 )
             )
-            batch.add(pid)
-            cleanup_ids.append(pid)
-        for rid in list(cleanup_ids):
-            for cid in self._cfg_tracker.cleanup_parent(rid):
-                if cid not in batch:
-                    batch.add(cid)
-                    cleanup_ids.append(cid)
+            cleanup_ids = live()
         abort_outputs: list[OutputMessage] = []
         if abort:
             if owners is None:
                 abort_outputs = await self._abort_request_ids(cleanup_ids)
             else:
                 abort_outputs = await self._abort_request_ids(cleanup_ids, owners=owners)
-                cleanup_ids = [k for k in cleanup_ids if self.request_states.get(k) is owners[k]]
+                cleanup_ids = live()
+        for rid in cleanup_ids:
+            self._cfg_tracker.cleanup_parent(rid)
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)
         for request_id in cleanup_ids:
@@ -2934,7 +3031,15 @@ class OrchestratorBase:
         """Finish requests whose raw terminal had no processed output."""
         pool = self.stage_pools[stage_id]
 
+        owners = getattr(request_ids, "owners", None)
+        untracked = None
+        if owners is None and len(request_ids) > 1 and getattr(pool, "_replica_group", None) is None:
+            untracked = {key: self.request_states.get(key) for key in request_ids}
         for request_id in request_ids:
+            if untracked is not None and self.request_states.get(request_id) is not untracked[request_id]:
+                continue
+            if owners is not None and not owners.live(request_id):
+                continue
             if (group := getattr(pool, "_replica_group", None)) is not None:
                 root = group.root(pool, request_id)
                 if root is None:
@@ -2960,12 +3065,7 @@ class OrchestratorBase:
                     await self.output_async_queue.put(pending)
                     if self.request_states.get(request_id) is not req_state:
                         continue
-                    await self._cleanup_request_ids(
-                        [
-                            request_id,
-                            *self._cfg_tracker.cleanup_parent(request_id),
-                        ]
-                    )
+                    await self._cleanup_request_ids([request_id])
 
                 # A real terminal output is pending; do not replace it with
                 # the swallowed-output fallback before upstream completion.
@@ -3016,12 +3116,7 @@ class OrchestratorBase:
                 )
             )
             if self.request_states.get(request_id) is req_state:
-                await self._cleanup_request_ids(
-                    [
-                        request_id,
-                        *self._cfg_tracker.cleanup_parent(request_id),
-                    ]
-                )
+                await self._cleanup_request_ids([request_id])
 
     def _maybe_clone_diffusion_params_for_cfg(self, request_id: str, params: Any) -> Any:
         """Attach CFG companion ids to diffusion sampling params when needed."""
@@ -3056,8 +3151,24 @@ class OrchestratorBase:
     ) -> None:
         """Route a processed output: send to frontend and/or forward."""
         req_id = output.request_id
+        if self._worker_retiring(req_id):
+            return
         group = getattr(self.stage_pools[stage_id], "_replica_group", None)
         entry = group.active.get(req_id) if group is not None else None
+        # Direct session hooks can supply an unregistered state. Preserve
+        # that case only while no other owner has taken the ID.
+        states = getattr(self, "request_states", {})
+        owner = states.get(req_id)
+        if owner is not None and owner is not req_state:
+            return
+
+        def live() -> bool:
+            return states.get(req_id) is owner and (
+                group is None or entry is not None and group.live(self.stage_pools[stage_id], entry)
+            )
+
+        if not live():
+            return
         finished = output.finished
         submit_ts = req_state.stage_submit_ts.get(stage_id)
         segment_finished = req_state.streaming.enabled and req_state.streaming.segment(stage_id).finished
@@ -3073,7 +3184,8 @@ class OrchestratorBase:
         if finished and self._cfg_tracker.is_companion(req_id):
             self._cfg_tracker.set_companion_output(req_id, output)
             await self._handle_cfg_companion_ready(req_id)
-            await self._cleanup_request_ids([req_id])
+            if self.request_states.get(req_id) is req_state:
+                await self._cleanup_request_ids([req_id])
             return
 
         if finished and not segment_finished:
@@ -3129,7 +3241,7 @@ class OrchestratorBase:
                 )
             )
 
-        if group is not None and (entry is None or not group.live(self.stage_pools[stage_id], entry)):
+        if not live():
             return
         if self._pd_pair is not None and finished and stage_id == self._pd_pair[0]:
             kv_params = getattr(output, "kv_transfer_params", None)
@@ -3138,6 +3250,8 @@ class OrchestratorBase:
             req_state.pd_prefill_multimodal_output = getattr(output, "multimodal_output", None)
 
         if await self._intercept_stage_output(stage_id, replica_id, output, req_state, stage_metrics, submit_ts):
+            return
+        if not live():
             return
 
         next_logical = self._resolve_next_stage_id(stage_id)
@@ -3177,7 +3291,7 @@ class OrchestratorBase:
                 if (
                     req_state.streaming.enabled
                     # A failed forward may already have cleaned up this request.
-                    and self.request_states.get(req_id) is req_state
+                    and live()
                     and finished
                     and not final_only_finished
                     and not req_state.session_owned
@@ -3193,18 +3307,16 @@ class OrchestratorBase:
                         is_final_update=True,
                     )
 
+        if not live():
+            return
         pending = req_state.pending_final_output
         if pending is not None and set(req_state.stage_submit_ts).issubset(req_state.finished_stage_ids):
             req_state.pending_final_output = None
             await self.output_async_queue.put(pending)
             request_finished = True
 
-        if group is not None and (
-            self.request_states.get(req_id) is not req_state or not group.live(self.stage_pools[stage_id], entry)
-        ):
-            return
-        if request_finished and not req_state.session_owned:
-            await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
+        if request_finished and not req_state.session_owned and live():
+            await self._cleanup_request_ids([req_id])
 
     def _is_auxiliary_stage(self, stage_id: int) -> bool:
         """Return whether ``stage_id`` is an out-of-band auxiliary stage skipped by sequential forwarding."""
@@ -3620,6 +3732,8 @@ class OrchestratorBase:
         poll: Any = None,
     ) -> None:
         """Forward split requests once stage-0 KV is ready."""
+        if poll is None and len(raw_outputs.outputs) > 1:
+            poll = OutputOwners(self.request_states, self.stage_pools[stage_id], raw_outputs.outputs, self._cfg_tracker)
         # A finished AR request may already have submitted its downstream
         # stage. Resolve a late lease failure before routing any ready
         # sibling in this same poll, including CFG and parallel samples.
@@ -3631,13 +3745,15 @@ class OrchestratorBase:
                 continue
             req_id = raw_output.request_id
             if req_id not in self.request_states:
-                if poll is not None:
+                if poll is not None and not isinstance(poll, OutputOwners):
                     parent_id = poll.admissions[req_id].request
                 else:
                     parent_id = self._cfg_tracker.get_parent_id(req_id) or self.stage_pools[
                         stage_id
                     ].parallel_sample_parent_id(req_id)
                 if parent_id is None or parent_id not in self.request_states:
+                    continue
+                if poll is not None and not poll.live(parent_id):
                     continue
                 req_id = parent_id
             await self._handle_stage_error(stage_id, raw_output, request_id=req_id, error=str(params["kv_error"]))
@@ -3769,6 +3885,27 @@ class OrchestratorBase:
         params.extra_args = {**(params.extra_args or {}), PER_SAMPLE_KV_COUNT_KEY: n}
         return params
 
+    def _submission_owner(
+        self, req_id: str, state: OrchestratorRequestState, pool: StagePool
+    ) -> Callable[[str], OrchestratorRequestState | None] | None:
+        """Restrict downstream worker rollback to this admission and turn."""
+        if getattr(self, "request_states", {}).get(req_id) is not state:
+            return None
+        bindings = getattr(pool, "_worker_request_ids", {})
+        worker = bindings.get(req_id)
+
+        def current(name: str) -> OrchestratorRequestState | None:
+            if (
+                name == req_id
+                and self.request_states.get(name) is state
+                and bindings.get(name) == worker
+                and not self._worker_retiring(name)
+            ):
+                return state
+            return None
+
+        return current
+
     async def _forward_to_next_stage(
         self,
         req_id: str,
@@ -3784,9 +3921,20 @@ class OrchestratorBase:
         """Forward output to the next stage; a dead stage fails only this request."""
         next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
         guard = self._shared_requests.submission(req_id) if self._shared_requests is not None else nullcontext(True)
+        # A standalone diffusion adapter may have no request registry.
+        # An empty controller registry always means the admission is gone.
+        owners = getattr(self, "request_states", None)
         async with guard as allowed:
-            if not allowed:
+            if not allowed or (owners is not None and owners.get(req_id) is not req_state):
                 return
+            pool = self.stage_pools[next_logical]
+            rollback = None
+            if (
+                bool(getattr(req_state, "shm_stream_ids", ()))
+                and pool.stage_type == "llm"
+                and getattr(pool, "_replica_group", None) is None
+            ):
+                rollback = WorkerRollback()
             await self._dispatch_or_fail_request(
                 lambda: self._forward_to_next_stage_unguarded(
                     req_id,
@@ -3797,10 +3945,12 @@ class OrchestratorBase:
                     is_streaming_session=is_streaming_session,
                     is_final_update=is_final_update,
                     target_stage_id=next_logical,
+                    worker_rollback=rollback,
                 ),
                 req_id=req_id,
                 stage_id=next_logical,
                 operation="inter-stage forward",
+                worker_rollback=rollback,
             )
 
     async def _forward_to_next_stage_unguarded(
@@ -3814,10 +3964,17 @@ class OrchestratorBase:
         is_streaming_session: bool = False,
         is_final_update: bool = False,
         target_stage_id: int | None = None,
+        worker_rollback: WorkerRollback | None = None,
     ) -> None:
         """Forward output from the current logical stage to the next data-plane stage."""
         next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
         next_pool = self.stage_pools[next_logical]
+        next_metadata = self.stage_metadata[next_logical]
+        native_handoff = native_streams_enabled()
+        owners = getattr(self, "request_states", None)
+        if self._worker_retiring(req_id) or (owners is not None and owners.get(req_id) is not req_state):
+            # A stale worker handoff cannot rebind or release a successor.
+            return
         pinned_replica_id = self._session_route(next_logical, req_state)
         if pinned_replica_id is not None:
             next_pool.bind_request_to_replica(req_id, pinned_replica_id)
@@ -3827,7 +3984,6 @@ class OrchestratorBase:
         if req_state.yield_stage_id != src_stage_id and not next_pool.live_replica_ids():
             await self._fail_request_dead_stage(req_id, next_logical)
             return
-        next_metadata = self.stage_metadata[next_logical]
         params = req_state.sampling_params_list[next_logical]
         source_outputs = [output]
         next_stage_resumable = is_streaming_session and not is_final_update
@@ -3874,7 +4030,7 @@ class OrchestratorBase:
                     )
                 )
                 await self._cleanup_request_ids(
-                    [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+                    [req_id],
                     abort=True,
                     trace_error="cfg_companion_missing",
                 )
@@ -3929,7 +4085,7 @@ class OrchestratorBase:
                         )
                     )
                     await self._cleanup_request_ids(
-                        [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+                        [req_id],
                         trace_error="empty_stage_input",
                     )
                     return
@@ -3956,7 +4112,7 @@ class OrchestratorBase:
                             )
                         )
                         await self._cleanup_request_ids(
-                            [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
+                            [req_id],
                             trace_error="empty_stage_input",
                         )
                         return
@@ -4056,6 +4212,7 @@ class OrchestratorBase:
                 already_submitted=already_submitted,
                 t_submit_start=_t_submit_start,
                 pinned_replica_id=pinned_replica_id,
+                worker_rollback=worker_rollback,
             )
             return
 
@@ -4068,11 +4225,41 @@ class OrchestratorBase:
         # A stateful engine bridge may stage a cursor until this request's
         # single forwarded row is accepted by its downstream replica.
         receipt = None
-        if native_streams_enabled():
+        source_options: dict[str, Any] = {}
+        if native_handoff:
             from vllm_omni.worker.rust_full import NativeInputProcessor
 
             processor = next_metadata.custom_process_input_func
-            if type(processor) is NativeInputProcessor and processor.engine_only:
+            if processor is None:
+                # A full worker publication can precede its token envelope.
+                # Reject a missing envelope before it can strand that frame.
+                source_config = self.stage_pools[src_stage_id].stage_vllm_config
+                rows = getattr(output, "outputs", None)
+                sources = next_metadata.engine_input_source
+                if (
+                    getattr(source_config, "model_config", None) is None
+                    or not sources
+                    or len(sources) != 1
+                    or type(sources[0]) is not int
+                    or sources[0] != src_stage_id
+                ):
+                    failure = "Missing source for native worker handoff"
+                elif not rows or getattr(rows[0], "token_ids", None) is None:
+                    failure = "Missing token output for native worker handoff"
+                else:
+                    failure = None
+                if failure is not None:
+                    await self._fail_request_client_error(
+                        req_id,
+                        next_logical,
+                        failure,
+                        status_code=HTTPStatus.BAD_GATEWAY.value,
+                        error_type="NativeWorkerHandoffError",
+                        release_owners=True,
+                    )
+                    return
+                source_options["source_vllm_config"] = source_config
+            elif type(processor) is NativeInputProcessor and processor.engine_only:
                 receipt = processor._engine_policy.begin_submission(req_state.streaming)
 
         previous_decoder = req_state.streaming.source_token_decoder
@@ -4089,6 +4276,7 @@ class OrchestratorBase:
                 source_outputs,
                 req_state.prompt,
                 streaming_context=receipt if receipt is not None else req_state.streaming,
+                **source_options,
             )
         except OmniClientError as exc:
             await self._fail_request_client_error(
@@ -4156,12 +4344,17 @@ class OrchestratorBase:
                     stage_submit_ts=submit_ts,
                 )
             )
-            await self._cleanup_request_ids(
-                [req_id, *self._cfg_tracker.cleanup_parent(req_id)], abort=prewarmed_downstream
-            )
+            await self._cleanup_request_ids([req_id], abort=prewarmed_downstream)
             return
 
         self._annotate_next_stage_inputs(src_stage_id, req_state, next_inputs)
+        current_owner = self._submission_owner(req_id, req_state, next_pool)
+        if current_owner is None:
+            return
+        if worker_rollback is not None and not already_submitted:
+            route_kwargs["worker_rollback"] = worker_rollback
+        route_kwargs["current_owner"] = current_owner
+
         # Build and submit requests for each input
         yielding = req_state.yield_stage_id == src_stage_id
         yielded_requests: list[EngineCoreRequest] = []
@@ -4176,6 +4369,8 @@ class OrchestratorBase:
                 else self._stage_input_submission(next_logical)
             )
             async with input_guard as mark_submitting:
+                if current_owner(req_id) is None:
+                    return
                 try:
                     # A yielded request's receiver replica is picked by the call that submits it.
                     scoped_replica_id = (
@@ -4200,6 +4395,8 @@ class OrchestratorBase:
                         # Rendering may have cached media before validation or
                         # request conversion failed, without returning mm_features.
                         await asyncio.to_thread(self._clear_stage_input_cache, next_logical)
+                    if current_owner(req_id) is None:
+                        return
                     # A forwarded input rejected by this stage fails only its request.
                     logger.warning(
                         "[Orchestrator] req=%s: stage-%s rejected the forwarded input: %s", req_id, next_logical, exc
@@ -4208,7 +4405,7 @@ class OrchestratorBase:
                         req_id, next_logical, str(exc), release_owners=req_state.session_owned
                     )
                     return
-                request_is_current = self.request_states.get(req_id) is req_state
+                request_is_current = current_owner(req_id) is not None
                 if yielding or not request_is_current:
                     # Not sent from here, so the sender cache must not count its media as delivered.
                     if not self._next_stage_input_is_tokens(next_input):
@@ -4240,7 +4437,7 @@ class OrchestratorBase:
                         expected_replica_id=scoped_replica_id,
                         **route_kwargs,
                     )
-                if receipt is not None and self.request_states.get(req_id) is not req_state:
+                if current_owner(req_id) is None:
                     return
                 stamp_downstream_stage_submit(
                     req_state,
@@ -4259,6 +4456,10 @@ class OrchestratorBase:
                 receipt.accepted()
 
         if yielding:
+            # Releasing unsent media references can suspend on the final
+            # row. Do not finish a new admission with the old result.
+            if current_owner(req_id) is None:
+                return
             await self._return_next_stage_input_to_caller(
                 req_id,
                 req_state,
@@ -4295,6 +4496,7 @@ class OrchestratorBase:
         params_override: OmniSamplingParams | None = None,
         pinned_replica_id: int | None = None,
         requested_replica_id: int | None = None,
+        worker_rollback: WorkerRollback | None = None,
     ) -> None:
         """Submit requests built from the source stage's output to the receiver stage."""
         if req_state.yield_stage_id == source_stage_id:
@@ -4314,7 +4516,12 @@ class OrchestratorBase:
             update_kwargs["requested_replica_id"] = requested_replica_id
         if submit_kwargs is not None:
             update_kwargs["submit_kwargs"] = submit_kwargs
+        current_owner = self._submission_owner(req_id, req_state, to_pool)
+        if current_owner is not None and to_pool.stage_type == "llm":
+            update_kwargs["current_owner"] = current_owner
         initial_kwargs = dict(update_kwargs)
+        if worker_rollback is not None:
+            initial_kwargs["worker_rollback"] = worker_rollback
         if params_override is not None:
             initial_kwargs["params_override"] = params_override
         for request in requests:
@@ -4329,6 +4536,8 @@ class OrchestratorBase:
                 replica_id = await to_pool.submit_update(req_id, req_state, request, **update_kwargs)
             else:
                 replica_id = await to_pool.submit_initial(req_id, req_state, request, **initial_kwargs)
+            if current_owner is not None and current_owner(req_id) is None:
+                return
             stamp_downstream_stage_submit(
                 req_state,
                 receiver_stage_id,
@@ -4918,6 +5127,9 @@ class Orchestrator(OrchestratorBase):
         """Submit a next stage input returned by an earlier request as a new request at its receiver stage."""
         req_id = msg.request_id
         receiver_stage_id = msg.receiver_stage_id
+        if self._worker_retiring(req_id, 1):
+            await self._reject_occupied_worker(req_id, receiver_stage_id)
+            return
         if native_streams_enabled() and await self._native_id_conflict(req_id, receiver_stage_id, (req_id,)):
             return
         stage_requests = msg.requests
@@ -5064,8 +5276,13 @@ class Orchestrator(OrchestratorBase):
         # dirs; state-based failure cleanup cannot find them yet.
         artifact_dirs = msg.request_artifact_dirs or []
         reserved: tuple[str, ...] = ()
+        n = getattr(sampling_params_list[stage_id], "n", 1) or 1
+        if self._worker_retiring(request_id, n) or any(
+            self._worker_retiring(c, 1) for c in (msg.cfg_companion_ids or {}).values()
+        ):
+            await self._reject_occupied_worker(request_id, stage_id, artifact_dirs)
+            return
         if native_streams_enabled():
-            n = getattr(sampling_params_list[stage_id], "n", 1) or 1
             if (msg.cfg_companion_ids or msg.cfg_admission) and getattr(
                 self.stage_pools[0], "_replica_group", None
             ) is not None:
@@ -5344,7 +5561,7 @@ class Orchestrator(OrchestratorBase):
     async def _handle_streaming_update(self, msg: StageSubmissionMessage) -> None:
         """Handle a streaming_update message for an existing request."""
         request_id = msg.request_id
-        if self._reserved_worker_child(request_id):
+        if self._reserved_worker_child(request_id) or self._worker_retiring(request_id):
             return
         request = msg.prompt
         final_stage_id = msg.final_stage_id
@@ -5393,7 +5610,7 @@ class Orchestrator(OrchestratorBase):
         sampling_params_list = msg.sampling_params_list
 
         parent_state = self.request_states.get(parent_id)
-        if parent_state is None:
+        if parent_state is None or self._worker_retiring(parent_id) or self._worker_retiring(companion_id):
             logger.info(
                 "[Orchestrator] Dropping CFG companion %s (role=%s): parent %s is no longer active",
                 companion_id,

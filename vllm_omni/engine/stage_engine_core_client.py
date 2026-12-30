@@ -36,6 +36,7 @@ from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_client import StageClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
+from vllm_omni.engine.worker_stream import native_streams_enabled
 from vllm_omni.errors import OmniClientError
 from vllm_omni.utils.vllm_compat import resolve_collect_stats as _resolve_collect_stats
 
@@ -74,6 +75,8 @@ def _default_process_engine_inputs(
 ) -> list[OmniTokensPrompt]:
     from vllm_omni.inputs.data import OmniTokensPrompt
 
+    if native_streams_enabled():
+        raise RuntimeError("rust_full cannot invoke the Python default input processor")
     if not isinstance(prompt, list):
         prompt = [prompt]
 
@@ -557,6 +560,8 @@ class StageEngineCoreClientBase(_StageClientBase):
         source_outputs: list[Any],
         prompt: Any = None,
         streaming_context: Any | None = None,
+        *,
+        source_vllm_config: VllmConfig | None = None,
     ) -> list[OmniTokensPrompt]:
         """Process inputs from upstream stages.
 
@@ -564,12 +569,37 @@ class StageEngineCoreClientBase(_StageClientBase):
         and the original prompt.
         """
         if metadata.custom_process_input_func is not None:
+            if native_streams_enabled():
+                from vllm_omni.worker.rust_full import NativeInputProcessor
+
+                if type(metadata.custom_process_input_func) is not NativeInputProcessor:
+                    raise ValueError("rust_full requires a native stage input processor")
             return StageEngineCoreClientBase._call_custom_process_input(
                 metadata, vllm_config, source_outputs, prompt, streaming_context
             )
 
         if not metadata.engine_input_source:
             raise ValueError(f"engine_input_source empty for stage {metadata.stage_id}")
+        if native_streams_enabled():
+            from vllm_omni.worker.rust_full import _extension, _stage_route
+
+            native = _extension()
+            target = _stage_route(native, vllm_config.model_config)
+            sources = metadata.engine_input_source
+            if (
+                metadata.stage_type != "llm"
+                or type(metadata.stage_id) is not int
+                or metadata.stage_id != target.stage
+                or metadata.model_stage != target.model_stage
+                or len(sources) != 1
+                or type(sources[0]) is not int
+                or target.inbound != (sources[0], target.stage)
+            ):
+                raise ValueError("unregistered rust_full default input edge")
+            source = _stage_route(native, source_vllm_config.model_config) if source_vllm_config is not None else None
+            return native.default_engine_inputs(
+                target, source_outputs, prompt, metadata.requires_multimodal_data, source
+            )
         return _default_process_engine_inputs(source_outputs, prompt, metadata.requires_multimodal_data)
 
     @staticmethod

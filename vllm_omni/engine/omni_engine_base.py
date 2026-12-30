@@ -53,6 +53,7 @@ from vllm_omni.engine.messages import (
     CollectiveRPCResultMessage,
     EngineQueueMessage,
     ErrorMessage,
+    InvalidateMMCache,
     OutputMessage,
 )
 from vllm_omni.engine.orchestrator import OrchestratorBase
@@ -826,29 +827,32 @@ class OmniEngineBase:
         """Read one output message from the Orchestrator output queue."""
         try:
             msg = self.output_queue.sync_q.get(timeout=timeout)
-            self._invalidate_mm_cache_on_error(msg)
-            return msg
+            return None if self._consume_cache_feedback(msg) else msg
         except queue.Empty:
             if not self.is_alive():
                 raise RuntimeError("Orchestrator died unexpectedly. See logs above.")
             return None
 
-    def _invalidate_mm_cache_on_error(self, msg: EngineQueueMessage) -> None:
-        if not isinstance(msg, ErrorMessage) or msg.stage_id != 0 or not msg.mm_cache_miss_hashes:
-            return
+    def _consume_cache_feedback(self, msg: EngineQueueMessage) -> bool:
+        """Invalidate stage-zero entries. Only cache-only messages stop here."""
+        if isinstance(msg, InvalidateMMCache):
+            hashes = msg.hashes
+        elif isinstance(msg, ErrorMessage) and msg.stage_id == 0 and msg.mm_cache_miss_hashes:
+            hashes = msg.mm_cache_miss_hashes
+        else:
+            return False
         processor = self.input_processor
         cache = processor.renderer.mm_processor_cache if processor is not None else None
         if cache is not None:
-            for mm_hash in msg.mm_cache_miss_hashes:
+            for mm_hash in hashes:
                 cache.invalidate(mm_hash)
+        return isinstance(msg, InvalidateMMCache)
 
     def _drain_output_messages(self, max_messages: int) -> list[EngineQueueMessage]:
         assert self._output_sink is not None
         messages = self._output_sink.drain(max_messages)
         # Invalidate before the frontend routes (or drops) request-scoped errors.
-        for msg in messages:
-            self._invalidate_mm_cache_on_error(msg)
-        return messages
+        return [msg for msg in messages if not self._consume_cache_feedback(msg)]
 
     async def get_outputs_async(
         self,

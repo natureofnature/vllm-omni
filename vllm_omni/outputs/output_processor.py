@@ -678,6 +678,14 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                     if saved_children is not None and req_state.parent_req is not None:
                         req_state.parent_req.child_requests = saved_children
                 if request_output is not None:
+                    if not commit_state and isinstance(request_output, RequestOutput):
+                        # Cumulative outputs can alias mutable detokenizer lists.
+                        # Freeze this prefix before the worker RPC yields to a poll.
+                        for piece in request_output.outputs:
+                            piece.token_ids = list(piece.token_ids)
+                            if piece.logprobs is not None:
+                                # Both lists and FlatLogprobs support a detached slice.
+                                piece.logprobs = piece.logprobs[:]
                     abort_outputs.append(request_output)
                     if commit_state and req_state.queue is not None:
                         req_state.queue.put(request_output)
@@ -708,12 +716,8 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
     def commit_aborted_request_state(self, request_ids: Iterable[str], *, internal: bool) -> None:
         """Drop processor mappings after a successful physical EngineCore abort."""
         request_ids = list(request_ids)
-        for request_id in request_ids:
-            if internal:
-                req_state = self.request_states.get(request_id)
-                if req_state is not None:
-                    self._native_text_metrics_by_request.pop(req_state.external_req_id, None)
-            else:
+        if not internal:
+            for request_id in request_ids:
                 self._native_text_metrics_by_request.pop(request_id, None)
 
         internal_req_ids: list[str] = []
@@ -730,6 +734,9 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                             pass
                         if not internal_ids:
                             self.external_req_ids.pop(external_req_id, None)
+                    # A different live child may own this external name.
+                    if not internal_ids:
+                        self._native_text_metrics_by_request.pop(external_req_id, None)
             elif internal_ids := self.external_req_ids.pop(request_id, []):
                 internal_req_ids.extend(internal_ids)
 
@@ -740,7 +747,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
                 parent_req = req_state.parent_req
                 if parent_req is not None:
                     parent_req.child_requests.discard(request_id)
-                    if not parent_req.child_requests:
+                    if not parent_req.child_requests and self.parent_requests.get(parent_req.request_id) is parent_req:
                         self.parent_requests.pop(parent_req.request_id, None)
             elif parent := self.parent_requests.get(request_id):
                 if parent.child_requests:

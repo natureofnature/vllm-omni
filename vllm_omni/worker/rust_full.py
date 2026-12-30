@@ -77,6 +77,8 @@ def _extension() -> Any:
         "policy_hooks",
         "input_policy_counts",
         "engine_edge_counts",
+        "default_engine_inputs",
+        "default_input_counts",
         "encode_payload",
         "decode_payload",
         "SnapshotPlan",

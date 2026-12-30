@@ -4,9 +4,7 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
+from collections.abc import Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass
 from typing import Any
@@ -242,47 +240,6 @@ def expected_replicas(native: Any, pools: Sequence[Any], local_stages: Sequence[
             raise ValueError(f"incomplete or invalid rust_full replica table at stage {stage}")
         groups.append(ReplicaGroup(stage, tuple(slot["expected"]), tuple(pool.clients), duplex))
     return groups
-
-
-# Cleanup can be entered by the output loop (worker death / EOF), the
-# request loop (abort) and an abort callback itself. A callback must not
-# wait on an ancestor. Other observers await the same shielded work.
-_retiring = ContextVar("_retiring", default=False)
-
-
-class Retirements:
-    def __init__(self) -> None:
-        self.pending: dict[str, asyncio.Task[list[Any]]] = {}
-
-    async def settle(self, keys: list[str], cleanup: Callable[[list[str]], Awaitable[list[Any]]]) -> list[Any]:
-        keys = list(dict.fromkeys(keys))
-        earlier = {self.pending[k] for k in keys if k in self.pending}
-        fresh = [k for k in keys if k not in self.pending]
-
-        async def work() -> list[Any]:
-            token = _retiring.set(True)
-            try:
-                return await cleanup(fresh)
-            finally:
-                _retiring.reset(token)
-                for key in fresh:
-                    self.pending.pop(key, None)
-
-        result = []
-        if fresh:
-            task = asyncio.create_task(work(), name="retire-replica-admissions")
-            if not task.done():
-                for key in fresh:
-                    self.pending[key] = task
-            # A cancelled waiter need not outlive the operation. Consume a
-            # failed result in that case too; the retained admission is
-            # still closing, and can be explicitly retried.
-            task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
-            result = await asyncio.shield(task)
-        if not _retiring.get():
-            for pending in earlier:
-                await asyncio.shield(pending)
-        return result
 
 
 @dataclass(eq=False, slots=True)
