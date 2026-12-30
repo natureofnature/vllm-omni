@@ -397,7 +397,18 @@ or in-stage streaming audio) raises `OmniPrefixCacheUnmatchError`. Staging
 depth is raised to `2 * max_concurrent_batches + 1` to cover outputs still in
 flight.
 
-All of this lives in `MRv2PrefixCacheMixin`
+The shared Python cache owns hit, replay and trim decisions, tensor gathering,
+and exactly-once consumption of each step by materialization or discard.
+With `rust_full`, the Rust snapshot extension applies the gathered values
+to existing keys in the inter-stage, pooler and client payloads. It updates
+each shared dictionary once and stamps the replaced keys per request in
+`full_payload_prefix_cache_keys` for full-payload replay. The other backends
+apply the same overlay in Python. The worker-local diagnostic
+`_omni_shm.prefix_overlay_counts()` counts native attempts after materialization,
+rows, replaced rows and fields, and errors. Replay and trim also trigger
+overlays, so these counters alone do not measure the hit rate.
+
+The runner integration lives in `MRv2PrefixCacheMixin`
 (`vllm_omni/worker/prefix_cache.py`), which takes the cache lifecycle
 through the runner's `load_model` / `initialize_kv_cache` / `shutdown`
 chain. The runners only call `_prefix_cache_step_begin` before retiring

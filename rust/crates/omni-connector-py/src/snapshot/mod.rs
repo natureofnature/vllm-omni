@@ -5,6 +5,7 @@
 //! streams and events. Torch owns allocations and all tensor operations.
 
 mod partition;
+mod prefix;
 mod qwen;
 mod routing;
 mod rows;
@@ -16,6 +17,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("SNAPSHOT_API_VERSION", 1)?;
+    prefix::register(module)?;
     module.add_class::<SnapshotPlan>()?;
     module.add_function(wrap_pyfunction!(copy_prepacked_output, module)?)?;
     module.add_function(wrap_pyfunction!(rows::row_snapshot_partitioned, module)?)?;

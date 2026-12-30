@@ -685,16 +685,17 @@ class OmniARModelRunner(OmniGPUModelRunner):
         )
         get_request_errors = getattr(self.model_state, "get_request_errors", None)
         async_chunk = bool(getattr(self.model_config, "async_chunk", False))
+        snapshots = _snapshot_backend(self)
         finalize_output = self._prefix_cache_output_finalizer(
             prefix_cache_rewrite,
             None if materialize_native or mp_sender else self._finalize_native_data_plane_output,
             mergeable=finalize_multimodal is None and streaming_audio is None,
+            snapshots=snapshots,
         )
         if mooncake_rewrite is not None:
             if finalize_multimodal is not None or streaming_audio is not None:
                 raise ValueError("Mooncake Thinker captures cannot use model-owned output materialization")
             finalize_output = mooncake_rewrite.finalize(finalize_output)
-        snapshots = _snapshot_backend(self)
         defer_full_payload_d2h = (
             need_pooler
             and not (snapshots is not None and isinstance(multimodal_outputs, _PACKED_TYPES))

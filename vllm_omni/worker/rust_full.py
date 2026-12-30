@@ -87,6 +87,8 @@ def _extension() -> Any:
         "copy_row_snapshot",
         "qwen3_frame_finalizer",
         "partition_output",
+        "overlay_cached_rows",
+        "prefix_overlay_counts",
         "copy_output_tree",
         "merge_output_trees",
         "client_output",
@@ -94,6 +96,9 @@ def _extension() -> Any:
     missing = [name for name in required if not callable(getattr(native, name, None))]
     if missing or getattr(native, "SNAPSHOT_API_VERSION", None) != 1:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
+    prefix_api = getattr(native, "PREFIX_OVERLAY_API_VERSION", None)
+    if type(prefix_api) is not int or prefix_api != 1:
+        raise RuntimeError("Incompatible rust_full extension (prefix overlay ABI 1 required)")
     if getattr(native, "POLICY_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
     if getattr(native, "CONTROLLER_COUNTER_ABI", None) != 2:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -22,6 +23,7 @@ from vllm_omni.core.prefix_cache.group_view import check_mrv2_prefix_cache_layou
 from vllm_omni.core.prefix_cache.interface import (
     ModelCachePolicy,
     OmniPrefixCacheUnmatchError,
+    StageCacheOutputs,
 )
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
@@ -55,34 +57,42 @@ class PrefixCacheRewrite:
     def discard(self) -> None:
         self._take().discard_step(self.step_id)
 
-    def apply(self, output: Any) -> None:
+    def apply(self, output: Any, *, snapshots: ModuleType | None = None) -> None:
         """Replace cached keys in the rewritten requests' payloads in place.
 
         Payload lists are indexed by batch row and hold the request's
         flattened step slice, so their keys are the cache keys.
         """
         outs = self._take().materialize(self.step_id, [req_id for _, req_id in self.rows], include_uncached=False)
-        payload_lists = {
-            id(payloads): payloads
-            for payloads in (output.inter_stage_outputs, output.pooler_output, output.multimodal_outputs)
-            if payloads
-        }
-        replaced_keys: dict[str, set[str]] = {}
-        for row, req_id in self.rows:
-            payloads = {id(p[row]): p[row] for p in payload_lists.values() if row < len(p) and p[row]}
-            for payload in payloads.values():
-                if outs.hidden_states is not None and "hidden" in payload:
-                    payload["hidden"] = outs.hidden_states[req_id]
-                    replaced_keys.setdefault(req_id, set()).add("hidden")
-                for key, per_req in outs.mm_outputs.items():
-                    if key in payload:
-                        payload[key] = per_req[req_id]
-                        replaced_keys.setdefault(req_id, set()).add(key)
-        if replaced_keys:
-            stamped = dict(getattr(output, "full_payload_prefix_cache_keys", None) or {})
-            for req_id, keys in replaced_keys.items():
-                stamped[req_id] = frozenset(keys) | frozenset(stamped.get(req_id, ()))
-            output.full_payload_prefix_cache_keys = stamped
+        if snapshots is not None:
+            snapshots.overlay_cached_rows(output, self.rows, outs.hidden_states, outs.mm_outputs)
+        else:
+            _overlay_cached_rows(output, self.rows, outs)
+
+
+def _overlay_cached_rows(output: Any, rows: tuple[tuple[int, str], ...], outs: StageCacheOutputs) -> None:
+    """Python overlay for the reference and transport-only backends."""
+    payload_lists = {
+        id(payloads): payloads
+        for payloads in (output.inter_stage_outputs, output.pooler_output, output.multimodal_outputs)
+        if payloads
+    }
+    replaced_keys: dict[str, set[str]] = {}
+    for row, req_id in rows:
+        payloads = {id(p[row]): p[row] for p in payload_lists.values() if row < len(p) and p[row]}
+        for payload in payloads.values():
+            if outs.hidden_states is not None and "hidden" in payload:
+                payload["hidden"] = outs.hidden_states[req_id]
+                replaced_keys.setdefault(req_id, set()).add("hidden")
+            for key, per_req in outs.mm_outputs.items():
+                if key in payload:
+                    payload[key] = per_req[req_id]
+                    replaced_keys.setdefault(req_id, set()).add(key)
+    if replaced_keys:
+        stamped = dict(getattr(output, "full_payload_prefix_cache_keys", None) or {})
+        for req_id, keys in replaced_keys.items():
+            stamped[req_id] = frozenset(keys) | frozenset(stamped.get(req_id, ()))
+        output.full_payload_prefix_cache_keys = stamped
 
 
 class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
@@ -213,7 +223,11 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
 
     @staticmethod
     def _prefix_cache_output_finalizer(
-        rewrite: PrefixCacheRewrite | None, finalize: OutputFinalizer | None, *, mergeable: bool
+        rewrite: PrefixCacheRewrite | None,
+        finalize: OutputFinalizer | None,
+        *,
+        mergeable: bool,
+        snapshots: ModuleType | None = None,
     ) -> OutputFinalizer | None:
         """``finalize`` preceded by the step's payload rewrite.
 
@@ -231,7 +245,7 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
             )
 
         def _finalize(output: Any) -> Any:
-            rewrite.apply(output)
+            rewrite.apply(output, snapshots=snapshots)
             return output if finalize is None else finalize(output)
 
         return _finalize
