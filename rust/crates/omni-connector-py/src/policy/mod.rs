@@ -11,6 +11,7 @@ pub(crate) use diffusion::validate_worker_frame;
 mod minicpm;
 mod omni;
 pub(crate) mod ops;
+mod qwen25;
 mod registry;
 pub(crate) use registry::{Readiness, StageRoute};
 mod rows;
@@ -153,6 +154,7 @@ pub(crate) struct Counts {
     skipped_references: usize,
     rejected_audio: usize,
     ming: bridge::ming::Metrics,
+    qwen25_empty_decode: usize,
 }
 
 impl Counts {
@@ -170,6 +172,10 @@ impl Counts {
         ]
         .into_iter()
         .chain(self.ming.pairs())
+        .chain(
+            (self.qwen25_empty_decode > 0)
+                .then_some(("qwen25_empty_decode", self.qwen25_empty_decode)),
+        )
     }
 }
 
@@ -417,26 +423,26 @@ impl InputPolicy {
             Some(registry::Context::Utterance) if requires_multimodal_data => Err(
                 PyValueError::new_err("undeclared multimodal context for an utterance"),
             ),
-            Some(_) => {
-                invocation
-                    .unwrap_or_else(|| (hook.construct)())
-                    .invoke(bridge::context::Call {
-                        sources: source_outputs,
-                        prompt,
-                        streaming,
-                        snapshot: new_prompt_len_snapshot,
-                        multimodal: requires_multimodal_data,
-                        target: target_model_config,
-                        sampling: sampling_params,
-                        context: streaming_context,
-                    })
-            }
-            None => slf.try_borrow_mut()?.policy.transform(
+            // Stateful worker adapters retain their own offsets. Stateless
+            // workers can also consume the complete call, including media.
+            None if invocation.is_none() => slf.try_borrow_mut()?.policy.transform(
                 source_outputs,
                 prompt,
                 streaming,
                 new_prompt_len_snapshot,
             ),
+            _ => invocation
+                .unwrap_or_else(|| (hook.construct)())
+                .invoke(bridge::context::Call {
+                    sources: source_outputs,
+                    prompt,
+                    streaming,
+                    snapshot: new_prompt_len_snapshot,
+                    multimodal: requires_multimodal_data,
+                    target: target_model_config,
+                    sampling: sampling_params,
+                    context: streaming_context,
+                }),
         };
         let result = result.and_then(|rows| {
             if !single {

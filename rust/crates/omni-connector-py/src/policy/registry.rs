@@ -94,6 +94,23 @@ struct Edge {
 }
 
 impl Edge {
+    // Several three-stage models use identical roles. Both processors
+    // must be registered and belong to the same model module.
+    fn compatible_talker(&self, next: Option<&str>) -> bool {
+        if self.from != THINKER || self.to != TALKER {
+            return true;
+        }
+        let current = self
+            .worker()
+            .map(|b| b.path)
+            .or_else(|| self.input().map(|i| i.path));
+        current.zip(next).is_some_and(|(a, b)| {
+            a.rsplit_once('.')
+                .zip(b.rsplit_once('.'))
+                .is_some_and(|((left, _), (right, _))| left == right)
+        })
+    }
+
     fn target_mode(&self) -> Mode {
         match self.carrier {
             Carrier::Worker(_) => self.mode,
@@ -250,6 +267,15 @@ static FISH_DRAMA: Input = Input::new(
 static FISH_QWEN: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.fish_realtime.thinker2qwen3tts",
     bridge::fish::qwen,
+);
+
+static QWEN25_THINKER_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.qwen2_5_omni.thinker2talker_token_only",
+    qwen25::thinker_input,
+);
+static QWEN25_TALKER_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.qwen2_5_omni.talker2code2wav_token_only",
+    qwen25::talker_input,
 );
 
 static OMNI_INPUT: Input = Input::new(
@@ -816,6 +842,30 @@ static EDGES: &[Edge] = &[
     Edge {
         from: THINKER,
         to: TALKER,
+        mode: Mode::Full,
+        can_start: true,
+        can_end: false,
+        carrier: Carrier::Worker(Builder {
+            path: qwen25::THINKER,
+            construct: qwen25::construct,
+            input: Some(&QWEN25_THINKER_INPUT),
+        }),
+    },
+    Edge {
+        from: TALKER,
+        to: CODE2WAV,
+        mode: Mode::Full,
+        can_start: false,
+        can_end: true,
+        carrier: Carrier::Worker(Builder {
+            path: qwen25::TALKER,
+            construct: qwen25::construct,
+            input: Some(&QWEN25_TALKER_INPUT),
+        }),
+    },
+    Edge {
+        from: THINKER,
+        to: TALKER,
         mode: Mode::Stream,
         can_start: true,
         can_end: false,
@@ -1079,6 +1129,7 @@ impl StageRoute {
         EDGES.iter().any(|edge| {
             if edge.from != self.role()
                 || edge.to != next.role()
+                || !edge.compatible_talker(next.processor())
                 || edge.mode.streaming() != self.async_chunk
                 || next.async_chunk != self.async_chunk
                 || (!edge.can_start && self.stage == 0)

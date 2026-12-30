@@ -33,6 +33,7 @@ impl Node {
         if source.role() != edge.from
             || matches!(source.role(), ASR | JOY) && !source.multimodal
             || self.role() != edge.to
+            || !edge.compatible_talker(self.processor.as_deref())
             || source.async_chunk != edge.mode.streaming()
             || self.async_chunk != edge.target_mode().streaming()
             || source.processor.as_deref() != worker.map(|b| b.path)
