@@ -27,12 +27,11 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
 def _deploy(name, monkeypatch, stack, native, *, atomic=False, path=None, prefetch=False):
+    mixed._require_provider(native, name, path)
     stages, transfer = bridge._pipeline(name, path=path)
     port = None
     sdk = None
     if any(provider.name == "NixlConnector" for provider in transfer.connectors.values()):
-        if getattr(native, "NATIVE_NIXL_ORDERED_API_VERSION", None) != 1:
-            pytest.skip("requires --features control-zmq")
         sdk = mixed.device._sdk(monkeypatch)
         port = mixed.get_open_port()
         while port >= 65536 - 16 * len(stages):
@@ -466,6 +465,7 @@ async def test_bound_tp_prefetch_uses_the_scheduler_job_and_rejects_divergent_ra
 
 @pytest.mark.parametrize("name", ["bagel", "bagel_think", "alpamayo2_edge", "alpamayo2_super"])
 def test_cache_runtime_plan_installs_one_edge_at_both_ends(name, native, monkeypatch, tmp_path):
+    mixed._require_provider(native, name)
     src, tgt, od = bridge._process_configs(monkeypatch, name, tmp_path)
     source = src.engine_args_dict["omni_kv_config"]
     target = od.omni_kv_config

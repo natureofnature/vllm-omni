@@ -684,7 +684,12 @@ def test_short_terminal_finishes_before_long_drain_and_old_epoch_stops(native, m
 
     with ExitStack() as stack:
         stages, configs = _deploy("_duplex")
+        opts = configs[0].model_config.stage_connector_config["extra"]
+        opts.update(max_send_retries=100000, rust_send_slots=2)
         source, talker, packets = _pair(stages, configs, stack)
+        # Completions on different slots need not follow submission order.
+        # Hold a3 until b3 is delivered to isolate the race while building a4.
+        delay = _gate(native, stack, opts, "long_0_2")
         _admit(source, talker, "a", "long")
         _admit(source, talker, "b", "short")
         source.publish_output(_output_tokens(source, {"a": [7, 8, 9, 10, 11, 12], "b": [3, 4, 5]}))
@@ -697,7 +702,7 @@ def test_short_terminal_finishes_before_long_drain_and_old_epoch_stops(native, m
             nonlocal calls
             if threading.current_thread().name == "omni-rust-full-send-0":
                 calls += 1
-                if calls == 5:  # a2,b2,a3,b3,a4
+                if calls == 5:  # a4 after a2,a3,b2,b3 in either legal order
                     entered.set()
                     assert release.wait(5)
             return tensor(*args, **kwargs)
@@ -705,6 +710,12 @@ def test_short_terminal_finishes_before_long_drain_and_old_epoch_stops(native, m
         monkeypatch.setattr(torch, "tensor", hold)
         source.request_terminal({"a", "b"})
         try:
+            _until(lambda: ("b", [12, 3, 4, 5]) in packets)
+            _until(lambda: source._endpoint.counters()["submitted"] == 6 and source._endpoint.counters()["sent"] == 5)
+            _until(lambda: len(packets) == 5)
+            assert not entered.is_set()
+            assert [ids for key, ids in packets if key == "a"] == [[12, 7], [12, 7, 8]]
+            delay.close()
             assert entered.wait(5)
             _until(lambda: len(packets) == 6)
             assert ("b", [12, 3, 4, 5]) in packets

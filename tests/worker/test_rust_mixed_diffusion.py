@@ -22,6 +22,7 @@ from tests.helpers.runtime import get_open_port
 from tests.worker import test_rust_sender as sender
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.diffusion.distributed import parallel_state
 from vllm_omni.diffusion.worker import diffusion_worker
 from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
@@ -112,7 +113,23 @@ class _DiffusionRanks:
         return [self.last]
 
 
+def _require_provider(native, name, path=None):
+    # Projection already checks compiled providers. Gate only fixtures that
+    # select NIXL, including explicit overlays of a different stock provider.
+    if getattr(native, "NATIVE_NIXL_ORDERED_API_VERSION", None) != 1:
+        deploy = load_deploy_config(path or Path(__file__).resolve().parents[2] / "vllm_omni/deploy" / f"{name}.yaml")
+        connectors = deploy.connectors or {}
+        if any(
+            connectors[key]["name"] == "NixlConnector"
+            for stage in deploy.stages
+            for side in (stage.input_connectors, stage.output_connectors)
+            for key in (side or {}).values()
+        ):
+            pytest.skip("requires --features control-zmq")
+
+
 def _deploy(name, monkeypatch, stack, native):
+    _require_provider(native, name)
     key = name.removesuffix("_nixl").removesuffix("_turbo").replace("_16card_agkv2", "_decode")
     path = str(Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy" / f"{name}.yaml")
     pipeline = resolve_pipeline_config(key)
@@ -120,8 +137,6 @@ def _deploy(name, monkeypatch, stack, native):
     local = [cfg.stage_by_id(i) for i in range(len(pipeline.stages))]
     transfer = load_omni_transfer_config_for_model(key, path, uuid4().hex, local_stages=local)
     if name.endswith("_nixl"):
-        if getattr(native, "NATIVE_NIXL_ORDERED_API_VERSION", None) != 1:
-            pytest.skip("requires --features control-zmq")
         device._sdk(monkeypatch)
         for spec in transfer.connectors.values():
             # Ordered H3 needs a nonzero forwarding port. Direct Wan
@@ -610,6 +625,13 @@ def test_deployed_paired_mooncake_is_not_an_ordered_link(monkeypatch, name, tmp_
         pipeline, deploy_config_path=str(path), cli_overrides={"async_chunk": False}
     )
     local = [cfg.stage_by_id(i) for i in range(len(pipeline.stages))]
+    if backend == "rust_full":
+        module = pytest.importorskip("_omni_shm")
+        if getattr(module, "NATIVE_MOONCAKE_ORDERED_API_VERSION", None) != 1:
+            # The default build rejects this provider during overlay validation.
+            with pytest.raises(ValueError, match="invalid or conflicting provider settings"):
+                load_omni_transfer_config_for_model(name, str(path), uuid4().hex, local_stages=local)
+            return
     transfer = load_omni_transfer_config_for_model(name, str(path), uuid4().hex, local_stages=local)
     if backend == "python":
         spec = get_stage_connector_spec(transfer, 0, False, stage_config=local[0], local_stages=local)
