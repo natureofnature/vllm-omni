@@ -153,7 +153,33 @@ impl Projection {
             && nodes[0].role() == THINKER
             && nodes[0].multimodal
             && nodes[1].role() == ("turn_controller", "ar");
-        let duplex = fish
+        if nodes.iter().any(|node| node.role() == MINI_TTS) {
+            // The 5.5 turn deployment reuses the 4.5 codec builder.
+            // Only the 5.5 duplex profile publishes unit-aligned windows.
+            let mini = nodes.len() == 3
+                && nodes[0].role() == LANGUAGE
+                && nodes[0].multimodal
+                && nodes[1].role() == MINI_TTS
+                && nodes[2].role() == CODE2WAV
+                && !nodes[2].multimodal;
+            let codec = if !nodes[1].async_chunk {
+                minicpm::FULL
+            } else if nodes[1].input.as_deref() == Some(MINI55.path) && session == "duplex" {
+                minicpm::UNIT
+            } else {
+                minicpm::STREAM
+            };
+            if nodes[1].input.as_deref() == Some(MINI55.path) && session == "duplex" {
+                minicpm::language::check_decoder(graph.py())?;
+            }
+            if !mini || nodes[1].processor.as_deref() != Some(codec) {
+                return Err(PyValueError::new_err(
+                    "invalid MiniCPM-o language or codec route",
+                ));
+            }
+        }
+        let duplex = nodes[1].role() == MINI_TTS
+            || fish
             || matches!(nodes[0].role(), ASR | JOY)
             || nodes[0].role() == ("personaplex", "ar")
             || nodes[0].processor.as_deref() == Some(QWEN3_STREAM) && nodes.len() == 3;

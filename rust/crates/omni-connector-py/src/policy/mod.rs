@@ -359,6 +359,11 @@ impl InputPolicy {
         })
     }
 
+    fn begin_submission(&self, context: Py<PyAny>) -> Option<minicpm::language::Receipt> {
+        (self.context == Some(registry::Context::Segment))
+            .then(|| minicpm::language::Receipt::new(context))
+    }
+
     #[getter]
     fn wants_target_model_config(&self) -> bool {
         self.context == Some(registry::Context::Model)

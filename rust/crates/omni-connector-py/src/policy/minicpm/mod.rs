@@ -6,6 +6,7 @@
 
 mod audio;
 mod delta;
+pub(super) mod language;
 mod metadata;
 mod packet;
 mod stream;

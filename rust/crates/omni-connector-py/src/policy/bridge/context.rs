@@ -20,7 +20,9 @@ pub(in crate::policy) struct Call<'a, 'py> {
     pub context: Option<&'a Bound<'py, PyAny>>,
 }
 
-pub(super) trait EngineProcessor: Clone + Send + Sync + 'static {
+pub(in crate::policy) trait EngineProcessor:
+    Clone + Send + Sync + 'static
+{
     fn call<'py>(&self, input: Call<'_, 'py>) -> PyResult<Bound<'py, PyList>>;
 }
 

@@ -3886,6 +3886,16 @@ class OrchestratorBase:
                 {},
             )[req_id] = req_state.pd_prefill_multimodal_output
 
+        # A stateful engine bridge may stage a cursor until this request's
+        # single forwarded row is accepted by its downstream replica.
+        receipt = None
+        if native_streams_enabled():
+            from vllm_omni.worker.rust_full import NativeInputProcessor
+
+            processor = next_metadata.custom_process_input_func
+            if type(processor) is NativeInputProcessor and processor.engine_only:
+                receipt = processor._engine_policy.begin_submission(req_state.streaming)
+
         previous_decoder = req_state.streaming.source_token_decoder
         source_processor = self.stage_pools[src_stage_id].output_processor
         tokenizer = getattr(source_processor, "tokenizer", None)
@@ -3899,7 +3909,7 @@ class OrchestratorBase:
                 next_pool.stage_vllm_config,
                 source_outputs,
                 req_state.prompt,
-                streaming_context=req_state.streaming,
+                streaming_context=receipt if receipt is not None else req_state.streaming,
             )
         except OmniClientError as exc:
             await self._fail_request_client_error(
@@ -3924,6 +3934,8 @@ class OrchestratorBase:
             req_state.streaming.source_token_decoder = previous_decoder
 
         if not next_inputs:
+            if receipt is not None and self.request_states.get(req_id) is req_state and receipt.begin_submit():
+                receipt.accepted()
             if not getattr(output, "finished", False):
                 logger.debug(
                     "[Orchestrator] req=%s stage-%s produced no inputs for stage-%s; waiting for more outputs",
@@ -4027,6 +4039,8 @@ class OrchestratorBase:
                     yielded_requests.append(request)
                     continue
 
+                if receipt is not None and not receipt.begin_submit():
+                    return
                 if mark_submitting is not None:
                     mark_submitting()
                 stamp_downstream_stage_submit(
@@ -4047,6 +4061,8 @@ class OrchestratorBase:
                         expected_replica_id=scoped_replica_id,
                         **route_kwargs,
                     )
+                if receipt is not None and self.request_states.get(req_id) is not req_state:
+                    return
                 stamp_downstream_stage_submit(
                     req_state,
                     next_logical,
@@ -4060,6 +4076,8 @@ class OrchestratorBase:
                 replica_id,
                 req_state,
             )
+            if receipt is not None:
+                receipt.accepted()
 
         if yielding:
             await self._return_next_stage_input_to_caller(

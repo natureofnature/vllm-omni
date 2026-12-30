@@ -61,6 +61,7 @@ impl Mode {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Context {
     Stateless,
+    Segment,
     Utterance,
     Model,
 }
@@ -373,6 +374,16 @@ const fn diffusion_prompt(
     }
 }
 
+const LANGUAGE: Role = ("llm", "ar");
+static MINI45: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni.llm2tts",
+    minicpm::language::four,
+);
+static MINI55: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minicpmo_5_5.llm2tts",
+    minicpm::language::five,
+);
+
 const MINI_TTS: Role = ("tts", "ar");
 static MINI_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni.tts2code2wav_token_only",
@@ -395,6 +406,10 @@ const fn mini_codec(mode: Mode, path: &'static str, input: Option<&'static Input
 }
 
 static EDGES: &[Edge] = &[
+    engine_bridge((LANGUAGE, MINI_TTS), (Mode::Full, Mode::Full), &MINI45, Context::Segment, false, true),
+    engine_bridge((LANGUAGE, MINI_TTS), (Mode::Stream, Mode::Stream), &MINI45, Context::Segment, false, true),
+    engine_bridge((LANGUAGE, MINI_TTS), (Mode::Full, Mode::Full), &MINI55, Context::Segment, false, true),
+    engine_bridge((LANGUAGE, MINI_TTS), (Mode::Stream, Mode::Stream), &MINI55, Context::Segment, false, true),
     mini_codec(Mode::Full, minicpm::FULL, Some(&MINI_INPUT)),
     mini_codec(Mode::Stream, minicpm::STREAM, None),
     mini_codec(Mode::Stream, minicpm::UNIT, None),
