@@ -1,0 +1,143 @@
+# Native Mooncake CPU transfer experiment
+
+This opt-in benchmark uses a supervised Linux rank on each side of a
+trusted, same-host pair. It covers the direct connector and the pinned
+Mooncake Transfer Engine binding. The model-facing default is unchanged.
+The surface is separate from Mooncake Store. Cross-host delivery, GPU
+registration, RDMA and an ordered worker edge require separate qualification.
+
+## Launch a pair
+
+Build the [native extension](registered-memory.md) with
+`--features control-zmq` and check `NATIVE_MOONCAKE_TRANSFER_API_VERSION == 1`.
+Use Python 3.11 or newer. Install `mooncake-transfer-engine==0.3.14`.
+Set `MC_FORCE_TCP=1` in the rank launcher before spawning either rank.
+Leave `MC_USE_TENT` unset. Leave `MC_TCP_PROTO` unset or use `2`. Never
+change these process settings while running. Keep other Mooncake engines
+out of these ranks.
+
+The example uses loopback and two distinct control ports. Each side must
+trust the other side's configured endpoint. Reserve fresh ports on restart.
+Run the sender and receiver in separate processes.
+
+```python
+from vllm_omni.distributed.omni_connectors import ConnectorSpec, OmniConnectorFactory
+
+
+def open_endpoint(sender):
+    config = {
+        "implementation": "rust",
+        "protocol": "tcp",
+        "memory_pool_device": "cpu",
+        "memory_pool_size": 4 << 20,
+        "host": "127.0.0.1",
+        "role": "sender" if sender else "receiver",
+        "zmq_port": 52001 if sender else 52002,
+    }
+    if sender:
+        config.update(receiver_host="127.0.0.1", receiver_zmq_port=52002)
+    else:
+        config.update(sender_host="127.0.0.1", sender_zmq_port=52001)
+    spec = ConnectorSpec("MooncakeTransferEngineConnector", config)
+    return OmniConnectorFactory.create_connector(spec)
+```
+
+After both endpoints start, send `tx.put(0, 1, key, data)` and pass the
+receipt as the optional fourth argument to `rx.get(0, 1, key, receipt)`.
+A read without a receipt discovers the generation by key. The receipt
+must match the configured peer and live publication. It cannot redirect
+the connection. Allow the reader to finish before closing the producer.
+
+## Build identity and scope
+
+The release binding exposes no negotiated TCP version. The launcher
+and binary checks select a candidate for protocol 2. They do not attest
+the negotiated path. Keep this profile experimental until the exact
+binaries pass independent transport qualification, including a forced
+version 1 negative control. A successful same-host round trip alone
+cannot demonstrate DMA quiescence or cross-host visibility.
+
+Startup checks the initial and current environment. It requires a fresh
+rank because the SDK cannot distinguish a preloaded binding from an
+existing engine. The host checks the mapped device, inode and SHA-256
+of `mooncake/engine.so` and six packaged dependencies. The selected
+extension SHA-256 is
+`8921c3cf08dec4585405a476edfd81c2a677005889395c2e3090fc6860a7a044`.
+The other pins are in `provider/device/push/profile.rs`. For each loaded
+executable, a separate read-only private mapping of the same open file
+must match the device and inode of every loader mapping at that path.
+This compares kernel mapping identities even on overlayfs. The hash uses
+the same file descriptor with stable metadata across the checks.
+Keep the installation read-only for the run. These checks cannot prove
+what a mutable file contained when it was first mapped. An unrelated
+wheel or a different build of the same version fails explicitly.
+
+## Transfer and memory ownership
+
+Each endpoint registers one aligned CPU pool. The default size is 1 GiB.
+The configured size must be a multiple of 4096 bytes, at least 8192.
+The allocator reserves an aligned prefix page and rounds the payload
+plus the 32-byte suffix guard up to a page. Guards protect both sides of
+the payload. Only the payload length reaches the SDK. At most
+`max_pending_transfers` leases are active per pool, default 1024.
+
+The producer copies raw bytes and tensors before publishing a unique
+generation. Structured objects use the [Rust codec](payload-codec.md).
+Choose an application key that identifies one publication. The wire key
+is `key@from_to`. A duplicate live publication is refused. Use
+`cleanup(key, from_stage, to_stage)` for a logical key or
+`cleanup(wire_key)` for a wire key. Neither cleanup nor expiry can
+release data under an active write. Default `buffer_ttl_seconds` is 300.
+
+A Python Mooncake peer can query published metadata. Native discovery
+also reads legacy replies and refuses them before sending a transfer.
+Legacy pulls have neither generation checks nor reliable cancellation.
+The native request uses a distinct prefix and carries no address. The
+producer asks only its configured peer for a single live destination
+matching the operation, both endpoint incarnations, exact length and
+source generation. The callback hands back a validated region under a
+lease. Both sides require an isolated, trusted control network. These
+checks provide no authentication against hostile peers.
+
+A sender grants the SDK call once. Loss of a reply leads to status
+queries under the original deadline. A fence can prevent dispatch until
+the grant. A 4096-entry completion journal allows replay. Retiring a
+journal entry leaves that source generation retired. An unknown outcome
+cannot authorize release of an exposed destination.
+
+The host hashes the canonical request and exact source bytes on a
+successful return. The receiver copies the data, checks both guards
+and verifies the bound digest before handing out the owned copy. The
+same checks apply to late successful completions. A matching digest
+alone never overrides an error. Raw `get` results have `tensor`,
+`as_tensor(dtype, shape)`, `to_bytes()` and `release()`. They can outlive
+the registered pool. Structured results are decoded once.
+
+## Shutdown and failure handling
+
+Use a process supervisor with a watchdog independent of the Python GIL.
+One non-daemon interpreter thread hosts Rust SDK work. The default transfer
+deadline is 30 seconds and individual control calls use up to 250 ms.
+Set `transfer_timeout_ms` and `control_timeout_ms` for the workload.
+A timeout after posting is a terminal read error. The endpoint reconciles
+an exposed destination in the background. After 64 unsuccessful
+reconciliation attempts it retains the unresolved region permanently.
+A failed SDK write pins both
+sides. Quarantined bytes and slots continue to count against capacity.
+`health()` reports writes, completion polls, verified guards, outstanding
+and quarantined bytes, and the largest payload that can still fit after
+temporary leases retire.
+
+Call `close()` and then `drain(timeout=...)`. Close stops admission
+and waits up to 100 ms for the owner. If drain stays false after the
+supervisor's deadline, fail the rank and terminate the process without
+Python finalization. Never reuse its registrations. A blocked SDK call
+can outlive the close caller and may block interpreter shutdown. If the
+binding holds the GIL, the external supervisor must enforce the deadline.
+A new rank must use a fresh endpoint pair. A surviving peer retains its
+own uncertain registrations.
+
+Run `cargo test --locked --features control-zmq -p omni-connector-runtime --test transfer`
+in the Rust workspace. With the extension on the Python path, run
+`pytest tests/distributed/omni_connectors/test_native_mooncake_transfer.py`.
+The latter substitutes the SDK and uses real native control sockets.

@@ -5,6 +5,7 @@
 //! pending work and resources retained after ambiguous SDK outcomes.
 
 pub(super) mod nixl;
+pub(super) mod push;
 pub(super) mod route;
 
 use pyo3::exceptions::PyRuntimeError;

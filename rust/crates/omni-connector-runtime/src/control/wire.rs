@@ -11,7 +11,7 @@ const DONE: &[u8] = b"nixl_xfer_done";
 pub const NOT_FOUND: &[u8] = b"nixl_meta_not_found";
 pub const ACK: &[u8] = b"nixl_ack";
 pub const MAX_METADATA: usize = 16 << 20;
-const MAX_KEY: usize = 8192;
+pub(super) const MAX_KEY: usize = 8192;
 pub(super) const MAX_ID: usize = 128;
 const DISCOVERED: &[u8] = b"nixl_generation";
 

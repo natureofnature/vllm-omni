@@ -7,6 +7,8 @@ excludes ZeroMQ. The feature uses the Rust `zmq` crate and its pinned
 `zmq-sys` dependency, which builds vendored libzmq from `zeromq-src`.
 The build requires a C++ compiler. The connector core has no new dependencies.
 After fetching the locked packages the build can run with `--offline`.
+The [Mooncake CPU transfer experiment](mooncake-transfer.md) uses this
+same optional build and a paired control protocol.
 
 Each producer owns a ROUTER thread. It binds before the endpoint becomes
 available and never attaches to Python. A client opens one REQ socket

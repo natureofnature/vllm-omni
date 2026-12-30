@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+//! Repeating discovery or checking status is safe. Posting a second
+//! pull after a lost response is not. Exposed destinations outlive the
+//! caller and remain charged until the SDK owner proves quiescence.
+
+use super::{host::Service, payload::Memory, Push};
+use crate::provider::{permanent, Get};
+use omni_connector_runtime::control::transfer::{Completion, Offer, Operation, Request, Status};
+use omni_connector_runtime::transport::monotonic;
+use omni_connector_shm::transfer::Deadline;
+use pyo3::exceptions::{PyBlockingIOError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+pub(super) struct Read {
+    wire: String,
+    cancelled: bool,
+}
+
+struct Caller<'a> {
+    endpoint: &'a Push,
+    key: &'a str,
+    operation: Option<Operation>,
+}
+
+impl Drop for Caller<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .endpoint
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(op) = &self.operation {
+            self.endpoint.host.service.transfers.abandon(op);
+        }
+        active.remove(self.key);
+    }
+}
+
+fn discover(srv: &Service, key: &str, end: Instant) -> io::Result<Option<Offer>> {
+    let peer = srv.cfg.sender.as_ref().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "no trusted sender configured")
+    })?;
+    let request = Offer::query(key)?;
+    let data = srv.channel.request(
+        &peer.host,
+        peer.port,
+        &request,
+        end.min(Instant::now() + srv.cfg.query),
+    )?;
+    Offer::discover(key, srv.cfg.protocol, &data)
+}
+
+fn pull(srv: &Service, op: &Operation, end: Instant, sent: &mut bool) -> io::Result<Completion> {
+    let sender = srv.cfg.sender.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut request = op.request(Request::Pull)?;
+    let poll = op.request(Request::Poll)?;
+    while srv.transfers.wanted(op) {
+        let mut posted = false;
+        let reply = srv.channel.request_tracked(
+            &sender.host,
+            sender.port,
+            &request,
+            end.min(Instant::now() + srv.cfg.query),
+            &mut posted,
+        );
+        *sent |= posted;
+        let status = match reply {
+            Ok(frame) => op.status(&frame).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid transfer status binding",
+                )
+            })?,
+            Err(_) if *sent => Status::Pending,
+            Err(err) => return Err(err),
+        };
+        if status != Status::Pending {
+            return srv.transfers.settle(op, status).ok_or_else(|| {
+                io::Error::other(format!(
+                    "native transfer has no publishable result ({status:?})"
+                ))
+            });
+        }
+        std::thread::sleep(
+            Duration::from_micros(200).min(end.saturating_duration_since(Instant::now())),
+        );
+        srv.polls.fetch_add(1, Ordering::Relaxed);
+        if request != poll {
+            request.clone_from(&poll);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "native transfer expired or abandoned",
+    ))
+}
+
+impl Push {
+    pub fn abandon(&self, key: &str) {
+        if !self.host.current() {
+            return;
+        }
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(read) = active.get_mut(key) {
+            read.cancelled = true;
+            self.host.service.transfers.cancel(&read.wire);
+        }
+    }
+
+    fn validate(
+        &self,
+        py: Python<'_>,
+        metadata: &Bound<'_, PyDict>,
+        offer: &Offer,
+    ) -> PyResult<()> {
+        let contact = self
+            .host
+            .service
+            .cfg
+            .sender
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("no configured sender"))?;
+        let receipt = Self::receipt(py, offer, contact)?;
+        let has_receipt = [
+            "generation",
+            "producer_incarnation",
+            "native_protocol",
+            "sdk_sha256",
+            "request_id",
+            "data_size",
+            "is_fast_path",
+        ]
+        .iter()
+        .try_fold(false, |matched, key| -> PyResult<bool> {
+            Ok(matched || metadata.contains(*key)?)
+        })?;
+        for (name, expected) in receipt.iter() {
+            if let Some(value) = metadata.get_item(&name)? {
+                if !value.get_type().is(expected.get_type()) || !value.eq(&expected)? {
+                    return Err(PyValueError::new_err(
+                        "native transfer receipt does not match live generation",
+                    ));
+                }
+            } else if has_receipt {
+                return Err(PyValueError::new_err(
+                    "native transfer requires a complete receipt",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        wire: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Deadline,
+        managed: bool,
+    ) -> PyResult<Get> {
+        self.host.check()?;
+        let srv = &self.host.service;
+        let start = Instant::now();
+        let duration = match deadline {
+            Some(value) => value.saturating_sub(monotonic()?).min(srv.cfg.timeout),
+            None => srv.cfg.timeout,
+        };
+        if duration.is_zero() {
+            return Ok(None);
+        }
+        let end = start + duration;
+        {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if active.contains_key(key) || active.len() >= srv.cfg.slots {
+                return Err(PyBlockingIOError::new_err(
+                    "native transfer receive in progress",
+                ));
+            }
+            active.insert(
+                key.to_owned(),
+                Read {
+                    wire: wire.to_owned(),
+                    cancelled: false,
+                },
+            );
+        }
+        let mut caller = Caller {
+            endpoint: self,
+            key,
+            operation: None,
+        };
+        let offer = match py.detach(|| discover(srv, wire, end)) {
+            Ok(Some(offer)) => offer,
+            Ok(None) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) => return Err(permanent(py, e)),
+        };
+        if let Some(data) = metadata {
+            self.validate(py, data, &offer)
+                .map_err(|e| permanent(py, e))?;
+        }
+        let size = offer.size;
+        let raw = offer.raw;
+        let lease = match srv.transfers.allocate(size) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(PyBlockingIOError::new_err(
+                    "native transfer destination capacity in use",
+                ))
+            }
+            Err(e) => return Err(permanent(py, e)),
+        };
+        let memory = self.host.memory()?;
+        memory.guard(py, &lease)?;
+        let op = {
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if active.get(key).is_none_or(|r| r.cancelled) || Instant::now() >= end {
+                return Ok(None);
+            }
+            srv.transfers
+                .receive(offer, lease, memory.port, memory.base, end)?
+        };
+        caller.operation = Some(op.clone());
+        let mut sent = false;
+        let completed = match py.detach(|| pull(srv, &op, end, &mut sent)) {
+            Ok(lease) => lease,
+            Err(e) if !sent && e.kind() == io::ErrorKind::TimedOut => return Ok(None),
+            Err(e) => return Err(permanent(py, e)),
+        };
+        let verified = srv
+            .verified(py, &memory, &op, completed)
+            .map_err(|error| permanent(py, error))?;
+        let result =
+            Memory::read(py, &verified, raw, managed).map_err(|error| permanent(py, error))?;
+        let cancelled = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_none_or(|r| r.cancelled);
+        if cancelled || srv.transfers.stopping() || Instant::now() >= end {
+            return Err(permanent(
+                py,
+                "consumed transfer expired or abandoned before delivery",
+            ));
+        }
+        Ok(Some((result, size)))
+    }
+}

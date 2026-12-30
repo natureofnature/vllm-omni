@@ -15,6 +15,8 @@ pub(super) enum Kind {
     Store(store::Config),
     #[cfg(feature = "control-zmq")]
     Nixl(super::device::nixl::Config),
+    #[cfg(feature = "control-zmq")]
+    Push(super::device::push::Config),
 }
 
 pub(super) struct Spec {
@@ -54,6 +56,16 @@ impl Spec {
             "YuanrongConnector" => Kind::Store(store::Config::yuanrong(extra)?),
             #[cfg(feature = "control-zmq")]
             "NixlConnector" => Kind::Nixl(super::device::nixl::Config::parse(extra)?),
+            #[cfg(feature = "control-zmq")]
+            "MooncakeTransferEngineConnector" => {
+                Kind::Push(super::device::push::Config::parse(extra)?)
+            }
+            #[cfg(not(feature = "control-zmq"))]
+            "MooncakeTransferEngineConnector" => {
+                return Err(PyValueError::new_err(
+                    "native Mooncake transfer requires a build with --features control-zmq",
+                ))
+            }
             #[cfg(not(feature = "control-zmq"))]
             "NixlConnector" => {
                 return Err(PyValueError::new_err(

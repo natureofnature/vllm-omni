@@ -337,6 +337,12 @@ impl Bindings {
             };
             let adapter: Arc<dyn Transport> = match spec.kind {
                 #[cfg(feature = "control-zmq")]
+                Kind::Push(_) => {
+                    return Err(PyValueError::new_err(
+                        "paired transfer endpoints require direct routing",
+                    ))
+                }
+                #[cfg(feature = "control-zmq")]
                 Kind::Nixl(config) => sdk(host::Config::Nixl(config, link.identity.shared.clone())),
                 Kind::Shm => match &shm {
                     Some((mode, wake, owner)) if (*mode, *wake) == (spec.atomic, spec.wakeups) => {

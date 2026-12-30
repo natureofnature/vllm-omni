@@ -77,6 +77,8 @@ fn normalized(kind: &Kind, key: &str) -> bool {
     match kind {
         Kind::Shm => false,
         #[cfg(feature = "control-zmq")]
+        Kind::Push(_) => false,
+        #[cfg(feature = "control-zmq")]
         Kind::Nixl(cfg) => key == "zmq_port" || (key == "sender_zmq_port" && cfg.sender.is_some()),
         Kind::Store(Config::Mooncake { .. }) => matches!(
             key,
@@ -314,6 +316,12 @@ impl Identity {
         let edge = (1u8, name, source, target, scope);
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
+            #[cfg(feature = "control-zmq")]
+            Kind::Push(_) => {
+                return Err(PyValueError::new_err(
+                    "paired transfer endpoints require direct routing",
+                ))
+            }
             #[cfg(feature = "control-zmq")]
             Kind::Nixl(cfg) => (
                 digest((

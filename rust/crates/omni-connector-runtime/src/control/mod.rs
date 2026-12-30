@@ -11,6 +11,7 @@
 mod lease;
 mod metadata;
 mod socket;
+pub mod transfer;
 mod wire;
 
 pub use lease::{Book, Charge, Limits, Usage, LEGACY_HISTORY};
