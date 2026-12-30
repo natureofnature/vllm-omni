@@ -233,3 +233,80 @@ fn a_late_callback_cannot_grant_a_write_after_the_remaining_budget() {
     assert_eq!(dst.usage().buffers, 0);
     assert_eq!(sender.stats().writes, 0);
 }
+
+#[test]
+fn directional_reservations_do_not_leak_an_ungranted_or_recycled_frame() {
+    let pair = (2 * PAGE, 1);
+    let book = Transfers::partitioned(pair, pair, MODE).unwrap();
+    let max = PAGE - GUARD;
+    let rx = book.allocate_destination(max).unwrap();
+    let reserve = |key: &str, n, ordinal| book.reserve_frame(key, n, "s", ordinal);
+    let check = || Offer::discover("a", MODE, &book.handle(&Offer::query("a").unwrap())).unwrap();
+    let mut first = reserve("a", max, 1).unwrap();
+    assert_eq!(rx.offset(), PAGE);
+    assert_eq!(first.lease().offset(), 3 * PAGE);
+    assert!(check().is_none());
+    assert_eq!(
+        reserve("b", 1, 1).err().unwrap().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        reserve("b", max + 1, 1).err().unwrap().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        first.publish_if(|| false).unwrap_err().kind(),
+        ErrorKind::Interrupted
+    );
+    assert!(check().is_none());
+    drop(first);
+    let mut next = reserve("a", max, 2).unwrap();
+    assert_eq!(book.cleanup_generation("s", 1), 0);
+    next.publish_if(|| true).unwrap();
+    drop(next);
+    let initial = check().unwrap();
+    assert_eq!(
+        reserve("a", 1, 2).err().unwrap().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(book.cleanup_generation("s", 2), 1);
+    assert!(check().is_none());
+    let mut fresh = reserve("a", max, 3).unwrap();
+    fresh.publish_if(|| true).unwrap();
+    drop(fresh);
+    assert_ne!(initial.generation, check().unwrap().generation);
+    assert_eq!(book.cleanup_generation("s", 2), 0);
+    assert_eq!(book.usage().buffers, 2);
+    assert_eq!(book.cleanup_generation("s", 3), 1);
+    drop(rx);
+    assert_eq!(book.usage().buffers, 0);
+}
+
+#[test]
+fn ordered_retirement_during_a_write_defers_reuse_until_the_exact_operation_completes() {
+    let (_, sender) = book();
+    let (_, receiver) = book();
+    let mut first = sender.reserve_frame("a", 17, "stream", 8).unwrap();
+    first.publish_if(|| true).unwrap();
+    drop(first);
+    let offer = Offer::discover("a", MODE, &sender.handle(&Offer::query("a").unwrap()))
+        .unwrap()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let op = receiver
+        .receive(offer, receiver.allocate(17).unwrap(), 1234, 0x10000, end)
+        .unwrap();
+    grant(&sender, &receiver, &op);
+    let permit = sender.begin(&op, end).unwrap();
+    let reuse = || sender.reserve_frame("a", 19, "stream", 9);
+    assert_eq!(reuse().err().unwrap().kind(), ErrorKind::AlreadyExists);
+    sender.cleanup_generation("stream", 8);
+    assert_eq!(reuse().err().unwrap().kind(), ErrorKind::WouldBlock);
+    assert_eq!(sender.usage().payload, 17);
+    permit.complete([42; 32]);
+    assert_eq!(
+        send(&sender, &op, Request::Poll),
+        Status::Complete([42; 32])
+    );
+    assert!(reuse().is_ok());
+}

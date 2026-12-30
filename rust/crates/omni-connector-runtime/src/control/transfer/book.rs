@@ -9,14 +9,20 @@
 use super::packet::{ERROR, MISSING};
 use super::{Arena, Lease, Offer, Operation, Protocol, Region, Request, Status};
 use crate::control::{identifier, wire::valid_key};
+use crate::transport::ReceivePermit;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const RECORDS: usize = 4096;
+const STATUS_GRACE: Duration = Duration::from_secs(1);
 const REPAIR: Duration = Duration::from_millis(50);
 const MAX_REPAIRS: usize = 64;
+
+#[path = "reservation.rs"]
+mod reservation;
+pub use reservation::Publication;
 
 #[derive(Default, Clone, Copy)]
 pub struct Activity {
@@ -27,6 +33,7 @@ pub struct Activity {
     pub quarantined: usize,
     pub quarantined_bytes: usize,
     pub max_admissible: usize,
+    pub awaiting_status: usize,
     pub published: usize,
     pub exposed: usize,
     pub reconciling: usize,
@@ -35,6 +42,7 @@ pub struct Activity {
 
 #[derive(PartialEq, Eq)]
 enum Phase {
+    Preparing,
     Ready,
     Queued,
     Writing,
@@ -47,6 +55,8 @@ struct Source {
     phase: Phase,
     operation: Option<Operation>,
     expiry: Option<Instant>,
+    ordered: Option<(String, u64)>,
+    retired: bool,
 }
 
 struct Destination {
@@ -55,6 +65,7 @@ struct Destination {
     region: Region,
     exposed: bool,
     deadline: Instant,
+    permit: Option<Arc<ReceivePermit>>,
     abandoned: bool,
     retry: Option<Instant>,
     repairs: usize,
@@ -77,6 +88,9 @@ struct State {
     queue: VecDeque<Operation>,
     journal: HashMap<String, (Operation, Status)>,
     completed: VecDeque<String>,
+    // Held only while queued, writing or in the bounded completion
+    // journal. Shutdown gives a peer time to collect an in-flight result.
+    awaiting_status: HashMap<String, Option<Instant>>,
     // Quarantined storage has no release path other than process exit.
     held: Vec<Arc<Lease>>,
     stats: Activity,
@@ -103,17 +117,25 @@ impl State {
     }
 
     fn record(&mut self, op: Operation, status: Status) -> Status {
+        self.terminal(&op);
         if status == Status::Never {
             self.stats.fenced += 1;
         }
         if self.completed.len() == RECORDS {
             if let Some(old) = self.completed.pop_front() {
                 self.journal.remove(&old);
+                self.awaiting_status.remove(&old);
             }
         }
         self.completed.push_back(op.id.clone());
         self.journal.insert(op.id.clone(), (op, status));
         status
+    }
+
+    fn terminal(&mut self, op: &Operation) {
+        if let Some(completed) = self.awaiting_status.get_mut(&op.id) {
+            *completed = Some(Instant::now());
+        }
     }
 
     fn action(&mut self, op: Operation, request: Request) -> Status {
@@ -143,6 +165,7 @@ impl State {
             return Status::Unknown;
         }
         match source.phase {
+            Phase::Preparing => return Status::Unknown,
             Phase::Quarantined => return Status::Uncertain,
             Phase::Writing => return Status::Pending,
             _ => (),
@@ -162,6 +185,9 @@ impl State {
             return Status::Unknown;
         }
         source.phase = Phase::Queued;
+        if source.ordered.is_some() {
+            self.awaiting_status.insert(op.id.clone(), None);
+        }
         source.operation = Some(op.clone());
         self.queue.push_back(op);
         Status::Pending
@@ -172,6 +198,9 @@ impl State {
             return false;
         };
         if matches!(source.phase, Phase::Writing | Phase::Quarantined) {
+            if let Some(source) = self.published.get_mut(key) {
+                source.retired = true;
+            }
             return false;
         }
         if let Some(Source {
@@ -213,14 +242,32 @@ pub struct Transfers {
     state: Mutex<State>,
     wake: Condvar,
     arena: Arc<Arena>,
+    incoming: Arc<Arena>,
     protocol: Protocol,
     incarnation: String,
 }
 
 impl Transfers {
     pub fn new(arena: Arc<Arena>, protocol: Protocol) -> io::Result<Arc<Self>> {
+        Self::pair(arena.clone(), arena, protocol)
+    }
+
+    /// The incoming and outgoing edges occupy disjoint page ranges in
+    /// one registration. Neither can spend the other's bytes or slots.
+    pub fn partitioned(
+        inbound: (usize, usize),
+        outbound: (usize, usize),
+        protocol: Protocol,
+    ) -> io::Result<Arc<Self>> {
+        let incoming = Arena::new(inbound.0, inbound.1)?;
+        let outgoing = Arena::at(inbound.0, outbound.0, outbound.1)?;
+        Self::pair(outgoing, incoming, protocol)
+    }
+
+    fn pair(arena: Arc<Arena>, incoming: Arc<Arena>, protocol: Protocol) -> io::Result<Arc<Self>> {
         Ok(Arc::new(Self {
             arena,
+            incoming,
             protocol,
             incarnation: identifier()?,
             state: Mutex::default(),
@@ -249,15 +296,34 @@ impl Transfers {
     }
 
     pub fn allocate(&self, size: usize) -> io::Result<Arc<Lease>> {
+        self.allocate_from(&self.arena, size)
+    }
+
+    pub fn allocate_destination(&self, size: usize) -> io::Result<Arc<Lease>> {
+        self.allocate_from(&self.incoming, size)
+    }
+
+    pub fn usage(&self) -> super::Occupancy {
+        let mut total = self.arena.usage();
+        if !Arc::ptr_eq(&self.arena, &self.incoming) {
+            let incoming = self.incoming.usage();
+            total.buffers += incoming.buffers;
+            total.reserved += incoming.reserved;
+            total.payload += incoming.payload;
+        }
+        total
+    }
+
+    fn allocate_from(&self, arena: &Arc<Arena>, size: usize) -> io::Result<Arc<Lease>> {
         // Close sees either the allocation or a stopped allocator.
         let state = self.active()?;
-        if size > state.headroom(&self.arena) {
+        if size > state.headroom(arena) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "payload exceeds usable registered memory",
             ));
         }
-        self.arena.allocate(size)
+        arena.allocate(size)
     }
 
     pub fn publish(
@@ -293,6 +359,8 @@ impl Transfers {
                 expiry,
                 phase: Phase::Ready,
                 operation: None,
+                ordered: None,
+                retired: false,
             },
         );
         Ok(offer)
@@ -314,9 +382,19 @@ impl Transfers {
     }
 
     pub fn stats(&self) -> Activity {
-        let state = self.state();
+        let mut state = self.state();
+        // A cancelled peer can drop its destination before exposure
+        // and never poll again. Only terminal results age out. Keep
+        // active writes pinned and leave the replay journal intact.
+        let now = Instant::now();
+        state
+            .awaiting_status
+            .retain(|_, at| at.is_none_or(|t| now.saturating_duration_since(t) < STATUS_GRACE));
         Activity {
-            max_admissible: state.headroom(&self.arena),
+            max_admissible: state
+                .headroom(&self.arena)
+                .min(state.headroom(&self.incoming)),
+            awaiting_status: state.awaiting_status.len(),
             published: state.published.len(),
             exposed: state.destinations.values().filter(|v| v.exposed).count(),
             reconciling: state.destinations.values().filter(|v| v.abandoned).count(),
@@ -336,23 +414,35 @@ impl Transfers {
         base: u64,
         deadline: Instant,
     ) -> io::Result<Operation> {
+        self.receive_if(offer, lease, port, base, deadline, None)
+    }
+
+    pub fn receive_if(
+        &self,
+        offer: Offer,
+        lease: Arc<Lease>,
+        port: u16,
+        base: u64,
+        deadline: Instant,
+        permit: Option<Arc<ReceivePermit>>,
+    ) -> io::Result<Operation> {
         if offer.protocol != self.protocol
             || lease.size() != offer.size
-            || !lease.belongs(&self.arena)
+            || !lease.belongs(&self.incoming)
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let region = Region::new(
             port,
             base,
-            self.arena.capacity(),
+            self.incoming.capacity(),
             lease.offset(),
             lease.size(),
         )
         .ok_or(io::ErrorKind::InvalidData)?;
         let op = Operation::new(offer, &self.incarnation)?;
         let mut state = self.active()?;
-        if deadline <= Instant::now() {
+        if deadline <= Instant::now() || permit.as_ref().is_some_and(|p| p.withdrawn()) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         if state
@@ -369,6 +459,7 @@ impl Transfers {
                 lease,
                 region,
                 deadline,
+                permit,
                 exposed: false,
                 abandoned: false,
                 retry: None,
@@ -379,7 +470,14 @@ impl Transfers {
     }
 
     pub fn handle(&self, bytes: &[u8]) -> Vec<u8> {
+        self.control(bytes, None)
+    }
+
+    pub(super) fn control(&self, bytes: &[u8], right: Option<(&super::Realm, &str)>) -> Vec<u8> {
         if let Some(key) = Offer::parse_query(bytes) {
+            if right.is_some_and(|(role, _)| !role.sending() || !role.owns(key)) {
+                return ERROR.to_vec();
+            }
             let state = self.state();
             return state
                 .published
@@ -395,6 +493,19 @@ impl Transfers {
         let Some((op, kind)) = Operation::decode(bytes) else {
             return ERROR.to_vec();
         };
+        if let Some((role, peer)) = right {
+            let remote = if role.sending() {
+                &op.receiver
+            } else {
+                &op.offer.producer
+            };
+            if !role.owns(&op.offer.key)
+                || role.sending() == (kind == Request::Region)
+                || remote != peer
+            {
+                return ERROR.to_vec();
+            }
+        }
         let mut state = self.state();
         if kind == Request::Region {
             if !state.stats.stopping {
@@ -403,6 +514,7 @@ impl Transfers {
                         && !dst.exposed
                         && !dst.abandoned
                         && dst.deadline > Instant::now()
+                        && dst.permit.as_ref().is_none_or(|p| !p.withdrawn())
                     {
                         dst.exposed = true;
                         return dst
@@ -415,6 +527,9 @@ impl Transfers {
             return ERROR.to_vec();
         }
         let status = state.action(op.clone(), kind);
+        if !matches!(status, Status::Pending | Status::Unknown) {
+            state.awaiting_status.remove(&op.id);
+        }
         if kind == Request::Pull {
             self.wake.notify_one();
         }
@@ -447,10 +562,12 @@ impl Transfers {
     pub fn wanted(&self, op: &Operation) -> bool {
         let state = self.state();
         !state.stats.stopping
-            && state
-                .destinations
-                .get(&op.id)
-                .is_some_and(|d| &d.op == op && !d.abandoned && d.deadline > Instant::now())
+            && state.destinations.get(&op.id).is_some_and(|d| {
+                &d.op == op
+                    && !d.abandoned
+                    && d.deadline > Instant::now()
+                    && d.permit.as_ref().is_none_or(|p| !p.withdrawn())
+            })
     }
 
     /// Pending never releases memory. A late or abandoned completion
@@ -602,6 +719,7 @@ impl Drop for Dispatch {
             state.record(self.operation.clone(), Status::Complete(digest));
         } else {
             // No exception or nonzero result proves DMA quiescence.
+            state.terminal(&self.operation);
             if let Some(source) = state.published.get_mut(key) {
                 source.phase = Phase::Quarantined;
             }

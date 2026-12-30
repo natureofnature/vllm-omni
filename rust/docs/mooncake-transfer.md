@@ -4,7 +4,7 @@ This opt-in benchmark uses a supervised Linux rank on each side of a
 trusted, same-host pair. It covers the direct connector and the pinned
 Mooncake Transfer Engine binding. The model-facing default is unchanged.
 The surface is separate from Mooncake Store. Cross-host delivery, GPU
-registration, RDMA and an ordered worker edge require separate qualification.
+registration and RDMA require separate qualification.
 
 ## Launch a pair
 
@@ -82,6 +82,59 @@ KV reads deliver one verified, owned `uint8` vector to the native KV
 decoder. The packed header carries the layer shapes and dtypes. Diffusion
 objects retain their typed fields through the payload codec. The stage
 receipt binds the handle and exact sender generation.
+
+## Ordered worker edges
+
+Use `rust_full` with `NATIVE_MOONCAKE_ORDERED_API_VERSION == 1`.
+Set `implementation: rust` and `protocol: tcp` in each
+`MooncakeTransferEngineConnector` declaration. Use the same concrete
+IPv4 address for `host` and `receiver_host`, one deployment scope and a
+single local replica per stage. Omit `role` on a shared declaration.
+Startup adds only the source stage ID to the explicit `zmq_port`.
+`receiver_zmq_port` is the exact callback port. For example, the following
+contacts give a three-stage pipeline one listener per process.
+
+| Edge | Base port | Sender listener | Receiver callback |
+| --- | ---: | ---: | ---: |
+| 0 to 1 | 52001 | 52001 | 52002 |
+| 1 to 2 | 52001 | 52002 | 52003 |
+
+The middle rank binds one SDK engine and registration. Its incoming
+callback must equal its outgoing listener. Its two peers must be
+distinct. Use matching control and transfer timeouts. Each edge has
+its own `memory_pool_size` and `max_pending_transfers` quota. The
+middle registration size is their sum in bytes. An 8192-byte segment
+holds one frame up to 4064 bytes with the current guards. Larger
+payloads require a larger pool. This rank cannot also host an independent
+direct transfer engine. A neighboring SHM or store edge uses its own
+transport.
+
+Startup verifies both contacts and pins the opposite incarnation for
+each direction. Restart both ends after losing a peer. Only scoped
+worker keys can be claimed. An ordered source stays available until
+consumption, explicit retirement or shutdown. The direct buffer TTL
+does not apply. Capacity pressure defers publication under its existing
+deadline without charging a send attempt. Oversize and duplicate
+live frames fail.
+
+Sender tickets record publication after the runtime grants visibility.
+The SDK write requires a separate grant after a receiver supplies a
+live, bounded destination. The receiver delivers only bytes checked
+against the exact completion, guards and digest. Each edge report in
+`Endpoint.providers()` exposes the rank-wide `transfer` counters.
+Count a middle rank once. On a quarantined close, follow the supervisor
+procedure below.
+
+Orderly stop refuses new requests with an identity-bound stop reply. A
+peer can still poll or fence a write already in flight. The sender keeps
+the listener available for outstanding results during its bounded drain
+and reports their count as `awaiting_status`. A terminal result stops
+delaying shutdown one second after completion even when a cancelled
+receiver never polls. This does not expire active operations or delete
+replay proofs. The missing upstream
+request can fail without disabling the middle worker's healthy outbound
+edge. For a shared engine, `max_admissible_bytes` reports the smaller
+of the two directional capacities after accounting for quarantine.
 
 ## Build identity and scope
 
@@ -178,5 +231,5 @@ own uncertain registrations.
 
 Run `cargo test --locked --features control-zmq -p omni-connector-runtime --test transfer`
 in the Rust workspace. With the extension on the Python path, run
-`pytest tests/distributed/omni_connectors/test_native_mooncake_transfer.py`.
-The latter substitutes the SDK and uses real native control sockets.
+`pytest tests/distributed/omni_connectors/{test_native_mooncake_transfer,test_ordered_mooncake}.py`.
+The Python tests substitute the SDK and use real native control sockets.

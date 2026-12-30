@@ -588,12 +588,13 @@ def test_python_deployment_does_not_import_native_extension(monkeypatch, name):
 
 
 @pytest.mark.parametrize("name", ["wan2_2_eg", WAN])
-def test_deployed_paired_mooncake_is_not_an_ordered_link(monkeypatch, name, tmp_path):
+@pytest.mark.parametrize("backend", ["rust_full", "python"])
+def test_deployed_paired_mooncake_is_not_an_ordered_link(monkeypatch, name, tmp_path, backend):
     import yaml
 
     from tests.distributed.omni_connectors.test_mooncake_kv import _edge
 
-    monkeypatch.setenv(stages.ENV, "rust_full")
+    monkeypatch.setenv(stages.ENV, backend)
     original = Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy" / f"{name}.yaml"
     data = yaml.safe_load(original.read_text())
     for connector in data["connectors"].values():
@@ -607,6 +608,11 @@ def test_deployed_paired_mooncake_is_not_an_ordered_link(monkeypatch, name, tmp_
     )
     local = [cfg.stage_by_id(i) for i in range(len(pipeline.stages))]
     transfer = load_omni_transfer_config_for_model(name, str(path), uuid4().hex, local_stages=local)
+    if backend == "python":
+        spec = get_stage_connector_spec(transfer, 0, False, stage_config=local[0], local_stages=local)
+        assert spec["name"] == "MooncakeTransferEngineConnector"
+        assert "runtime_links" not in spec["extra"]
+        return
     with pytest.raises(ValueError, match="Unsupported rust_full provider"):
         get_stage_connector_spec(transfer, 0, False, stage_config=local[0], local_stages=local)
 
@@ -634,6 +640,24 @@ async def test_controller_rejects_unverified_pair_even_with_matching_reports(nat
         with pytest.raises(ValueError, match="Unverified native diffusion provider"):
             await verify_rust_full_stages(pools, local_stages=deployed.stages)
         assert all(p._native_diffusion_binding is None for p in pools)
+
+
+@pytest.mark.asyncio
+async def test_paired_worker_next_to_unresolved_diffusion_requires_complete_admission(native):
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
+    from vllm_omni.distributed.omni_connectors.utils.topology import worker_transfer
+
+    pair = ConnectorSpec(name="MooncakeTransferEngineConnector", extra={})
+    graph = [SimpleNamespace(stage_id=i, stage_type=kind) for i, kind in enumerate(["llm", "llm", "diffusion"])]
+    transfer = OmniTransferConfig(connectors={("0", "1"): pair})
+    # This declaration concerns only LLM workers. The unresolved graph
+    # still has to pass the controller's independent startup check.
+    assert worker_transfer(transfer, graph) is None
+    with pytest.raises(ValueError, match="verified diffusion stage bindings"):
+        await verify_rust_full_stages(graph, local_stages=graph)
+    transfer.connectors[("1", "2")] = pair
+    with pytest.raises(ValueError, match="Unsupported rust_full provider"):
+        worker_transfer(transfer, graph)
 
 
 def _worker_message(raw, request_id="r"):

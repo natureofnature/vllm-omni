@@ -6,7 +6,7 @@
 
 use super::lock;
 #[cfg(feature = "control-zmq")]
-use crate::provider::device::nixl::{Frame, Nixl};
+use crate::provider::device::ordered::{Device, Frame};
 use omni_connector_runtime::transport::{
     monotonic, Claim, Error, PendingClaim, SendPermit, Transport,
 };
@@ -73,7 +73,7 @@ struct State {
 
 pub(super) struct Lane {
     #[cfg(feature = "control-zmq")]
-    pub device: std::sync::OnceLock<Arc<Nixl>>,
+    pub device: std::sync::OnceLock<Device>,
     capacity: usize,
     state: Mutex<State>,
     changed: Condvar,

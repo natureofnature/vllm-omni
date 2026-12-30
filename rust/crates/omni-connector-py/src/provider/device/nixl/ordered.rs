@@ -7,10 +7,10 @@
 use super::super::Reservation;
 use super::host::Command;
 use super::regions::{self, Outgoing};
-use super::{payload, Nixl};
+use super::{payload, Dispatch, Nixl};
 use crate::codec::MAX_FRAME_BYTES;
 use omni_connector_runtime::control::{identifier, Book, Charge, Discovery, NOT_FOUND};
-use omni_connector_runtime::transport::{monotonic, Error, ReceivePermit, SendPermit};
+use omni_connector_runtime::transport::{monotonic, Error, ReceivePermit};
 use pyo3::exceptions::{PyBlockingIOError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -202,12 +202,6 @@ pub(in crate::provider) struct Frame {
     // making the pool slot available to another admission.
     pub(super) charge: Charge,
     pub(super) reservation: Reservation,
-}
-
-pub(in crate::provider) struct Dispatch {
-    pub permit: Arc<SendPermit>,
-    pub begin: Box<dyn Fn() -> Result<(), Error> + Sync + Send>,
-    pub committed: Box<dyn Fn() + Sync + Send>,
 }
 
 pub(super) struct Job {

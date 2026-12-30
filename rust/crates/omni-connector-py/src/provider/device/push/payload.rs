@@ -154,6 +154,23 @@ impl Memory {
         Ok(())
     }
 
+    pub fn stage_frame(&self, py: Python<'_>, raw: &[u8], lease: &Lease) -> PyResult<()> {
+        if raw.len() != lease.size() {
+            return Err(PyValueError::new_err(
+                "invalid reserved transfer frame size",
+            ));
+        }
+        let torch = py.import("torch")?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("dtype", torch.getattr("uint8")?)?;
+        let tensor =
+            torch.call_method("frombuffer", (PyByteArray::new(py, raw),), Some(&kwargs))?;
+        self.guard(py, lease)?;
+        self.slice(py, lease.offset(), lease.size())?
+            .call_method1("copy_", (tensor, false))?;
+        Ok(())
+    }
+
     pub fn stage(
         &self,
         py: Python<'_>,

@@ -23,7 +23,7 @@ pub(super) struct Service {
     pub cfg: Config,
     pub channel: Channel,
     pub transfers: Arc<Transfers>,
-    pub arena: Arc<Arena>,
+    pub rights: Option<Arc<omni_connector_runtime::control::transfer::Rights>>,
     pub failed: AtomicBool,
     pub stopped: AtomicBool,
     pub guarded: AtomicU64,
@@ -35,6 +35,49 @@ pub(super) struct Service {
 }
 
 impl Service {
+    pub fn request(
+        &self,
+        sending: bool,
+        data: &[u8],
+        deadline: Instant,
+        posted: &mut bool,
+    ) -> std::io::Result<Vec<u8>> {
+        use std::io::ErrorKind;
+        if let Some(rights) = &self.rights {
+            let role = rights
+                .direction(sending)
+                .ok_or(ErrorKind::PermissionDenied)?;
+            let reply = role.request(
+                &self.channel,
+                self.transfers.incarnation(),
+                data,
+                deadline,
+                posted,
+            );
+            if reply
+                .as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+            {
+                self.failed.store(true, Ordering::Release);
+                self.transfers.stop();
+            }
+            return reply;
+        }
+        let peer = if sending {
+            &self.cfg.receiver
+        } else {
+            &self.cfg.sender
+        };
+        let peer = peer.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "no trusted transfer peer configured",
+            )
+        })?;
+        self.channel
+            .request_tracked(&peer.host, peer.port, data, deadline, posted)
+    }
+
     fn write(&self, py: Python<'_>, engine: &Engine, op: &Operation) {
         let Some(peer) = &self.cfg.receiver else {
             self.transfers.decline(op);
@@ -46,8 +89,7 @@ impl Service {
         let target = py.detach(|| {
             let request = op.request(Request::Region).ok()?;
             let data = self
-                .channel
-                .request(&peer.host, peer.port, &request, start + self.cfg.query)
+                .request(true, &request, start + self.cfg.query, &mut false)
                 .ok()?;
             Region::decode(op, &data)
         });
@@ -107,16 +149,12 @@ impl Service {
     }
 
     fn reconcile(&self, op: &Operation) -> Option<Completion> {
-        let Some(peer) = &self.cfg.sender else {
-            return None;
-        };
         let Ok(request) = op.request(Request::Fence) else {
             return None;
         };
         let end = Instant::now() + self.cfg.query.min(Duration::from_millis(40));
         let status = self
-            .channel
-            .request(&peer.host, peer.port, &request, end)
+            .request(false, &request, end, &mut false)
             .ok()
             .and_then(|v| op.status(&v));
         self.transfers.settle(op, status)
@@ -145,7 +183,9 @@ impl Service {
             }
             if self.transfers.stopping() {
                 let end = *stopping.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
-                if self.arena.usage().buffers <= self.transfers.stats().quarantined
+                let stats = self.transfers.stats();
+                if (self.transfers.usage().buffers <= stats.quarantined
+                    && stats.awaiting_status == 0)
                     || end <= Instant::now()
                 {
                     break;
@@ -200,7 +240,7 @@ impl Worker {
             }
             let result = srv.run(py, &engine, self.main.bind(py), &listener);
             srv.transfers.stop();
-            if srv.arena.usage().buffers != 0 {
+            if srv.transfers.usage().buffers != 0 {
                 return Err(PyRuntimeError::new_err(
                     "retained registration with unresolved transfers",
                 ));
@@ -225,20 +265,37 @@ pub(super) struct Host {
 
 impl Host {
     pub fn open(py: Python<'_>, cfg: Config) -> PyResult<Self> {
-        let arena = Arena::new(cfg.size, cfg.slots)?;
-        let transfers = Transfers::new(arena.clone(), cfg.protocol)?;
+        Self::start(py, cfg, None)
+    }
+
+    pub fn start(
+        py: Python<'_>,
+        cfg: Config,
+        ordered: Option<super::ordered::Ordered>,
+    ) -> PyResult<Self> {
+        let transfers = match ordered.as_ref().and_then(|o| o.incoming_quota) {
+            Some((bytes, slots)) => Transfers::partitioned(
+                (bytes, slots),
+                (cfg.size - bytes, cfg.slots - slots),
+                cfg.protocol,
+            )?,
+            None => Transfers::new(Arena::new(cfg.size, cfg.slots)?, cfg.protocol)?,
+        };
+        let rights = ordered.map(|o| Arc::new(o.rights));
+        let guard = rights.clone();
         let channel = Channel::default();
         let control = transfers.clone();
         let listener = py.detach(|| {
-            channel.listen(&cfg.bind.host, cfg.bind.port, move |data| {
-                control.handle(data)
+            channel.listen(&cfg.bind.host, cfg.bind.port, move |data| match &guard {
+                Some(active) => active.respond(&control, data),
+                None => control.handle(data),
             })
         })?;
         let service = Arc::new(Service {
             cfg,
             channel,
             transfers,
-            arena,
+            rights,
             failed: AtomicBool::default(),
             stopped: AtomicBool::default(),
             guarded: AtomicU64::default(),
@@ -322,7 +379,7 @@ impl Host {
         Ok(self.service.stopped.load(Ordering::Acquire)
             && !target.call_method0("is_alive")?.is_truthy()?
             && !self.service.failed.load(Ordering::Acquire)
-            && self.service.arena.usage().buffers == 0)
+            && self.service.transfers.usage().buffers == 0)
     }
 }
 

@@ -10,6 +10,8 @@ mod lane;
 mod shm;
 pub(crate) use shm::DirectShm;
 
+#[cfg(feature = "control-zmq")]
+use super::device::push;
 use super::spec::{resolve_native_spec, Kind, Spec};
 use super::store::Config;
 use host::Host;
@@ -182,11 +184,13 @@ fn stage(spec: &Bound<'_, PyDict>, key: &str) -> PyResult<u32> {
     )))
 }
 
-fn parse_routes(
-    local: u32,
-    scope: &str,
-    specs: &Bound<'_, PyDict>,
-) -> PyResult<Vec<(Route, Spec)>> {
+struct Routes {
+    specs: Vec<(Route, Spec)>,
+    #[cfg(feature = "control-zmq")]
+    paired: Option<Arc<push::Plan>>,
+}
+
+fn parse_routes(local: u32, scope: &str, specs: &Bound<'_, PyDict>) -> PyResult<Routes> {
     if scope.trim().is_empty() {
         return Err(PyValueError::new_err("ordered links require wakeup_scope"));
     }
@@ -201,6 +205,8 @@ fn parse_routes(
         ));
     }
     let mut routes = Vec::new();
+    #[cfg(feature = "control-zmq")]
+    let mut projection = push::Projection::default();
     for (direction, sending) in [("inbound", false), ("outbound", true)] {
         let Some(route) = specs.get_item(direction)? else {
             continue;
@@ -243,6 +249,10 @@ fn parse_routes(
             atomic: spec.atomic,
             lane: None,
         };
+        #[cfg(feature = "control-zmq")]
+        if let Kind::Push(device) = &spec.kind {
+            projection.add(device, sending, (source, target), &link.identity.shared)?;
+        }
         routes.push((link, spec));
     }
     #[cfg(feature = "control-zmq")]
@@ -251,7 +261,11 @@ fn parse_routes(
             a.check_disjoint(b)?;
         }
     }
-    Ok(routes)
+    Ok(Routes {
+        specs: routes,
+        #[cfg(feature = "control-zmq")]
+        paired: projection.finish()?,
+    })
 }
 
 #[pyfunction]
@@ -262,6 +276,7 @@ pub(super) fn describe_runtime_links<'py>(
     specs: &Bound<'_, PyDict>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let routes: Vec<_> = parse_routes(local, scope, specs)?
+        .specs
         .into_iter()
         .map(|(route, _)| route)
         .collect();
@@ -285,13 +300,24 @@ fn report<'py>(py: Python<'py>, routes: &[Route]) -> PyResult<Bound<'py, PyDict>
             }
             edge.set_item("failure", lane.failure())?;
             #[cfg(feature = "control-zmq")]
+            if let Some(device) = lane.device.get() {
+                device.add_metrics(py, &edge)?;
+            }
+            #[cfg(feature = "control-zmq")]
             if let Some((host, port, epoch)) = lane.device.get().and_then(|device| device.bound()) {
                 let bound = PyDict::new(py);
                 bound.set_item("host", host)?;
                 bound.set_item("zmq_port", port)?;
                 bound.set_item("source", route.source)?;
                 bound.set_item("target", route.target)?;
-                bound.set_item("purpose", "request_forwarding")?;
+                bound.set_item(
+                    "purpose",
+                    if route.direction == "inbound" {
+                        "transfer_callback"
+                    } else {
+                        "request_forwarding"
+                    },
+                )?;
                 bound.set_item("replica_id", 0)?;
                 bound.set_item("rank", 0)?;
                 bound.set_item("scope", &route.scope)?;
@@ -356,7 +382,8 @@ impl Bindings {
         let mut clients = Vec::new();
         let mut shm: Option<(bool, bool, Arc<dyn Transport>)> = None;
         let mut links = Links::shared(Arc::new(Absent));
-        for (mut link, spec) in parse_routes(local, scope, specs)? {
+        let parsed = parse_routes(local, scope, specs)?;
+        for (mut link, spec) in parsed.specs {
             let direction = link.direction;
             let sending = direction == "outbound";
             let source = link.source;
@@ -381,11 +408,12 @@ impl Bindings {
             };
             let adapter: Arc<dyn Transport> = match spec.kind {
                 #[cfg(feature = "control-zmq")]
-                Kind::Push(_) => {
-                    return Err(PyValueError::new_err(
-                        "paired transfer endpoints require direct routing",
-                    ))
-                }
+                Kind::Push(_) => sdk(host::Config::Paired(
+                    parsed.paired.clone().ok_or_else(|| {
+                        PyValueError::new_err("missing paired transfer projection")
+                    })?,
+                    sending,
+                )),
                 #[cfg(feature = "control-zmq")]
                 Kind::Nixl(config) => sdk(host::Config::Nixl(config, link.identity.shared.clone())),
                 Kind::Shm => match &shm {
@@ -488,11 +516,17 @@ impl Bindings {
 
     #[cfg(feature = "control-zmq")]
     pub fn authorize(&self, py: Python<'_>, receipt: &Bound<'_, PyDict>) -> PyResult<()> {
-        let mismatch = || PyValueError::new_err("unexpected NIXL source receipt");
+        let mismatch = || PyValueError::new_err("unexpected ordered device receipt");
+        let callback = match required(receipt, "purpose")?.extract::<&str>()? {
+            "request_forwarding" => false,
+            "transfer_callback" => true,
+            _ => return Err(mismatch()),
+        };
+        let direction = if callback { "outbound" } else { "inbound" };
         let link = self
             .routes
             .iter()
-            .find(|r| r.direction == "inbound")
+            .find(|r| r.direction == direction)
             .ok_or_else(mismatch)?;
         if stage(receipt, "source")? != link.source
             || stage(receipt, "target")? != link.target
@@ -500,12 +534,14 @@ impl Bindings {
             || stage(receipt, "rank")? != 0
             || required(receipt, "scope")?.extract::<&str>()? != link.scope
             || required(receipt, "provider")?.extract::<&str>()? != link.name
-            || required(receipt, "purpose")?.extract::<&str>()? != "request_forwarding"
         {
             return Err(mismatch());
         }
         let lane = link.lane.as_ref().ok_or_else(mismatch)?;
         let client = lane.device.get().ok_or_else(mismatch)?;
+        if client.needs_callback() != callback {
+            return Err(mismatch());
+        }
         client.authorize(
             py,
             required(receipt, "host")?.extract()?,
@@ -522,7 +558,7 @@ impl Bindings {
             if let Some(device) = lane.device.get() {
                 if !device.ready() || device.unavailable() {
                     return Err(PyRuntimeError::new_err(
-                        "NIXL peer not authorized or unavailable",
+                        "ordered device peer not authorized or unavailable",
                     ));
                 }
             }

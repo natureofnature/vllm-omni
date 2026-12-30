@@ -8,18 +8,25 @@
 use super::{host::Service, payload::Memory, Push};
 use crate::provider::{permanent, Get};
 use omni_connector_runtime::control::transfer::{Completion, Offer, Operation, Request, Status};
-use omni_connector_runtime::transport::monotonic;
+use omni_connector_runtime::transport::{monotonic, Error, ReceivePermit};
 use omni_connector_shm::transfer::Deadline;
 use pyo3::exceptions::{PyBlockingIOError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::{PyBool, PyBytes, PyDict};
 use std::io;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) struct Read {
     wire: String,
     cancelled: bool,
+}
+
+struct OrderedRead<'a> {
+    permit: Arc<ReceivePermit>,
+    expected: Option<usize>,
+    posted: &'a mut bool,
 }
 
 struct Caller<'a> {
@@ -43,28 +50,23 @@ impl Drop for Caller<'_> {
 }
 
 fn discover(srv: &Service, key: &str, end: Instant) -> io::Result<Option<Offer>> {
-    let peer = srv.cfg.sender.as_ref().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "no trusted sender configured")
-    })?;
     let request = Offer::query(key)?;
-    let data = srv.channel.request(
-        &peer.host,
-        peer.port,
+    let data = srv.request(
+        false,
         &request,
         end.min(Instant::now() + srv.cfg.query),
+        &mut false,
     )?;
     Offer::discover(key, srv.cfg.protocol, &data)
 }
 
 fn pull(srv: &Service, op: &Operation, end: Instant, sent: &mut bool) -> io::Result<Completion> {
-    let sender = srv.cfg.sender.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
     let mut request = op.request(Request::Pull)?;
     let poll = op.request(Request::Poll)?;
     while srv.transfers.wanted(op) {
         let mut posted = false;
-        let reply = srv.channel.request_tracked(
-            &sender.host,
-            sender.port,
+        let reply = srv.request(
+            false,
             &request,
             end.min(Instant::now() + srv.cfg.query),
             &mut posted,
@@ -193,6 +195,22 @@ impl Push {
         deadline: Deadline,
         managed: bool,
     ) -> PyResult<Get> {
+        self.receive(py, key, wire, metadata, deadline, None, |verified, raw| {
+            Memory::read(py, verified, raw, managed)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn receive<T>(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        wire: &str,
+        metadata: Option<&Bound<'_, PyDict>>,
+        deadline: Deadline,
+        ordered: Option<OrderedRead<'_>>,
+        decode: impl FnOnce(&Bound<'_, PyBytes>, bool) -> PyResult<T>,
+    ) -> PyResult<Option<(T, usize)>> {
         self.host.check()?;
         if let Some(input) = metadata {
             self.check_contact(input).map_err(|e| permanent(py, e))?;
@@ -239,7 +257,20 @@ impl Push {
         }
         let size = offer.size;
         let raw = offer.raw;
-        let lease = match srv.transfers.allocate(size) {
+        if let Some(order) = &ordered {
+            if !raw
+                || size > crate::codec::MAX_FRAME_BYTES
+                || order.expected.is_some_and(|n| n != size)
+            {
+                return Err(PyValueError::new_err(
+                    "ordered transfer frame shape mismatch",
+                ));
+            }
+            if order.permit.withdrawn() {
+                return Ok(None);
+            }
+        }
+        let lease = match srv.transfers.allocate_destination(size) {
             Ok(v) => v,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 return Err(PyBlockingIOError::new_err(
@@ -255,12 +286,22 @@ impl Push {
             if active.get(key).is_none_or(|r| r.cancelled) || Instant::now() >= end {
                 return Ok(None);
             }
-            srv.transfers
-                .receive(offer, lease, memory.port, memory.base, end)?
+            srv.transfers.receive_if(
+                offer,
+                lease,
+                memory.port,
+                memory.base,
+                end,
+                ordered.as_ref().map(|o| o.permit.clone()),
+            )?
         };
         caller.operation = Some(op.clone());
         let mut sent = false;
-        let completed = match py.detach(|| pull(srv, &op, end, &mut sent)) {
+        let pulled = py.detach(|| pull(srv, &op, end, &mut sent));
+        if let Some(order) = ordered {
+            *order.posted = sent;
+        }
+        let completed = match pulled {
             Ok(lease) => lease,
             Err(e) if !sent && e.kind() == io::ErrorKind::TimedOut => return Ok(None),
             Err(e) => return Err(permanent(py, e)),
@@ -268,8 +309,7 @@ impl Push {
         let verified = srv
             .verified(py, &memory, &op, completed)
             .map_err(|error| permanent(py, error))?;
-        let result =
-            Memory::read(py, &verified, raw, managed).map_err(|error| permanent(py, error))?;
+        let result = decode(&verified, raw).map_err(|error| permanent(py, error))?;
         let cancelled = self
             .active
             .lock()
@@ -283,5 +323,52 @@ impl Push {
             ));
         }
         Ok(Some((result, size)))
+    }
+}
+
+impl Push {
+    pub fn receive_frame(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        expected: Option<usize>,
+        deadline: Duration,
+        permit: ReceivePermit,
+    ) -> Result<Vec<u8>, Error> {
+        let mut posted = false;
+        let ordered = OrderedRead {
+            permit: Arc::new(permit),
+            expected,
+            posted: &mut posted,
+        };
+        let result = self.receive(
+            py,
+            key,
+            key,
+            None,
+            Some(deadline),
+            Some(ordered),
+            |verified, _| {
+                // Already encoded by the emitting worker. Return the checked
+                // frame directly to the native decoder.
+                let bytes = verified.as_bytes();
+                Ok(py.detach(|| bytes.to_vec()))
+            },
+        );
+        match result {
+            Ok(Some((bytes, _))) => Ok(bytes),
+            Ok(None) if posted => Err(Error::Consumed(io::Error::other(
+                "ordered transfer ended after posting",
+            ))),
+            Ok(None) => Err(Error::Miss),
+            Err(e) if posted => Err(Error::Consumed(io::Error::other(e.to_string()))),
+            Err(e) if e.is_instance_of::<PyBlockingIOError>(py) => {
+                Err(Error::Retryable(io::ErrorKind::WouldBlock.into()))
+            }
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyTimeoutError>(py) => {
+                Err(Error::Expired)
+            }
+            Err(e) => Err(Error::Permanent(io::Error::other(e.to_string()))),
+        }
     }
 }

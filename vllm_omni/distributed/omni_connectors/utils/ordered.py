@@ -10,7 +10,8 @@ from .config import OmniTransferConfig
 
 SHM = "SharedMemoryConnector"
 STORES = frozenset({"MooncakeStoreConnector", "YuanrongConnector"})
-SDK_PROVIDERS = STORES | {"NixlConnector"}
+PAIRED = frozenset({"MooncakeTransferEngineConnector"})
+SDK_PROVIDERS = STORES | PAIRED | {"NixlConnector"}
 
 
 def project_stage_links(transfer: OmniTransferConfig | None, stage: int) -> dict[str, Any] | None:
@@ -72,6 +73,9 @@ def describe_links(native: Any, route: Any, stage: int, extra: dict[str, Any]) -
     if any(isinstance(link, dict) and link.get("name") == "NixlConnector" for link in links.values()):
         if getattr(native, "NATIVE_NIXL_ORDERED_API_VERSION", None) != 1:
             raise ValueError("ordered NIXL requires control-zmq and native ordered API version 1")
+    if any(isinstance(link, dict) and link.get("name") in PAIRED for link in links.values()):
+        if getattr(native, "NATIVE_MOONCAKE_ORDERED_API_VERSION", None) != 1:
+            raise ValueError("paired transfer requires control-zmq and native ordered API version 1")
     resolved = native.describe_runtime_links(stage, extra["wakeup_scope"], links)
     for side, binding in resolved.items():
         if (binding["source"], binding["target"]) != expected[side]:
@@ -113,10 +117,11 @@ def check_provider_report(expected: dict[str, Any], report: dict[str, Any], stag
 
 
 async def authorize_ordered_peers(pools: list[Any], providers: list[dict[str, Any]]) -> None:
-    """Pass the actual producer binding to its verified worker peer before serving."""
+    """Pin the producer and, for a remote write, the callback endpoint."""
+    grants = []
     for source, links in enumerate(providers):
         sender = links.get("outbound")
-        if not sender or sender["name"] != "NixlConnector":
+        if not sender or (sender["name"] != "NixlConnector" and sender["name"] not in PAIRED):
             continue
         bound = sender.get("bound")
         target = sender["target"]
@@ -125,9 +130,17 @@ async def authorize_ordered_peers(pools: list[Any], providers: list[dict[str, An
             or list(pools[source].live_replica_ids()) != [0]
             or list(pools[target].live_replica_ids()) != [0]
         ):
-            raise RuntimeError(f"Ordered NIXL edge {source}->{target} requires a bound replica zero")
+            raise RuntimeError(f"Ordered device edge {source}->{target} requires a bound replica zero")
+        grants.append((source, target, bound))
+        if sender["name"] in PAIRED:
+            callback = providers[target].get("inbound", {}).get("bound")
+            if not isinstance(callback, dict):
+                raise RuntimeError(f"Missing paired callback at stage {target}")
+            grants.append((target, source, callback))
+    # Require a complete contact set before installing the first right.
+    for source, target, bound in grants:
         confirmed = await pools[target].collective_rpc(
             replica_id=0, method="authorize_omni_connector_peer", args=(bound,), timeout=15.0
         )
         if not isinstance(confirmed, list) or len(confirmed) != 1 or confirmed[0] is not True:
-            raise RuntimeError(f"Ordered NIXL peer handshake failed for {source}->{target}")
+            raise RuntimeError(f"Ordered device peer handshake failed for {source}->{target}")

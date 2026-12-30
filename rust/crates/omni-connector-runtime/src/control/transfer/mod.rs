@@ -7,7 +7,9 @@
 mod arena;
 mod book;
 mod packet;
+mod realm;
 
 pub use arena::{Arena, Lease, Occupancy, GUARD, PAGE};
-pub use book::{Activity, Completion, Dispatch, Job, Transfers};
+pub use book::{Activity, Completion, Dispatch, Job, Publication, Transfers};
 pub use packet::{Offer, Operation, Protocol, Region, Request, Status};
+pub use realm::{Realm, Rights};

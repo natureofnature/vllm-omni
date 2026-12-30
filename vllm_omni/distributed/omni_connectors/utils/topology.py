@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from importlib import import_module
@@ -216,6 +217,15 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
 
 def worker_transfer(transfer: OmniTransferConfig | None, local_stages: Sequence[Any]) -> OmniTransferConfig | None:
     """Recheck caller-built or mutated transfers before any hook can select a peer."""
+    if transfer is not None and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+        from .ordered import PAIRED
+
+        # The paired worker contract pins a reverse callback on a second
+        # ordered listener. A diffusion handle cannot confer this right.
+        diffusion = {str(_get(stage, "stage_id")) for stage in local_stages if _get(stage, "stage_type") == "diffusion"}
+        for (source, target), spec in transfer.connectors.items():
+            if spec.name in PAIRED and (str(source) in diffusion or str(target) in diffusion):
+                raise ValueError(f"Unsupported rust_full provider {spec.name!r} on a diffusion route")
     edges = physical_edges(local_stages)
     if edges is None:
         return None

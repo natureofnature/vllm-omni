@@ -23,6 +23,7 @@ struct Available {
 
 #[derive(Debug)]
 pub struct Arena {
+    first_byte: usize,
     bytes: usize,
     slots: usize,
     free: Mutex<Available>,
@@ -40,9 +41,16 @@ pub struct Lease {
 
 impl Arena {
     pub fn new(bytes: usize, slots: usize) -> io::Result<Arc<Self>> {
+        Self::at(0, bytes, slots)
+    }
+
+    pub(super) fn at(first_byte: usize, bytes: usize, slots: usize) -> io::Result<Arc<Self>> {
         if bytes < 2 * PAGE
             || !bytes.is_multiple_of(PAGE)
-            || bytes > isize::MAX as usize - PAGE
+            || !first_byte.is_multiple_of(PAGE)
+            || first_byte
+                .checked_add(bytes)
+                .is_none_or(|n| n > isize::MAX as usize - PAGE)
             || slots == 0
         {
             return Err(io::Error::new(
@@ -51,6 +59,7 @@ impl Arena {
             ));
         }
         Ok(Arc::new(Self {
+            first_byte,
             bytes,
             slots,
             free: Mutex::new(Available {
@@ -67,7 +76,10 @@ impl Arena {
     /// Ignore temporary allocations. Report whether any amount of
     /// ordinary progress can make a contiguous request fit.
     pub(super) fn headroom<'a>(&self, retained: impl Iterator<Item = &'a Lease>) -> usize {
-        let mut spans: Vec<_> = retained.map(|lease| (lease.first, lease.span)).collect();
+        let mut spans: Vec<_> = retained
+            .filter(|l| std::ptr::eq(l.owner.as_ref(), self))
+            .map(|lease| (lease.first, lease.span))
+            .collect();
         if spans.len() >= self.slots {
             return 0;
         }
@@ -129,7 +141,7 @@ impl Lease {
         Arc::ptr_eq(&self.owner, arena)
     }
     pub fn offset(&self) -> usize {
-        self.first + PAGE
+        self.owner.first_byte + self.first + PAGE
     }
     pub fn size(&self) -> usize {
         self.len

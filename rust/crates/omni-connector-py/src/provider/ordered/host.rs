@@ -8,7 +8,11 @@ use super::lane::{Lane, Next, RequestData, ResultBytes, Ticket};
 use super::{lock, Group};
 use crate::codec::MAX_FRAME_BYTES;
 #[cfg(feature = "control-zmq")]
-use crate::provider::device::nixl;
+use crate::provider::device::{
+    nixl,
+    ordered::{Device, Dispatch},
+    push,
+};
 use crate::provider::store::sdk::{Client, Config as StoreConfig};
 use omni_connector_runtime::transport::Error;
 use pyo3::buffer::PyBuffer;
@@ -24,15 +28,31 @@ pub(super) enum Config {
     Store(StoreConfig),
     #[cfg(feature = "control-zmq")]
     Nixl(nixl::Config, String),
+    #[cfg(feature = "control-zmq")]
+    Paired(Arc<push::Plan>, bool),
 }
 
 enum Session {
     Store(Client),
     #[cfg(feature = "control-zmq")]
-    Nixl(Arc<nixl::Nixl>),
+    Device(Device),
 }
 
 impl Session {
+    #[cfg(feature = "control-zmq")]
+    fn install(device: Device, lane: &Lane) -> PyResult<Self> {
+        lane.device
+            .set(device.clone())
+            .map_err(|_| PyRuntimeError::new_err("duplicate device host"))?;
+        if lane.sealed() || device.unavailable() {
+            device.stop();
+            return Err(PyRuntimeError::new_err(
+                "device host stopped during startup",
+            ));
+        }
+        Ok(Self::Device(device))
+    }
+
     fn open(py: Python<'_>, config: Config, lane: &Lane) -> PyResult<Self> {
         let _ = lane;
         match config {
@@ -40,14 +60,12 @@ impl Session {
             #[cfg(feature = "control-zmq")]
             Config::Nixl(spec, identity) => {
                 let device = nixl::Nixl::start(py, spec, Some(&identity))?;
-                lane.device
-                    .set(device.clone())
-                    .map_err(|_| PyRuntimeError::new_err("duplicate NIXL host"))?;
-                if lane.sealed() || device.unavailable() {
-                    device.stop();
-                    return Err(PyRuntimeError::new_err("NIXL host stopped during startup"));
-                }
-                Ok(Self::Nixl(device))
+                Self::install(Device::Nixl(device), lane)
+            }
+            #[cfg(feature = "control-zmq")]
+            Config::Paired(plan, sending) => {
+                let owner = plan.open(py)?;
+                Self::install(Device::Paired { owner, sending }, lane)
             }
         }
     }
@@ -56,7 +74,7 @@ impl Session {
         match self {
             Self::Store(client) => client.close(py),
             #[cfg(feature = "control-zmq")]
-            Self::Nixl(client) => {
+            Self::Device(client) => {
                 client.stop();
                 Ok(())
             }
@@ -73,11 +91,11 @@ impl Session {
         // Device writes take their one-shot grant in the SDK driver,
         // immediately before registration and never while waiting for it.
         #[cfg(feature = "control-zmq")]
-        if let (Self::Nixl(client), RequestData::Put(bytes, permit)) = (self, &ticket.data) {
+        if let (Self::Device(client), RequestData::Put(bytes, permit)) = (self, &ticket.data) {
             let owner = Arc::downgrade(lane);
             let first = Arc::clone(ticket);
             let completed = Arc::clone(ticket);
-            let dispatch = nixl::Dispatch {
+            let dispatch = Dispatch {
                 permit: Arc::clone(permit),
                 begin: Box::new(move || owner.upgrade().ok_or(Error::Expired)?.begin(&first)),
                 committed: Box::new(move || completed.complete(Ok(Vec::new()))),
@@ -100,7 +118,7 @@ impl Session {
         match self {
             Self::Store(client) => invoke(py, client, ticket),
             #[cfg(feature = "control-zmq")]
-            Self::Nixl(client) => {
+            Self::Device(client) => {
                 let RequestData::Get(size) = ticket.data else {
                     unreachable!()
                 };
@@ -192,7 +210,7 @@ impl Worker {
             }
             #[cfg(feature = "control-zmq")]
             if self.lane.device.get().is_some_and(|d| d.unavailable()) && !self.lane.sealed() {
-                self.fail(py, "NIXL SDK host stopped");
+                self.fail(py, "registered transfer SDK host stopped");
                 break;
             }
             // CPython stops its main thread before joining non-daemon

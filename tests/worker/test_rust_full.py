@@ -331,11 +331,13 @@ def test_three_stage_native_path_has_no_python_transport_callbacks(atomic, strea
     _exercise_three_stages([_config(i, scope, atomic, streaming) for i in range(3)], streaming)
 
 
-def _exercise_three_stages(configs, streaming):
+def _exercise_three_stages(configs, streaming, *, authorize=None):
     with ExitStack() as stack:
         guard = WorkerTripwires(strict=True)
         stack.callback(guard.close)
         source, talker, audio = [_plane(config, stack) for config in configs]
+        if authorize is not None:
+            authorize(source._endpoint, talker._endpoint, audio._endpoint)
         for downstream in (talker, audio):
             downstream.register_receivers([OmniChunkRecvHandle("r", "s")])
         source.register_request(_request())

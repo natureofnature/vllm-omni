@@ -14,8 +14,9 @@ mod ordered;
 mod payload;
 mod regions;
 
+use super::ordered::Dispatch;
 pub(crate) use config::Config;
-pub(in crate::provider) use ordered::{Dispatch, Frame};
+pub(in crate::provider) use ordered::Frame;
 
 use super::super::{permanent, Get, Put};
 use claims::Peer;

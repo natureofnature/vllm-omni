@@ -124,7 +124,7 @@ pub(super) fn claim(
         Some(if sending { "sender" } else { "receiver" }),
         Some(source),
         Some(target),
-        (name == "MooncakeTransferEngineConnector").then_some("kv_transfer"),
+        (name == "MooncakeTransferEngineConnector").then_some("request_forwarding"),
         0,
         0,
         false,
@@ -352,10 +352,26 @@ impl Identity {
         let mut credentials = has_credentials(extra)?;
         let (shared, local) = match &spec.kind {
             #[cfg(feature = "control-zmq")]
-            Kind::Push(_) => {
-                return Err(PyValueError::new_err(
-                    "paired transfer endpoints require direct routing",
-                ))
+            Kind::Push(cfg) => {
+                let peer = cfg
+                    .receiver
+                    .as_ref()
+                    .ok_or_else(|| PyValueError::new_err("missing ordered receiver"))?;
+                (
+                    digest((
+                        edge,
+                        "ordered-paired-v1",
+                        cfg.protocol.name(),
+                        cfg.protocol.sdk_sha256(),
+                        &cfg.bind.host,
+                        cfg.bind.port,
+                        &peer.host,
+                        peer.port,
+                        cfg.size,
+                        cfg.slots,
+                    )),
+                    digest((edge, cfg.query, cfg.timeout)),
+                )
             }
             #[cfg(feature = "control-zmq")]
             Kind::Nixl(cfg) => (

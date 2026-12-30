@@ -7,11 +7,13 @@
 mod config;
 mod engine;
 mod host;
+mod ordered;
 mod payload;
 mod profile;
 mod receive;
 
 pub(crate) use config::Config;
+pub(in crate::provider) use ordered::{Plan, Projection};
 pub(crate) use payload::OwnedBuffer;
 
 use super::super::Put;
@@ -129,7 +131,7 @@ impl Push {
             ));
         }
         let srv = &self.host.service;
-        let usage = srv.arena.usage();
+        let usage = srv.transfers.usage();
         let stats = srv.transfers.stats();
         if srv.failed.load(Ordering::Acquire) || stats.max_admissible == 0 {
             metrics.set_item("status", "unhealthy")?;
@@ -139,6 +141,7 @@ impl Push {
         metrics.set_item("native_protocol", srv.cfg.protocol.name())?;
         metrics.set_item("sdk_sha256", srv.cfg.protocol.sdk_sha256())?;
         metrics.set_item("pending_requests", stats.published)?;
+        metrics.set_item("awaiting_status", stats.awaiting_status)?;
         metrics.set_item("held_entries", usage.buffers)?;
         metrics.set_item("held_bytes", usage.reserved)?;
         metrics.set_item("payload_bytes", usage.payload)?;

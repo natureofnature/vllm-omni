@@ -148,18 +148,34 @@ pub(in crate::provider) fn project_pair(
     rank: u32,
     replica: u32,
 ) -> PyResult<()> {
-    if !matches!(purpose, "stage_payload" | "kv_transfer") || rank != 0 || replica != 0 {
+    if rank != 0 || replica != 0 {
         return Err(PyValueError::new_err(
-            "paired transfer supports one KV or payload rank per stage",
+            "paired transfer supports one rank per stage",
         ));
     }
+    let purpose = match purpose {
+        "stage_payload" | "kv_transfer" => Purpose::KvTransfer,
+        "request_forwarding" => {
+            if std::env::var("VLLM_OMNI_REPLICA_ID").is_ok_and(|id| id.parse::<u32>() != Ok(0))
+                || extra.contains("atomic_chunk_shm")?
+                || !extra.contains("zmq_port")?
+                || base(extra)? == 0
+            {
+                return Err(PyValueError::new_err(
+                    "ordered transfer needs a fixed base port and one local replica",
+                ));
+            }
+            Purpose::RequestForwarding
+        }
+        _ => return Err(PyValueError::new_err("unsupported paired transfer purpose")),
+    };
     let stage = extra
         .get_item("from_stage")?
         .map(|v| integer(&v))
         .transpose()?
         .ok_or_else(|| PyValueError::new_err("missing paired transfer source stage"))?;
     let port = Route {
-        purpose: Purpose::KvTransfer,
+        purpose,
         rank,
         replica,
         stage,

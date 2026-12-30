@@ -77,7 +77,7 @@ class OmniWorkerMixin:
         )
 
     def authorize_omni_connector_peer(self, receipt: dict[str, Any]) -> bool:
-        """Verify the engine's upstream receipt on the receiving worker."""
+        """Verify an upstream or callback address supplied during startup."""
         plane = getattr(self.model_runner, "_omni_data_plane", None)
         if plane is None or getattr(plane, "backend", None) != "rust_full" or plane._endpoint is None:
             raise RuntimeError("Missing native peer endpoint")
