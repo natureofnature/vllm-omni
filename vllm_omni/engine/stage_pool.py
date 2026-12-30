@@ -993,7 +993,25 @@ class StagePool:
                 raise RuntimeError("cannot change connector backend under an admitted replica group")
             if getattr(request, "_native_replica", None) is not None:
                 raise ValueError("native replica grants are reserved for engine admission")
-        return self._admission_streams(request_id, state)
+        streams = self._admission_streams(request_id, state)
+        if self._replica_group is not None and self._replica_group.duplex:
+            for stream in streams:
+                if not isinstance(stream, WorkerStream):
+                    raise ValueError("missing rust_full duplex authority")
+                token = stream.admission.session
+                if bool(getattr(state, "session_owned", False)) != (token is not None) or (
+                    token is not None and (token.id != getattr(state, "session_id", None) or stream.owner != request_id)
+                ):
+                    raise ValueError("missing or stale rust_full duplex authority")
+                if self.stage_id == 0:
+                    # Reject before binding, committing processor state or
+                    # issuing an abort against an otherwise valid update.
+                    from vllm_omni.worker.rust_replicas import validate_language_request
+
+                    validate_language_request(
+                        self._replica_group.owners[0], request, worker_id=stream.worker_id(0, duplex=True)
+                    )
+        return streams
 
     def _admission_streams(self, request_id: str, state: OrchestratorRequestState) -> tuple[str | WorkerStream, ...]:
         stream = self._worker_streams.get(request_id)
@@ -1018,20 +1036,25 @@ class StagePool:
                 raise ValueError("native replica grants are reserved for engine admission")
             wire.external_req_id = shm_stream.wire
             if getattr(self, "_replica_group", None) is not None:
-                entry = self._replica_group.by_wire.get(shm_stream.wire)
+                worker_key = shm_stream.worker_id(self.stage_id, duplex=self._replica_group.duplex)
+                entry = self._replica_group.lookup(worker_key)
                 if (
                     entry is None
                     or owner is not entry.owner
                     or not self._replica_group.live(self, entry)
-                    or entry.processors[shm_stream.wire] != request.request_id
+                    or entry.processors[worker_key] != request.request_id
                 ):
                     raise ValueError("rust_full requires a live verified replica owner")
                 if isinstance(wire, EngineCoreRequest) and not isinstance(wire, OmniEngineCoreRequest):
                     wire = OmniEngineCoreRequest.from_request(wire)
                 # The scheduler echoes request_id on every output, including
                 # errors. Give the worker the single-use identity throughout.
-                wire.request_id = shm_stream.wire
-                wire._native_replica = owner.stamp(shm_stream.wire)
+                wire.request_id = worker_key
+                wire._native_replica = owner.stamp(worker_key)
+                if owner.resource_ids:
+                    from vllm_omni.worker.rust_replicas import validate_language_request
+
+                    validate_language_request(owner, wire)
             return wire
         if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust":
             # Only OrchestratorRequestState owns these UUIDs. A stream is

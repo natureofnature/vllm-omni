@@ -525,7 +525,10 @@ class MiniCPMO45Stage0DuplexRuntime:
                     _, _, discarded = pending.pop(key)
                     discarded.set()
         for rid in list(self._replay_windows):
-            if duplex_stage0_session_id(rid) == session_id:
+            if (
+                duplex_stage0_session_id(rid, getattr(getattr(self, "stage_model", None), "_omni_replica_owner", None))
+                == session_id
+            ):
                 self._replay_windows.pop(rid, None)
 
     def restore_window_units(self, state: _MiniCPMO45Stage0SessionState) -> None:

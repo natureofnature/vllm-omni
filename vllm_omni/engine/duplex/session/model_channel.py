@@ -50,6 +50,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_same_turn_request_ids,
     duplex_session_id_from_request_id,
     duplex_turn_id_from_request_id,
+    reservation_args,
 )
 from vllm_omni.engine.duplex.plugin import (
     DuplexDataPlaneContext,
@@ -535,7 +536,9 @@ class ModelChannel:
                         concurrent_released,
                     )
                     try:
-                        await self._ctx.stage_port.cleanup(superseded, abort=True)
+                        await self._ctx.stage_port.cleanup(
+                            superseded, abort=True, **reservation_args(self._ctx.session._stage_reservation)
+                        )
                     except Exception:
                         logger.warning(
                             "duplex abort of stale ephemeral request failed session=%s ids=%s",
@@ -564,7 +567,9 @@ class ModelChannel:
                     concurrent_released,
                 )
                 try:
-                    await self._ctx.stage_port.cleanup(stale_ids, abort=True)
+                    await self._ctx.stage_port.cleanup(
+                        stale_ids, abort=True, **reservation_args(self._ctx.session._stage_reservation)
+                    )
                 except Exception:
                     logger.warning(
                         "duplex abort of stale ephemeral request failed session=%s ids=%s",
@@ -813,7 +818,9 @@ class ModelChannel:
                 if perf is not None and perf_chunk is not None:
                     perf.drop_chunk(perf_chunk)
                 try:
-                    await self._ctx.stage_port.cleanup([request_id], abort=True)
+                    await self._ctx.stage_port.cleanup(
+                        [request_id], abort=True, **reservation_args(self._ctx.session._stage_reservation)
+                    )
                 except Exception as cleanup_exc:
                     logger.warning(
                         "duplex append compensation remains pending for session %s: %s",
@@ -852,7 +859,9 @@ class ModelChannel:
             resource = session.request_resources.get((stage_id, request_id))
             if resource is not None and not resource.submitted:
                 try:
-                    await self._ctx.stage_port.cleanup([request_id])
+                    await self._ctx.stage_port.cleanup(
+                        [request_id], **reservation_args(self._ctx.session._stage_reservation)
+                    )
                 except Exception:
                     logger.warning("Rejected duplex input retains its resource for teardown", exc_info=True)
                 else:
@@ -902,7 +911,9 @@ class ModelChannel:
             else:
                 stale_request_ids = []
             if stale_request_ids:
-                await self._ctx.stage_port.cleanup(list(stale_request_ids), abort=True)
+                await self._ctx.stage_port.cleanup(
+                    list(stale_request_ids), abort=True, **reservation_args(self._ctx.session._stage_reservation)
+                )
                 # Keep failed aborts owned for teardown retry. Release only the
                 # captured ids, not resources added while cleanup was awaiting.
                 session.release_resources_for_request_ids(stale_request_ids)
@@ -1251,7 +1262,11 @@ class ModelChannel:
         self._ctx.plugin.data_plane.close_stream(item.request_id)
         # Local bindings can be pruned independently of the stage request.
         # Cleanup is idempotent, including after submission compensation.
-        await self._ctx.stage_port.cleanup([item.request_id], abort=abandon and not item.context.segment_finished)
+        await self._ctx.stage_port.cleanup(
+            [item.request_id],
+            abort=abandon and not item.context.segment_finished,
+            **reservation_args(self._ctx.session._stage_reservation),
+        )
         if (
             session.epoch != item.context.identity.fence.epoch
             or session.state != DuplexSessionState.OPEN
@@ -1442,7 +1457,7 @@ class ModelChannel:
         if session.is_draining_request(request_id):
             # A draining request is still feeding its TTS stages, so nothing it
             # prewarmed is idle. Only sessions with concurrent turn requests drain.
-            await self._ctx.stage_port.cleanup([request_id])
+            await self._ctx.stage_port.cleanup([request_id], **reservation_args(self._ctx.session._stage_reservation))
             return
         release_ids = [request_id]
         if whole_turn:
@@ -1457,7 +1472,7 @@ class ModelChannel:
             if abort_prewarmed:
                 await self._abort_request(release_ids, notify=False)
         finally:
-            await self._ctx.stage_port.cleanup(release_ids)
+            await self._ctx.stage_port.cleanup(release_ids, **reservation_args(self._ctx.session._stage_reservation))
 
     def _terminal_listen_turn_id(
         self,

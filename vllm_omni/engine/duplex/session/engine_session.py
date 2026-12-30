@@ -239,6 +239,7 @@ class DuplexEngineSession:
 
     session_id: str
     config: DuplexSessionConfig
+    _stage_reservation: object | None = field(default=None, repr=False, compare=False, kw_only=True)
     capabilities: DuplexCapabilities = field(default_factory=DuplexCapabilities)
     state: DuplexSessionState = DuplexSessionState.OPEN
     turn_state: DuplexTurnState = DuplexTurnState.IDLE

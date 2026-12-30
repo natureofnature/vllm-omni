@@ -274,7 +274,12 @@ class DuplexReplicaPlacement:
                 for replica in group.replicas.items()
             )
         ]
-        return min(eligible, key=score) if eligible else None
+        if not eligible:
+            return None
+        # An explicit group is a reusable template. Each live reservation
+        # needs a distinct identity, even after reopening the same session.
+        group = min(eligible, key=score)
+        return ReplicaReservation(group.group_id, group.replicas)
 
     def release(self, session_id: str) -> None:
         """Release the whole session, independent of its request/turn lifetime."""
@@ -286,6 +291,10 @@ class DuplexReplicaPlacement:
             self._owners[replica].remove(session_id)
 
     def route(self, session_id: str, stage_id: int) -> int:
+        return self.reservation(session_id).replicas[stage_id]
+
+    def reservation(self, session_id: str) -> ReplicaReservation:
+        """Return the live reservation, never opening one as a side effect."""
         reservation = self._sessions.get(session_id)
         if reservation is None:
             raise DuplexSessionError(
@@ -300,7 +309,17 @@ class DuplexReplicaPlacement:
                 code="replica_unavailable",
                 session_id=session_id,
             )
-        return reservation.replicas[stage_id]
+        return reservation
+
+    def has_reservation(self, session_id: str) -> bool:
+        return session_id in self._sessions
+
+    def current(self, session_id: str, reservation: object) -> bool:
+        # A failed replica still belongs to this cleanup, never a successor.
+        return self._sessions.get(session_id) is reservation and reservation is not None
+
+    def owns(self, session_id: str, reservation: ReplicaReservation) -> bool:
+        return self.current(session_id, reservation) and self._unavailable.isdisjoint(reservation.replicas.items())
 
     def mark_unavailable(self, stage_id: int, replica_id: int) -> set[str]:
         replica = (stage_id, replica_id)

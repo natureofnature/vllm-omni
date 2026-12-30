@@ -16,6 +16,8 @@ pub(crate) struct ReplicaOwner {
     enrollment: String,
     incarnation: String,
     widths: Vec<u32>,
+    #[pyo3(get)]
+    resource_ids: bool,
 }
 
 fn uuid4(value: &str) -> bool {
@@ -31,12 +33,14 @@ fn uuid4(value: &str) -> bool {
 #[pymethods]
 impl ReplicaOwner {
     #[new]
+    #[pyo3(signature=(stage, replica, enrollment, incarnation, widths, *, duplex=false))]
     fn new(
         stage: u32,
         replica: u32,
         enrollment: String,
         incarnation: String,
         widths: Vec<u32>,
+        duplex: bool,
     ) -> PyResult<Self> {
         if widths.contains(&0)
             || widths
@@ -54,11 +58,12 @@ impl ReplicaOwner {
             enrollment,
             incarnation,
             widths,
+            resource_ids: duplex && stage == 0,
         })
     }
 
     #[staticmethod]
-    fn check_layout(graph: &Bound<'_, PyList>, widths: Vec<u32>) -> PyResult<()> {
+    fn check_layout(graph: &Bound<'_, PyList>, widths: Vec<u32>) -> PyResult<bool> {
         let roles = Projection::all(graph)?;
         // The projection has already checked exact hooks, pairing, source
         // indices, session constraints, and both ends of each transport.
@@ -72,16 +77,45 @@ impl ReplicaOwner {
             }
             _ => false,
         };
+        let duplex = matches!((roles.as_slice(),widths.as_slice()), ([_,talker,_],[1,1,2 | 4] | [1,2 | 3,2])
+            if talker.node.session=="duplex" && talker.node.input.as_deref() == Some(MINI45.path));
         if !supported
             || roles
                 .iter()
-                .any(|stage| !stage.node.async_chunk || stage.node.session != "turn")
+                .any(|stage| !stage.node.async_chunk || (!duplex && stage.node.session != "turn"))
         {
             return Err(PyValueError::new_err(
                 "unsupported rust_full replica layout or mode",
             ));
         }
-        Ok(())
+        Ok(duplex)
+    }
+
+    // Local scheduler and model consumers of a resident language request
+    // need the session resource; the connector always keeps the pure UUID.
+    fn resource(&self, py: Python<'_>, worker_id: &str) -> PyResult<Option<Py<PyAny>>> {
+        let invalid = || PyValueError::new_err("invalid native duplex language key");
+        let (wire, suffix) = worker_id.split_once('.').ok_or_else(invalid)?;
+        if !self.resource_ids || !uuid4(wire) {
+            return Err(invalid());
+        }
+        if suffix == "turn" {
+            return Ok(None);
+        }
+        // Reuse the engine's canonical resource grammar (including base64
+        // validation). This path never runs for ordinary worker admissions.
+        let fields = py
+            .import("vllm_omni.engine.duplex.contracts")?
+            .getattr("parse_duplex_resource_request_id")?
+            .call1((suffix,))?;
+        if fields.is_none() || !fields.getattr("session_id")?.is_truthy()? {
+            return Err(invalid());
+        }
+        let epoch = fields.getattr("epoch")?;
+        if epoch.lt(0)? || !suffix.ends_with(&format!(".e.{}.r.stage0", epoch)) {
+            return Err(invalid());
+        }
+        Ok(Some(fields.unbind()))
     }
 
     fn report(&self) -> (u32, u32, &str, &str, Vec<u32>) {
@@ -94,8 +128,10 @@ impl ReplicaOwner {
         )
     }
 
-    fn stamp(&self, wire: String) -> PyResult<(String, u32, u32, &str)> {
-        if !uuid4(&wire) {
+    fn stamp(&self, py: Python<'_>, wire: String) -> PyResult<(String, u32, u32, &str)> {
+        if self.resource_ids {
+            self.resource(py, &wire)?;
+        } else if !uuid4(&wire) {
             return Err(PyValueError::new_err("invalid native worker stream"));
         }
         Ok((wire, self.stage, self.replica, &self.incarnation))
@@ -113,7 +149,13 @@ impl ReplicaOwner {
                         stage == self.stage
                             && replica == self.replica
                             && nonce == self.incarnation
-                            && key == wire
+                            && if self.resource_ids {
+                                key.strip_prefix(wire)
+                                    .is_some_and(|rest| rest.starts_with('.'))
+                                    && self.resource(stamp.py(), &key).is_ok()
+                            } else {
+                                key == wire
+                            }
                     },
                 )
         });

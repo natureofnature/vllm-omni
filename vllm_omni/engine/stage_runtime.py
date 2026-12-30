@@ -178,6 +178,7 @@ class StageRuntime:
     """
 
     sharing: SharingRuntime | None = None
+    _native_duplex_layout: tuple[int, ...] | None = None
     _init_visible_devices_baseline: str | None = None
 
     async def initialize_shared(self, config: WeightSharingConfig) -> None:
@@ -785,6 +786,7 @@ class StageRuntime:
                 stage_plans,
                 tuple(replicas_per_stage),
                 distributed=isinstance(self, DistStageRuntime) or self._external_stage_addresses is not None,
+                duplex_layout=self._native_duplex_layout,
             )
         self._validate_mps_topology(stage_plans)
         self._validate_native_kv_topology(stage_plans)

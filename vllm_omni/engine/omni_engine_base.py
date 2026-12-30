@@ -483,6 +483,8 @@ class OmniEngineBase:
             client_config=self._client_config,
             watermark_config=self._watermark_config,
         )
+        if (duplex_layout := getattr(self, "_native_duplex_layout", None)) is not None:
+            self._runtime._native_duplex_layout = duplex_layout
         if self._weight_sharing_config is None:
             self._runtime.initialize()
             self._assign_stage_runtime_fields()

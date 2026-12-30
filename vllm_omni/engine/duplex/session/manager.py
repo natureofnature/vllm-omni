@@ -22,7 +22,7 @@ import asyncio
 import concurrent.futures
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeGuard
 
 from opentelemetry import trace
@@ -41,6 +41,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageRequestContext,
     duplex_resource_request_belongs_to_session,
     duplex_resource_request_id,
+    reservation_args,
 )
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer, DuplexOutputOverflowError
 from vllm_omni.engine.duplex.events import (
@@ -138,6 +139,7 @@ class _PendingSessionCleanup:
     reason: str
     submitted_request_ids: tuple[str, ...]
     reserved_request_ids: tuple[str, ...]
+    reservation: object | None = field(default=None, compare=False, repr=False)
 
 
 class DuplexSessionManager:
@@ -210,7 +212,7 @@ class DuplexSessionManager:
         #: they keep their admission slot until finalized.
         self._closing: dict[str, _PendingSessionCleanup] = {}
         #: Session ids whose ``open`` passed the capacity check and is still awaiting the plugin.
-        self._admitting: set[str] = set()
+        self._admitting: dict[str, object | None] = {}
         self._queued_opens: dict[str, set[_QueuedOpen]] = {}
         self._waiting_admissions: set[str] = set()
         self._admission_changed = asyncio.Event()
@@ -686,9 +688,13 @@ class DuplexSessionManager:
         effective_fence = fence or session.fence
         resumable = session.capabilities.supports_core_resumable_request
         request_id = self.stage_request_id(effective_fence, stage_id=stage_id, resumable=resumable)
+        reservation = session._stage_reservation
+        if reservation is not None:
+            self.stage_port.check_resource(session.session_id, request_id, reservation)
         session.reserve_stage_request(stage_id, request_id, fence=effective_fence)
         context = DuplexStageRequestContext(
             request_id=request_id,
+            reservation=reservation,
             session_id=session.session_id,
             fence=effective_fence,
             stage_id=stage_id,
@@ -712,7 +718,7 @@ class DuplexSessionManager:
         return int(self.runtime_config.max_sessions) if self._admission_limit is None else self._admission_limit
 
     def _admission_count(self) -> int:
-        return len(set(self.runners) | set(self._closing) | self._admitting)
+        return len(set(self.runners) | set(self._closing) | self._admitting.keys())
 
     def _notify_admission_change(self) -> None:
         if self._waiting_admissions:
@@ -724,8 +730,10 @@ class DuplexSessionManager:
         self._abandoned_opens.add(session_id)
         self._notify_admission_change()
 
-    def _release_session_admission(self, session_id: str) -> None:
-        self.stage_port.release_session(session_id)
+    def _release_session_admission(self, session_id: str, owner: _PendingSessionCleanup) -> None:
+        if self._closing.get(session_id) is not owner:
+            return
+        self.stage_port.release_session(session_id, **reservation_args(owner.reservation))
         self.weight_sync_fence.forget(session_id)
         self._closing.pop(session_id)
         self._notify_admission_change()
@@ -771,6 +779,7 @@ class DuplexSessionManager:
         # a duplicate open must not release the slot the first one is holding.
         holds_admission_slot = False
         holds_replica_reservation = False
+        reservation = None
         try:
             if (
                 session_id in self.runners
@@ -816,12 +825,25 @@ class DuplexSessionManager:
                     )
             # Hold the slot across the plugin await: opens of different
             # sessions run concurrently and must not all pass the check above.
-            self._admitting.add(session_id)
-            holds_admission_slot = True
-            if self.tracer is not None:
-                self.session_traces[session_id] = SessionTrace(self.tracer, session_id, message.trace_headers)
-            self.stage_port.reserve_session(session_id)
+            # Trace rejected opens too, but publish to manager state only
+            # after the placement has checked for active name collisions.
+            opening_trace = (
+                SessionTrace(self.tracer, session_id, message.trace_headers) if self.tracer is not None else None
+            )
+            try:
+                reservation = self.stage_port.reserve_session(session_id)
+            except BaseException as exc:
+                if opening_trace is not None:
+                    if isinstance(exc, asyncio.CancelledError):
+                        opening_trace.end("cancelled")
+                    else:
+                        opening_trace.end("error", self._control_error(exc)[0])
+                raise
             holds_replica_reservation = True
+            self._admitting[session_id] = reservation
+            holds_admission_slot = True
+            if opening_trace is not None:
+                self.session_traces[session_id] = opening_trace
             self.plugin.validate_client_extra_body(config.extra_body)
             check_input_clock_supported(self.plugin, config.extra_body)
             try:
@@ -834,6 +856,7 @@ class DuplexSessionManager:
             created = self._clock()
             session = DuplexEngineSession(
                 session_id=session_id,
+                _stage_reservation=reservation,
                 created_monotonic=created,
                 config=config,
                 capabilities=capabilities,
@@ -879,7 +902,11 @@ class DuplexSessionManager:
             if holds_admission_slot and (session_trace := self.session_traces.pop(session_id, None)) is not None:
                 session_trace.end("cancelled")
             await self._rollback_open(
-                session_id, session=session, runner=runner, release_reservation=holds_replica_reservation
+                session_id,
+                session=session,
+                runner=runner,
+                release_reservation=holds_replica_reservation,
+                reservation=reservation,
             )
             raise
         except Exception as exc:
@@ -893,12 +920,16 @@ class DuplexSessionManager:
             else:
                 logger.exception("open_duplex_session failed: %s", exc)
             await self._rollback_open(
-                session_id, session=session, runner=runner, release_reservation=holds_replica_reservation
+                session_id,
+                session=session,
+                runner=runner,
+                release_reservation=holds_replica_reservation,
+                reservation=reservation,
             )
             await self._put_result(message, operation="open", ok=False, error=exc)
         finally:
             if holds_admission_slot:
-                self._admitting.discard(session_id)
+                self._admitting.pop(session_id, None)
                 if session_id not in self.runners and session_id not in self._closing:
                     self._notify_admission_change()
             if owns_open:
@@ -911,6 +942,7 @@ class DuplexSessionManager:
         session: DuplexEngineSession | None,
         runner: DuplexSessionRunner | None,
         release_reservation: bool = False,
+        reservation: object | None = None,
     ) -> None:
         """Undo whatever an open that will not complete already did.
 
@@ -922,6 +954,10 @@ class DuplexSessionManager:
         itself is cancelled or fails, the reaper retries the cleanup instead
         of the orchestrator keeping the request state forever.
         """
+        if session is not None and session._stage_reservation is not reservation:
+            raise ValueError("mismatched duplex open reservation")
+        if reservation is not None and not self.stage_port.owns_session(session_id, reservation):
+            return
         owned_runner = runner is not None and self.runners.get(session_id) is runner
         if owned_runner:
             self.runners.pop(session_id, None)
@@ -933,15 +969,30 @@ class DuplexSessionManager:
             self._unregister_session_requests(session_id)
             if reserved:
                 key = (session_id, session.lease_generation)
+                closing = None
+                if reservation is not None:
+                    # The reaper owns this exact pin until rollback succeeds.
+                    # Do not reopen the same logical name during cleanup.
+                    closing = _PendingSessionCleanup(
+                        kind="request_cleanup",
+                        session_id=session_id,
+                        lease_generation=session.lease_generation,
+                        reason="open_rollback",
+                        submitted_request_ids=(),
+                        reserved_request_ids=(),
+                        reservation=reservation,
+                    )
+                    self._closing[session_id] = closing
                 pending = _PendingRequestCleanup(
+                    closing=closing,
                     session_id=session_id,
                     lease_generation=session.lease_generation,
                     request_ids=reserved,
                     abort=False,
                 )
                 self._pending_request_cleanups[key] = pending
-        if release_reservation:
-            self.stage_port.release_session(session_id)
+        if release_reservation and (pending is None or pending.closing is None):
+            self.stage_port.release_session(session_id, **reservation_args(reservation))
         if owned_runner and runner is not None:
             try:
                 await runner.shutdown()
@@ -1054,6 +1105,7 @@ class DuplexSessionManager:
             reason=reason,
             submitted_request_ids=submitted,
             reserved_request_ids=reserved,
+            reservation=session._stage_reservation,
         )
         self._closing[session.session_id] = pending
         if self.runners.get(session.session_id) is runner:
@@ -1182,20 +1234,26 @@ class DuplexSessionManager:
         pending: _PendingSessionCleanup,
         session: DuplexEngineSession | None,
     ) -> None:
+        if pending.reservation is not None and self._closing.get(pending.session_id) is not pending:
+            return
         if pending.submitted_request_ids:
-            await self.stage_port.cleanup(list(pending.submitted_request_ids), abort=True)
+            await self.stage_port.cleanup(
+                list(pending.submitted_request_ids), abort=True, **reservation_args(pending.reservation)
+            )
         if pending.reserved_request_ids:
-            await self.stage_port.cleanup(list(pending.reserved_request_ids))
+            if pending.reservation is not None and self._closing.get(pending.session_id) is not pending:
+                return
+            await self.stage_port.cleanup(list(pending.reserved_request_ids), **reservation_args(pending.reservation))
         if session is not None:
             session.release_all_requests()
         if self.runtime_config.replica_policy != "legacy" and self._closing.get(pending.session_id) is not pending:
             return
         self._unregister_session_requests(pending.session_id)
         if self._closing.get(pending.session_id) is pending:
-            await self._release_session_window(pending.session_id)
+            await self._release_session_window(pending.session_id, pending.reservation)
             if self._closing.get(pending.session_id) is not pending:
                 return
-            self._release_session_admission(pending.session_id)
+            self._release_session_admission(pending.session_id, pending)
         self._session_snapshots.pop(pending.session_id, None)
 
     async def resume(self, message: ResumeDuplexSessionMessage) -> None:
@@ -1385,6 +1443,7 @@ class DuplexSessionManager:
             merged = tuple(dict.fromkeys([*(existing.request_ids if existing is not None else ()), *stale]))
             closing = _PendingSessionCleanup(
                 kind="request_cleanup",
+                reservation=session._stage_reservation,
                 session_id=session_id,
                 lease_generation=session.lease_generation,
                 reason="request_cleanup",
@@ -1417,7 +1476,7 @@ class DuplexSessionManager:
         for session_id in set(session_ids):
             closing = self._closing.get(session_id)
             if closing is not None:
-                await self._release_session_window(session_id)
+                await self._release_session_window(session_id, closing.reservation)
                 if self._closing.get(session_id) is not closing:
                     continue
             for key in list(self._pending_request_cleanups):
@@ -1430,13 +1489,13 @@ class DuplexSessionManager:
                 session.close()
                 self._stash_terminal_action_records(session)
             if closing is not None:
-                self._release_session_admission(session_id)
+                self._release_session_admission(session_id, closing)
             self._unregister_session_requests(session_id)
 
-    async def _release_session_window(self, session_id: str) -> None:
+    async def _release_session_window(self, session_id: str, reservation: object | None = None) -> None:
         release = getattr(self.stage_port, "release_session_window", None)
         if release is not None:
-            await release(session_id)
+            await release(session_id, **reservation_args(reservation))
 
     async def _complete_request_cleanup(
         self,
@@ -1462,9 +1521,12 @@ class DuplexSessionManager:
         await asyncio.shield(task)
 
     async def _run_request_cleanup(self, key: tuple[str, int], pending: _PendingRequestCleanup) -> None:
-        await self.stage_port.cleanup(list(pending.request_ids), abort=pending.abort)
+        pin = pending.closing.reservation if pending.closing else None
+        if pin is not None and self._pending_request_cleanups.get(key) is not pending:
+            return
+        await self.stage_port.cleanup(list(pending.request_ids), abort=pending.abort, **reservation_args(pin))
         is_current = self._pending_request_cleanups.get(key) is pending
-        # An open rollback has no closing owner. Its cleanup can finish after
+        # An unpinned open rollback has no closing owner. Its cleanup can finish after
         # the same id is admitted again, even with the same lease generation.
         # Preserve legacy finalization; only placement owners require this fence.
         if self.runtime_config.replica_policy == "legacy" or (
@@ -1480,7 +1542,9 @@ class DuplexSessionManager:
     # ------------------------------------------------------------------ #
 
     async def shutdown(self) -> None:
-        session_ids = set(self.runners) | set(self._closing) | self._admitting
+        pins = dict(self._admitting)
+        pins.update({sid: runner.session._stage_reservation for sid, runner in self.runners.items()})
+        pins.update({sid: pending.reservation for sid, pending in self._closing.items()})
         runners = list(self.runners.values())
         self.runners.clear()
         for runner in runners:
@@ -1496,8 +1560,10 @@ class DuplexSessionManager:
         for session_trace in self.session_traces.values():
             session_trace.end("shutdown")
         self.session_traces.clear()
-        for session_id in session_ids:
-            self.stage_port.release_session(session_id)
+        for session_id, pin in pins.items():
+            # Cancelling a pending open can complete its own rollback.
+            if pin is None or self.stage_port.owns_session(session_id, pin):
+                self.stage_port.release_session(session_id, **reservation_args(pin))
             self.weight_sync_fence.forget(session_id)
         self._session_control_tails.clear()
         self._closing.clear()

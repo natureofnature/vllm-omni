@@ -123,7 +123,7 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
 from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation, duplex_window_replay_enabled
-from vllm_omni.engine.duplex.contracts import parse_duplex_resource_request_id
+from vllm_omni.engine.duplex.contracts import DuplexResourceRequestFields, parse_duplex_resource_request_id
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
@@ -168,10 +168,19 @@ DUPLEX_WINDOW_BLOCK_SIZE = 16
 logger = init_logger(__name__)
 
 
-def duplex_stage0_session_id(request_id: str) -> str | None:
-    """Session id of a duplex Stage-0 resource request (``duplex-s.….r.stage0``), else None."""
+def _stage0_fields(request_id: str, owner: Any) -> DuplexResourceRequestFields | None:
+    if owner is not None:
+        # Only the verified multi-replica language core installs this owner.
+        # Its turn key has no session. Invalid keys raise before any handoff.
+        return owner.resource(request_id)
     fields = parse_duplex_resource_request_id(request_id)
-    return fields.session_id if fields is not None and fields.role == "stage0" else None
+    return fields if fields is not None and fields.role == "stage0" else None
+
+
+def duplex_stage0_session_id(request_id: str, owner: Any = None) -> str | None:
+    """Session id of a duplex Stage-0 resource request (``duplex-s.….r.stage0``), else None."""
+    fields = _stage0_fields(request_id, owner)
+    return fields.session_id if fields is not None else None
 
 
 def duplex_window_geometry(
@@ -1168,6 +1177,29 @@ class MiniCPMO45SchedulerWindowPolicy:
 
     def __init__(self) -> None:
         self.carry: MiniCPMO45CarriedWindows | None = None
+        self._resource_owner: Any = None
+
+    def bind_resource_owner(self, owner: Any) -> None:
+        if not owner.resource_ids or self._resource_owner is not None or self.carry is not None:
+            raise RuntimeError("cannot rebind duplex window identity")
+        self._resource_owner = owner
+
+    def _session_id(self, request_id: str) -> str | None:
+        return duplex_stage0_session_id(request_id, self._resource_owner)
+
+    def _epoch(self, request_id: str) -> int:
+        fields = _stage0_fields(request_id, self._resource_owner)
+        return fields.epoch if fields is not None else -1
+
+    def _ordered(self, request_ids: Iterable[str], *, newest: bool = False) -> list[tuple[str, int, str]]:
+        return sorted(
+            (
+                (f.session_id, f.epoch, rid)
+                for rid in request_ids
+                if (f := _stage0_fields(rid, self._resource_owner)) is not None
+            ),
+            reverse=newest,
+        )
 
     @staticmethod
     def observe_progress(request: Request) -> None:
@@ -1265,18 +1297,18 @@ class MiniCPMO45SchedulerWindowPolicy:
         }
 
     def superseded_by(self, request: Request, live: Mapping[str, Request]) -> list[str]:
-        sid = duplex_stage0_session_id(request.request_id)
+        sid = self._session_id(request.request_id)
         if sid is None or not duplex_window_replay_enabled(getattr(request, "model_intermediate_buffer", None)):
             return []
-        _, epoch, _ = _stage0_order(request.request_id)
+        epoch = self._epoch(request.request_id)
         return [
             rid
             for rid, previous in live.items()
-            if duplex_stage0_session_id(rid) == sid and _stage0_order(rid)[1] < epoch and not previous.is_finished()
+            if self._session_id(rid) == sid and self._epoch(rid) < epoch and not previous.is_finished()
         ]
 
     def prepare_admission(self, request: Request, max_prompt_len: int) -> int | None:
-        sid = duplex_stage0_session_id(request.request_id)
+        sid = self._session_id(request.request_id)
         info = getattr(request, "model_intermediate_buffer", None)
         if sid is None or not duplex_window_replay_enabled(info):
             return None
@@ -1286,7 +1318,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         window = carry.windows.get(sid)
         # Abort may have completed without another scheduler dispatch in between.
         for old_id, pending in reversed(carry.pending.items()):
-            if duplex_stage0_session_id(old_id) == sid:
+            if self._session_id(old_id) == sid:
                 window = pending
                 break
         duplex = info.get("duplex") if isinstance(info, dict) else None
@@ -1297,7 +1329,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             duplex["open_input_start"] = cfg["duplex_first_append_context_tokens"]
         if duplex.get("session_window_owned") is False or not window or "seq" not in window:
             return None
-        if _stage0_order(request.request_id)[1] <= _stage0_order(window["source"])[1]:
+        if self._epoch(request.request_id) <= self._epoch(window["source"]):
             return None
         mode = cfg["duplex_window_config"]["sliding_window_mode"]
         units = list(window["units"])
@@ -1727,7 +1759,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         carry.windows.pop(session_id, None)
         for records in (carry.pending, carry.admitted, carry.snapshot_ids, carry.unstarted):
             for rid in list(records):
-                if duplex_stage0_session_id(rid) == session_id:
+                if self._session_id(rid) == session_id:
                     if isinstance(records, dict):
                         records.pop(rid, None)
                     else:
@@ -1740,7 +1772,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         own units only when it runs that append. Until the append is scheduled,
         an abort must keep the window as it was before the plan.
         """
-        if duplex_stage0_session_id(session.request_id) is None:
+        if self._session_id(session.request_id) is None:
             return
         carry = self.carry
         if carry is None:
@@ -1782,7 +1814,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             live = request is not None and not request.is_finished()
             if (
                 live
-                and duplex_stage0_session_id(request_id) is not None
+                and self._session_id(request_id) is not None
                 and duplex_window_replay_enabled(getattr(request, "model_intermediate_buffer", None))
             ):
                 if not getattr(request, "_minicpmo45_started", False):
@@ -1841,10 +1873,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         pending_keeps: dict[str, WindowOperation] = {}
         # A queued append can overflow and finish before its snapshot is committed.
         carry.snapshot_ids.difference_update(output.finished_req_ids)
-        for request_id in sorted(output.finished_req_ids, key=_stage0_order):
-            session_id = duplex_stage0_session_id(request_id)
-            if session_id is None:
-                continue
+        for session_id, _, request_id in self._ordered(output.finished_req_ids):
             if request_id in carry.unstarted:
                 carry.unstarted.discard(request_id)
                 continue
@@ -1879,11 +1908,7 @@ class MiniCPMO45SchedulerWindowPolicy:
                 ops.append(WindowOperation("drop", session_id))
         # Highest epoch first: if two of a session's requests start in one step, the newer one gets the window.
         new_reqs = getattr(output, "scheduled_new_reqs", ()) or ()
-        new_ids = sorted((req.req_id for req in new_reqs), key=_stage0_order, reverse=True)
-        for request_id in new_ids:
-            session_id = duplex_stage0_session_id(request_id)
-            if session_id is None:
-                continue
+        for session_id, _, request_id in self._ordered((req.req_id for req in new_reqs), newest=True):
             if (started := requests.get(request_id)) is not None:
                 started._minicpmo45_started = True
             if session_id not in windows:
@@ -1909,9 +1934,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             ops.append(WindowOperation("hand", session_id, request_id))
         for target, source in carry.admitted.items():
             if target not in output.finished_req_ids:
-                ops.append(
-                    WindowOperation("restore", duplex_stage0_session_id(target) or "", target, source_request_id=source)
-                )
+                ops.append(WindowOperation("restore", self._session_id(target) or "", target, source_request_id=source))
         carry.admitted.clear()
         for session_id in [
             sid
@@ -1927,14 +1950,6 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         ops.extend(op for sid, op in pending_keeps.items() if sid in windows)
         return ops
-
-
-def _stage0_order(request_id: str) -> tuple[str, int, str]:
-    """Order finished or new Stage-0 requests by session, then by epoch as a number (``e.9`` before ``e.10``)."""
-    fields = parse_duplex_resource_request_id(request_id)
-    if fields is None or fields.role != "stage0":
-        return "", -1, request_id
-    return fields.session_id, fields.epoch, request_id
 
 
 class MiniCPMO45CarriedWindows:

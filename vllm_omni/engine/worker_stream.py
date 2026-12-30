@@ -7,7 +7,12 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
+
+if TYPE_CHECKING:
+    from vllm_omni.engine.duplex.contracts import DuplexStageRequestContext
+    from vllm_omni.engine.duplex.replica_placement import DuplexReplicaPlacement, ReplicaReservation
 
 # The scheduler strips these exact tails to pair external IDs. No arbitrary
 # suffix or client-supplied external ID may become a storage key.
@@ -18,12 +23,23 @@ def native_streams_enabled() -> bool:
     return os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
 
 
+@dataclass(frozen=True, slots=True)
+class _Session:
+    id: str
+    placement: DuplexReplicaPlacement
+    reservation: ReplicaReservation
+
+    def owns(self, stage: int, replica: int) -> bool:
+        return self.reservation.replicas[stage] == replica and self.placement.owns(self.id, self.reservation)
+
+
 @dataclass(slots=True)
 class _Admissions:
     # Retained for exactly this UUID's lifetime. Releasing a stage route
     # never grants the same stream a second admission at that stage.
     closed: bool = False
     bound: set[int] = field(default_factory=set)
+    session: _Session | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +61,25 @@ class WorkerStream:
     @property
     def wire(self) -> str:
         return self.nonce.hex + self.suffix
+
+    @classmethod
+    def for_session(cls, context: DuplexStageRequestContext, placement: DuplexReplicaPlacement) -> WorkerStream:
+        """Called only by the duplex actor for a new, pinned resident resource."""
+        pin = placement.reservation(context.session_id)
+        if pin is not context.reservation:
+            raise ValueError("stale rust_full session reservation")
+        stream = cls(context.request_id)
+        stream.admission.session = _Session(context.session_id, placement, pin)
+        return stream
+
+    def worker_id(self, stage: int, *, duplex: bool) -> str:
+        # Only the resident language scheduler carries KV across epochs.
+        # Public turn IDs never select the session branch, even when callers
+        # choose names that look like a session resource.
+        if duplex and stage == 0:
+            resource = self.owner if self.admission.session is not None else "turn"
+            return f"{self.wire}.{resource}"
+        return self.wire
 
     def companion(self, role: str, companion_id: str) -> WorkerStream:
         suffix = _CFG_SUFFIXES.get(role)

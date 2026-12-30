@@ -116,6 +116,18 @@ class DuplexOmniEngine(AsyncOmniEngine):
         self.plugin.configure_resolved_stages(
             self.stage_configs, local_full_pipeline=not self.single_stage_mode and self._single_stage_id_filter is None
         )
+        from vllm_omni.engine.worker_stream import native_streams_enabled
+
+        if native_streams_enabled():
+            widths = [
+                getattr(getattr(stage, "runtime_config", None), "num_replicas", 1) for stage in self.stage_configs
+            ]
+            if any(n > 1 for n in widths):
+                from vllm_omni.worker.rust_replicas import preflight_duplex
+
+                self._native_duplex_layout = preflight_duplex(
+                    self.duplex_session_config, self.plugin, widths, self._client_config or {}
+                )
         super()._initialize_stages(stage_init_timeout)
 
     # Any: signature of the ``OmniEngineBase._create_orchestrator`` seam it overrides.

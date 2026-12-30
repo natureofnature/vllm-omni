@@ -623,6 +623,10 @@ class RustFullDataPlane:
             # Recheck the final (non-resumable) update as well.
             if type(request) is not OmniNewRequestData or type(request.resumable) is not bool:
                 raise RuntimeError("invalid resumable language request")
+            if self._replica_owner is not None and self._replica_owner.resource_ids:
+                from vllm_omni.worker.rust_replicas import validate_language_request
+
+                validate_language_request(self._replica_owner, request, worker_id=request.req_id)
             info = request.additional_information
             tags = info.entries if isinstance(info, AdditionalInformationPayload) else info
             if info is not None and not isinstance(tags, dict):

@@ -42,6 +42,8 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageSubmissionResult,
     duplex_is_auxiliary_request,
     duplex_is_turn_controller_request,
+    duplex_resource_request_id,
+    parse_duplex_resource_request_id,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
@@ -49,7 +51,7 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
     PartialStageForward,
 )
-from vllm_omni.engine.duplex.replica_placement import DuplexReplicaPlacement
+from vllm_omni.engine.duplex.replica_placement import DuplexReplicaPlacement, ReplicaReservation
 from vllm_omni.engine.duplex.session.engine_session import DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
 from vllm_omni.engine.duplex.session.perf_ledger import with_perf_chunk
@@ -200,6 +202,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             return None
         try:
             replica_id = self.replica_placement.route(req_state.session_id, stage_id)
+            if getattr(self.stage_pools[0], "_replica_group", None) is not None:
+                pin = self.replica_placement.reservation(req_state.session_id)
+                if self.request_states.get(req_state.request_id) is not req_state or not self._matches_reservation(
+                    req_state, pin
+                ):
+                    raise ValueError("stale rust_full session route")
+                self.check_resource(req_state.session_id, req_state.request_id, pin)
         except DuplexSessionError as exc:
             raise StageUnavailableError(str(exc)) from exc
         if not self.stage_pools[stage_id].is_replica_available(replica_id):
@@ -252,11 +261,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         *,
         failed_request_id: str | None = None,
     ) -> None:
+        failed_owner = self.request_states.get(failed_request_id) if failed_request_id is not None else None
         await self._retire_replica(
             stage_id,
             replica_id,
             f"Stage-{stage_id} replica-{replica_id} is unavailable: {error}",
         )
+        if failed_request_id is not None and self.request_states.get(failed_request_id) is not failed_owner:
+            failed_request_id = None
         await super()._handle_dead_replica(stage_id, replica_id, error, failed_request_id=failed_request_id)
 
     async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
@@ -598,7 +610,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 self.session_manager.defer_request_cleanups(closing_session_ids)
             raise
         for request_id in cleanup_ids:
-            self.session_manager.unregister_request(request_id)
+            # A concurrent waiter may finish after this logical ID has
+            # already been registered again by a new session.
+            if request_id not in self.request_states:
+                self.session_manager.unregister_request(request_id)
         return outputs
 
     # ------------------------------------------------------------------ #
@@ -613,9 +628,63 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if self.replica_placement is not None:
             self.replica_placement.check_session_availability(session_id)
 
-    def reserve_session(self, session_id: str) -> None:
+    @staticmethod
+    def _resource_session(name: str) -> str | None:
+        fields = parse_duplex_resource_request_id(name)
+        return fields.session_id if fields is not None and fields.role == "stage0" else None
+
+    def _reserved_worker_name(self, name: str) -> bool:
+        # The placement outlives each epoch, including the gaps left by
+        # cancellation and the interval spent preparing or closing a session.
+        if self.replica_placement is None or getattr(self.stage_pools[0], "_replica_group", None) is None:
+            return False
+        session = self._resource_session(name)
+        return session is not None and self.replica_placement.has_reservation(session)
+
+    def _check_available_name(self, name: str) -> None:
+        owner = self._native_worker_owners.get(name, name)
+        if (
+            owner in self.request_states
+            or name in self._preparing_worker_frames
+            or self._cfg_tracker.is_companion(name)
+        ):
+            raise ValueError("rust_full duplex resource name is already active")
+
+    def check_resource(self, session_id: str, request_id: str, reservation: object) -> None:
+        if not isinstance(reservation, ReplicaReservation) or not self.owns_session(session_id, reservation):
+            raise ValueError("stale rust_full session reservation")
+        for stage, slot in reservation.replicas.items():
+            pool = self.stage_pools[stage]
+            group = getattr(pool, "_replica_group", None)
+            if group is None or not group.duplex:
+                raise ValueError("missing rust_full session replica group")
+            group.check_client(pool, slot)
+        state = self.request_states.get(request_id)
+        if state is None or not self._matches_reservation(state, reservation):
+            self._check_available_name(request_id)
+
+    @staticmethod
+    def _matches_reservation(state: OrchestratorRequestState, reservation: object) -> bool:
+        stream = state.shm_stream_ids[0] if state.shm_stream_ids else None
+        return (
+            isinstance(stream, WorkerStream)
+            and stream.admission.session is not None
+            and stream.admission.session.reservation is reservation
+        )
+
+    def owns_session(self, session_id: str, reservation: object) -> bool:
+        return self.replica_placement is not None and self.replica_placement.current(session_id, reservation)
+
+    def reserve_session(self, session_id: str) -> object | None:
         if self.replica_placement is None:
-            return
+            return None
+        group = getattr(self.stage_pools[0], "_replica_group", None)
+        if group is not None:
+            # Check the reverse collision too. An earlier ordinary request
+            # may already occupy any future epoch, including a pending ADD.
+            for names in (self.request_states, self._preparing_worker_frames, self._native_worker_owners):
+                if any(self._resource_session(name) == session_id for name in names):
+                    raise ValueError("rust_full duplex resource name is already active")
         try:
             reservation = self.replica_placement.reserve(session_id)
         except DuplexSessionError as exc:
@@ -638,8 +707,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         except BaseException:
             self.replica_placement.release(session_id)
             raise
+        if group is not None:
+            return reservation
+        return None
 
-    async def release_session_window(self, session_id: str) -> None:
+    async def release_session_window(self, session_id: str, *, reservation: object | None = None) -> None:
+        if getattr(self.stage_pools[0], "_replica_group", None) is not None and not self.owns_session(
+            session_id, reservation
+        ):
+            raise ValueError("stale rust_full session window release")
         # Session expiry and runtime failure can bypass graceful runner.close.
         # Sidecars outlive data-plane epochs, never the session admission.
         # An exception leaves ownership with the manager's cleanup retry.
@@ -675,8 +751,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if owners.get(session_id) is owner:
             owners.pop(session_id)
 
-    def release_session(self, session_id: str) -> None:
+    def release_session(self, session_id: str, *, reservation: object | None = None) -> None:
         if self.replica_placement is not None:
+            if getattr(self.stage_pools[0], "_replica_group", None) is not None:
+                if not self.owns_session(session_id, reservation):
+                    raise ValueError("stale rust_full session release")
             self.replica_placement.release(session_id)
             self._update_placement_metrics()
 
@@ -744,17 +823,67 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             }
         )
 
+    def _check_resident(
+        self, context: DuplexStageRequestContext, state: OrchestratorRequestState | None, *, submitting: bool = False
+    ) -> None:
+        if getattr(self.stage_pools[0], "_replica_group", None) is None:
+            return
+        runner = self.session_manager.runners.get(context.session_id)
+        if (
+            runner is None
+            or runner.run.closing
+            or self.replica_placement is None
+            or context.stage_id != 0
+            or context.session_id != context.fence.session_id
+            or context.request_id != duplex_resource_request_id(context.fence, "stage0")
+            or (0, context.request_id) not in runner.session.request_resources
+        ):
+            raise ValueError("missing live rust_full duplex stage 0 resource")
+        if (
+            context.reservation is None
+            or context.reservation is not runner.session._stage_reservation
+            or not self.owns_session(context.session_id, context.reservation)
+        ):
+            raise ValueError("stale rust_full duplex reservation")
+        self.check_resource(context.session_id, context.request_id, context.reservation)
+        slot = self.replica_placement.route(context.session_id, 0)
+        if state is None:
+            if submitting:
+                raise ValueError("missing rust_full duplex request")
+            return
+        stream = state.shm_stream_ids[0] if state.shm_stream_ids else None
+        if (
+            not isinstance(state, DuplexOrchestratorRequestState)
+            or (submitting and state.fence != context.fence)
+            or not isinstance(stream, WorkerStream)
+            or stream.admission.closed
+            or stream.admission.session is None
+            or stream.admission.session.id != context.session_id
+            or not stream.admission.session.owns(0, slot)
+        ):
+            raise ValueError("stale rust_full duplex request")
+
     def ensure_request(self, context: DuplexStageRequestContext) -> None:
+        self._check_resident(context, self.request_states.get(context.request_id))
         if self.replica_placement is not None:
             replica_id = self.replica_placement.route(context.session_id, context.stage_id)
             if not self.stage_pools[context.stage_id].is_replica_available(replica_id):
                 raise StageUnavailableError(f"stage {context.stage_id}: pinned duplex replica is unavailable")
         request_state = self.request_states.get(context.request_id)
         if request_state is None:
+            streams: tuple[WorkerStream, ...] = ()
+            if native_streams_enabled():
+                group = getattr(self.stage_pools[0], "_replica_group", None)
+                if group is None:
+                    streams = admit_samples(context.request_id)
+                elif self.replica_placement is not None and group.duplex:
+                    streams = (WorkerStream.for_session(context, self.replica_placement),)
+                else:
+                    raise ValueError("rust_full duplex replicas require verified session placement")
             session_trace = self.session_manager.session_traces.get(context.session_id)
             request_state = DuplexOrchestratorRequestState(
                 request_id=context.request_id,
-                shm_stream_ids=admit_samples(context.request_id) if native_streams_enabled() else (),
+                shm_stream_ids=streams,
                 prompt=None,
                 sampling_params_list=list(context.sampling_params),
                 final_stage_id=context.final_stage_id,
@@ -859,6 +988,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             request_state = self.request_states.get(context.request_id)
             if not isinstance(request_state, DuplexOrchestratorRequestState):
                 raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
+            self._check_resident(context, request_state, submitting=True)
             pinned_replica_id = self._session_route(context.stage_id, request_state)
             pool = self.stage_pools[context.stage_id]
             model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
@@ -953,6 +1083,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 )
                 if self.request_states.get(context.request_id) is not request_state:
                     raise RuntimeError("duplex request cancelled during input preprocessing")
+            self._check_resident(context, self.request_states.get(context.request_id), submitting=True)
             request.external_req_id = request.request_id
             mm_features = getattr(request, "mm_features", None)
             if mm_features is not None:
@@ -966,6 +1097,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 pool,
                 already_submitted=submission.already_submitted,
                 after_submit=False,
+            )
+            client_at_submit = (
+                pool.clients[pinned_replica_id]
+                if context.reservation is not None and pinned_replica_id is not None
+                else None
             )
             try:
                 if submission.already_submitted:
@@ -981,9 +1117,19 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         **route_kwargs,
                     )
             except EngineDeadError as exc:
-                if pinned_replica_id is not None:
+                # Death applies to the physical client, even if its original
+                # session has closed. Never evict a replacement in that slot.
+                if pinned_replica_id is not None and (
+                    context.reservation is None
+                    or (
+                        client_at_submit is not None
+                        and pinned_replica_id < len(pool.clients)
+                        and pool.clients[pinned_replica_id] is client_at_submit
+                    )
+                ):
                     await self._handle_dead_replica(context.stage_id, pinned_replica_id, exc)
                 raise
+            self._check_resident(context, self.request_states.get(context.request_id), submitting=True)
             stamp_downstream_stage_submit(
                 request_state,
                 context.stage_id,
@@ -1014,6 +1160,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 raise RuntimeError(
                     f"async-chunk prewarm failed for duplex request {context.request_id}; the request was aborted"
                 )
+        self._check_resident(context, self.request_states.get(context.request_id), submitting=True)
         request_state.stage_fences[context.stage_id] = context.fence
         now = _time.time()
         request_state.request_timestamp = now
@@ -1293,9 +1440,29 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if request_id:
             await self._cleanup_request_ids([request_id], abort=abort)
 
-    async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None:
-        # Data-plane epoch resets / barge-ins must never tear down control-plane sidecars.
-        data_plane_ids = [rid for rid in request_ids if not duplex_is_turn_controller_request(rid)]
+    def _session_request_ids(self, request_ids: list[str], reservation: object | None) -> list[str]:
+        # Data-plane epoch resets must never tear down control-plane sidecars.
+        names = [rid for rid in request_ids if not duplex_is_turn_controller_request(rid)]
+        if getattr(self.stage_pools[0], "_replica_group", None) is None:
+            return names
+        if reservation is None:
+            raise ValueError("missing rust_full session reservation")
+        active = []
+        for name in names:
+            state = self.request_states.get(name)
+            if state is None:
+                continue
+            if (
+                not isinstance(state, DuplexOrchestratorRequestState)
+                or not self.owns_session(state.session_id, reservation)
+                or not self._matches_reservation(state, reservation)
+            ):
+                raise ValueError("stale rust_full session cleanup")
+            active.append(name)
+        return active
+
+    async def cleanup(self, request_ids: list[str], *, abort: bool = False, reservation: object | None = None) -> None:
+        data_plane_ids = self._session_request_ids(request_ids, reservation)
         if data_plane_ids:
             await self._cleanup_request_ids(data_plane_ids, abort=abort)
 
@@ -1342,10 +1509,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if failure is not None:
             raise failure
 
-    async def abort_requests(self, request_ids: list[str]) -> None:
-        data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]
+    async def abort_requests(self, request_ids: list[str], *, reservation: object | None = None) -> None:
+        data_plane_ids = self._session_request_ids(list(dict.fromkeys(request_ids)), reservation)
         if data_plane_ids:
-            await self._abort_request_ids(data_plane_ids)
+            if reservation is not None:
+                await self._cleanup_request_ids(data_plane_ids, abort=True)
+            else:
+                await self._abort_request_ids(data_plane_ids)
 
 
 __all__ = ["DuplexOrchestrator", "DuplexOrchestratorRequestState"]

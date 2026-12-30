@@ -91,7 +91,7 @@ class _Client(FakeStageClient):
         return [None]
 
 
-def _core(peer, monkeypatch):
+def _core(peer, monkeypatch, *, window=None, model_instance=None):
     from vllm_omni.engine import stage_engine_core_proc as module
 
     worker = peer.worker
@@ -101,7 +101,9 @@ def _core(peer, monkeypatch):
     model.registry = SimpleNamespace(resolve_model_cls=lambda *_: (SimpleNamespace(), None))
     executor = UniProcExecutor.__new__(UniProcExecutor)
     executor.vllm_config = config
-    runner = SimpleNamespace(_omni_data_plane=worker)
+    runner = SimpleNamespace(
+        _omni_data_plane=worker, model=SimpleNamespace() if model_instance is None else model_instance
+    )
     executor.driver_worker = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
 
     def runner_init(self):
@@ -110,7 +112,7 @@ def _core(peer, monkeypatch):
         config.lora_config = config.watermark_config = None
         config.aux_output_config = SimpleNamespace(object_key_prefix=None)
         self.model_executor = executor
-        self.scheduler = SimpleNamespace(enqueue_omni_connector_output=lambda _: None)
+        self.scheduler = SimpleNamespace(enqueue_omni_connector_output=lambda _: None, _window_policy=window)
         self.input_queue = self.output_queue = None
 
     monkeypatch.setattr(EngineCoreProc, "__init__", runner_init)
@@ -120,10 +122,10 @@ def _core(peer, monkeypatch):
     return engine
 
 
-def _open(stack, key=ACE[0], file=ACE[1]):
+def _open(stack, key=ACE[0], file=ACE[1], *, duplex_layout=None):
     stages, plans, widths = _plans(key, file)
     originals = [p.stage_vllm_config for p in plans]
-    prepare_replicas(plans, widths)
+    prepare_replicas(plans, widths, duplex_layout=duplex_layout)
     clients = []
     for plan, base in zip(plans, originals, strict=True):
         assert REPLICAS not in base.model_config.stage_connector_config
@@ -567,6 +569,6 @@ async def test_each_sample_has_a_distinct_wire_on_the_same_replica(native):
 )
 def test_unsupported_sessions_rejected_before_worker_launch(native, key, file):
     _, plans, widths = _plans(key, file)
-    with pytest.raises(ValueError, match="stage 0 requires turn mode"):
+    with pytest.raises(ValueError, match="duplex replica placement|TP=PP=DP=1|unsupported rust_full replica layout"):
         prepare_replicas(plans, widths)
     assert all(REPLICAS not in p.stage_vllm_config.model_config.stage_connector_config for p in plans)

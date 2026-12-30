@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 
 import regex as re
 
@@ -74,6 +74,8 @@ class DuplexStageRequestContext:
     final_stage_id: int
     config_generation: int
     sampling_params: tuple[object, ...]
+    # Local identity only. It never enters the append payload or wire.
+    reservation: object | None = field(default=None, compare=False, repr=False, kw_only=True)
     session_config: Mapping[str, object] = field(default_factory=dict)
     runtime_config: Mapping[str, object] = field(default_factory=dict)
 
@@ -137,19 +139,34 @@ class DuplexOutputContext:
         object.__setattr__(self, "perf_chunks", frozenset(self.perf_chunks))
 
 
+class _ReservationArgs(TypedDict, total=False):
+    reservation: object
+
+
+def reservation_args(reservation: object | None) -> _ReservationArgs:
+    """Keep legacy ports' call signatures when no local reservation was issued."""
+    return {} if reservation is None else {"reservation": reservation}
+
+
 class DuplexStagePort(ABC):
     """Narrow stage-management surface the session runner/manager use (implemented by DuplexOrchestrator)."""
 
     def check_session_availability(self, session_id: str) -> None:
         """Check for a live replica group without reserving a slot. Legacy ports do nothing."""
 
-    def reserve_session(self, session_id: str) -> None:
+    def owns_session(self, session_id: str, reservation: object) -> bool:
+        return False
+
+    def check_resource(self, session_id: str, request_id: str, reservation: object) -> None:
+        """Check a pinned name before recording a request for later cleanup."""
+
+    def reserve_session(self, session_id: str) -> object | None:
         """Atomically reserve capacity, leaving none on error; legacy ports do nothing."""
 
-    async def release_session_window(self, session_id: str) -> None:
+    async def release_session_window(self, session_id: str, *, reservation: object | None = None) -> None:
         """Release a session's retained model context after its requests have been retired."""
 
-    def release_session(self, session_id: str) -> None:
+    def release_session(self, session_id: str, *, reservation: object | None = None) -> None:
         """Idempotently release a session's replica reservation after cleanup."""
 
     def reject_session(self, reason: str) -> None:
@@ -169,10 +186,12 @@ class DuplexStagePort(ABC):
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult: ...
 
     @abstractmethod
-    async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None: ...
+    async def cleanup(
+        self, request_ids: list[str], *, abort: bool = False, reservation: object | None = None
+    ) -> None: ...
 
     @abstractmethod
-    async def abort_requests(self, request_ids: list[str]) -> None: ...
+    async def abort_requests(self, request_ids: list[str], *, reservation: object | None = None) -> None: ...
 
     def turn_controller_stage_id(self) -> int | None:
         """Stage id of the decoupled control-plane sidecar (``duplex_plane_role='turn_controller'``), or None."""

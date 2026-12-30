@@ -1442,7 +1442,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     finished_sessions.add(session_key)
                     if isinstance(sessions, dict):
                         sessions.pop(session_key, None)
-                if forget_handed is not None and (stage0_session := duplex_stage0_session_id(request_id)) is not None:
+                if (
+                    forget_handed is not None
+                    and (
+                        stage0_session := duplex_stage0_session_id(
+                            request_id, getattr(self, "_omni_replica_owner", None)
+                        )
+                    )
+                    is not None
+                ):
                     forget_handed(stage0_session, request_id)
         producer = getattr(self, "_action_capture_producer", None)
         if producer is not None and finished_sessions:

@@ -226,6 +226,15 @@ class StageEngineCoreProc(EngineCoreProc):
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
             plane = getattr(getattr(worker, "model_runner", None), "_omni_data_plane", None)
             self._replica_owner = getattr(plane, "_replica_owner", None)
+            if getattr(self._replica_owner, "resource_ids", False) is True:
+                policy = getattr(self.scheduler, "_window_policy", None)
+                if policy is not None:
+                    policy.bind_resource_owner(self._replica_owner)
+                elif getattr(self.vllm_config.model_config, "scheduler_window_policy", None):
+                    raise RuntimeError("missing native duplex scheduler window policy")
+                if model is None:
+                    raise RuntimeError("missing native duplex language model")
+                model._omni_replica_owner = self._replica_owner
             input_ready = getattr(model, "input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready
@@ -317,8 +326,12 @@ class StageEngineCoreProc(EngineCoreProc):
         stamp = getattr(request, "_native_replica", None)
         if owner is not None:
             owner.check(request.external_req_id, stamp)
-            if request.request_id != request.external_req_id:
+            if stamp is None or request.request_id != stamp[0]:
                 raise ValueError("misrouted native replica worker ID")
+            if owner.resource_ids:
+                from vllm_omni.worker.rust_replicas import validate_language_request
+
+                validate_language_request(owner, request)
         elif stamp is not None:
             raise ValueError("native replica grant reached an unverified worker")
         # Sender contacts go to receiver handles, not scheduled model

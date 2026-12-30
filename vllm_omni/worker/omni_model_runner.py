@@ -1505,11 +1505,18 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         Apply cached request updates from the scheduler to the runner's
         intermediate buffer. Connector payloads arrive via the data plane.
         """
+        cached = scheduler_output.scheduled_cached_reqs
+        addl_info = getattr(cached, "additional_information", None)
+        if addl_info:
+            owner = getattr(getattr(self, "_omni_data_plane", None), "_replica_owner", None)
+            if getattr(owner, "resource_ids", False) is True:
+                from vllm_omni.worker.rust_replicas import validate_language_metadata
+
+                for info in addl_info.values():
+                    validate_language_metadata(info)
         super().update_requests(scheduler_output)
 
         apply_update = getattr(self.model, "apply_text_input_update", None)
-        cached = scheduler_output.scheduled_cached_reqs
-        addl_info = getattr(cached, "additional_information", None)
         if not addl_info:
             return
         for req_id, info in addl_info.items():

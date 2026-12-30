@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
@@ -25,7 +25,7 @@ def _projection(model: Any) -> Any:
     return spec.get(REPLICAS) if isinstance(spec, dict) else None
 
 
-def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> None:
+def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> bool:
     from vllm_omni.engine.stage_init_utils import _stage_declares_cfg_pairs
 
     model = config.model_config
@@ -55,9 +55,7 @@ def _validate(native: Any, config: Any, stage: int, widths: tuple[int, ...]) -> 
     graph = worker_graph(model)
     if not isinstance(graph, list):
         raise ValueError("missing rust_full replica topology")
-    if not 0 <= stage < len(graph) or graph[stage].get("session") != "turn":
-        raise ValueError(f"rust_full replica stage {stage} requires turn mode")
-    native.ReplicaOwner.check_layout(graph, widths)
+    return native.ReplicaOwner.check_layout(graph, widths)
 
 
 def _project(config: Any, **fields: Any) -> Any:
@@ -72,7 +70,41 @@ def _project(config: Any, **fields: Any) -> Any:
     return result
 
 
-def prepare_replicas(plans: Sequence[Any], widths: tuple[int, ...], *, distributed: bool = False) -> None:
+def preflight_duplex(config: Any, plugin: Any, widths: Sequence[int], client: Mapping[str, Any]) -> tuple[int, ...]:
+    """Check explicit sticky placement against the resolved launch before workers start."""
+    from vllm_omni.engine.duplex.replica_placement import DuplexReplicaPlacement
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+    from vllm_omni.model_executor.models.realtime_venus.duplex import RealtimeVenusDuplexPlugin
+    from vllm_omni.model_executor.models.sage_interaction.duplex.plugin import SageInteractionDuplexPlugin
+
+    if type(plugin) not in (MiniCPMO45DuplexPlugin, RealtimeVenusDuplexPlugin, SageInteractionDuplexPlugin):
+        raise ValueError("unsupported rust_full duplex replica plugin")
+    if (
+        plugin.supports_auxiliary_requests
+        or not plugin.deployment_capabilities(max_sessions=config.max_sessions).supports_core_resumable_request
+    ):
+        raise ValueError("rust_full duplex replicas require a single resumable resource without auxiliary requests")
+    if config.replica_policy != "least_sessions":
+        raise ValueError(
+            "rust_full duplex replicas require explicit replica_policy=least_sessions and max_sessions_per_replica"
+        )
+    DuplexReplicaPlacement(
+        stage_replica_counts=widths,
+        max_sessions_per_replica=config.max_sessions_per_replica,
+        replica_groups=config.replica_groups,
+        frontend_count=int(client.get("client_count", 1)),
+        frontend_index=int(client.get("client_index", 0)),
+    )
+    return tuple(widths)
+
+
+def prepare_replicas(
+    plans: Sequence[Any],
+    widths: tuple[int, ...],
+    *,
+    distributed: bool = False,
+    duplex_layout: tuple[int, ...] | None = None,
+) -> None:
     """Project launch-only identities before starting any local engines."""
     if all(n == 1 for n in widths):
         return
@@ -88,14 +120,17 @@ def prepare_replicas(plans: Sequence[Any], widths: tuple[int, ...], *, distribut
             raise ValueError("incomplete rust_full replica stage")
         if getattr(plan.metadata, "prompt_expand_func", None) is not None:
             raise ValueError(f"rust_full replica stage {stage} cannot expand CFG requests")
-        _validate(native, plan.stage_vllm_config, stage, widths)
+        duplex = _validate(native, plan.stage_vllm_config, stage, widths)
+        if (widths if duplex else None) != duplex_layout:
+            raise ValueError("missing or mismatched rust_full duplex replica placement")
         for slot, replica in enumerate(plan.replicas):
             if replica.replica_id != slot or replica.num_replicas != widths[stage] or replica.launch_mode != "local":
                 raise ValueError("invalid rust_full replica launch identity")
             executor = getattr(replica, "executor_class", None)
             if not isinstance(executor, type) or not issubclass(executor, UniProcExecutor):
                 raise ValueError(f"rust_full replica stage {stage} requires an in-process UniProcExecutor")
-            _validate(native, replica.stage_vllm_config, stage, widths)
+            if _validate(native, replica.stage_vllm_config, stage, widths) != duplex:
+                raise ValueError("inconsistent rust_full replica session mode")
     for stage, plan in enumerate(plans):
         expected = tuple(uuid4().hex for _ in range(widths[stage]))
         plan.stage_vllm_config = _project(plan.stage_vllm_config, widths=widths, expected=expected)
@@ -103,6 +138,48 @@ def prepare_replicas(plans: Sequence[Any], widths: tuple[int, ...], *, distribut
             replica.stage_vllm_config = _project(
                 replica.stage_vllm_config, widths=widths, replica=i, enrollment=expected[i]
             )
+
+
+def _duplex_key(key: Any) -> bool:
+    # Serialized and flat payloads are unflattened at the first dot. A
+    # cached update can also use a (section, qualifier) pair directly.
+    if isinstance(key, tuple) and len(key) == 2:
+        return key[0] == "duplex"
+    return isinstance(key, str) and key.partition(".")[0] == "duplex"
+
+
+def validate_language_metadata(info: Any) -> None:
+    """Only the admitted append envelope may populate the root duplex section."""
+    if info is None:
+        return
+    from vllm_omni.engine import AdditionalInformationPayload
+
+    tags = info.entries if isinstance(info, AdditionalInformationPayload) else info
+    if not isinstance(tags, dict) or any(_duplex_key(key) for key in tags):
+        raise ValueError("additional information cannot supply reserved duplex state")
+
+
+def validate_language_request(owner: Any, request: Any, *, worker_id: str | None = None) -> None:
+    """Verify the resident append before prefetch or model session lookup."""
+    key = worker_id if worker_id is not None else request.request_id
+    fields = owner.resource(key)
+    validate_language_metadata(getattr(request, "additional_information", None))
+    buffer = getattr(request, "model_intermediate_buffer", None)
+    if isinstance(buffer, dict) and any(_duplex_key(k) for k in buffer if k != "duplex"):
+        raise ValueError("model input cannot shadow reserved duplex state")
+    duplex = buffer.get("duplex") if isinstance(buffer, dict) else None
+    if fields is None:
+        if isinstance(buffer, dict) and "duplex" in buffer:
+            raise ValueError("ordinary turn cannot carry a duplex append")
+    elif (
+        not isinstance(buffer, dict)
+        or not isinstance(duplex, dict)
+        or buffer.get("request_id", key.partition(".")[2]) != key.partition(".")[2]
+        or duplex.get("session_id") != fields.session_id
+        or type(duplex.get("epoch")) is not int
+        or duplex["epoch"] != fields.epoch
+    ):
+        raise ValueError("native duplex append does not match its admitted resource")
 
 
 def check_launch(model: Any, stage: int | None, replica: int) -> None:
@@ -125,7 +202,7 @@ def worker_owner(native: Any, config: Any, model: Any) -> Any:
         raise ValueError("invalid rust_full replica projection")
     widths = tuple(slot["widths"])
     stage, index = model.stage_id, slot["replica"]
-    _validate(native, config, stage, widths)
+    duplex = _validate(native, config, stage, widths)
     if (
         type(index) is not int
         or not 0 <= stage < len(widths)
@@ -133,7 +210,7 @@ def worker_owner(native: Any, config: Any, model: Any) -> Any:
         or slot != _projection(config.model_config)
     ):
         raise ValueError("invalid rust_full replica slot")
-    return native.ReplicaOwner(stage, index, slot["enrollment"], uuid4().hex, widths)
+    return native.ReplicaOwner(stage, index, slot["enrollment"], uuid4().hex, widths, duplex=duplex)
 
 
 def expected_replicas(native: Any, pools: Sequence[Any], local_stages: Sequence[Any]) -> list[ReplicaGroup] | None:
@@ -150,7 +227,7 @@ def expected_replicas(native: Any, pools: Sequence[Any], local_stages: Sequence[
     groups = []
     for stage, pool in enumerate(pools):
         width, slot = widths[stage], slots[stage]
-        _validate(native, pool.stage_vllm_config, stage, widths)
+        duplex = _validate(native, pool.stage_vllm_config, stage, widths)
         if (
             not isinstance(slot, dict)
             or set(slot) != {"widths", "expected"}
@@ -163,7 +240,7 @@ def expected_replicas(native: Any, pools: Sequence[Any], local_stages: Sequence[
             or getattr(pool, "is_distributed", False)
         ):
             raise ValueError(f"incomplete or invalid rust_full replica table at stage {stage}")
-        groups.append(ReplicaGroup(stage, tuple(slot["expected"]), tuple(pool.clients)))
+        groups.append(ReplicaGroup(stage, tuple(slot["expected"]), tuple(pool.clients), duplex))
     return groups
 
 
@@ -226,8 +303,9 @@ class Admission:
 class ReplicaGroup:
     """Verified peer incarnations and the WorkerStream objects admitted to each."""
 
-    def __init__(self, stage: int, expected: tuple[str, ...], clients: tuple[Any, ...]):
+    def __init__(self, stage: int, expected: tuple[str, ...], clients: tuple[Any, ...], duplex: bool):
         self.stage = stage
+        self.duplex = duplex
         self.expected = expected
         self.clients = clients
         self.owners: list[Any] = []
@@ -257,7 +335,7 @@ class ReplicaGroup:
             or report["tp_size"] != 1
         ):
             raise RuntimeError(f"invalid rust_full replica report at stage {self.stage} slot {index}")
-        self.owners.append(native.ReplicaOwner(*evidence))
+        self.owners.append(native.ReplicaOwner(*evidence, duplex=self.duplex))
         seen.update(evidence[2:4])
 
     def check_membership(self, pool: Any) -> None:
@@ -271,7 +349,7 @@ class ReplicaGroup:
         ):
             raise RuntimeError(f"rust_full stage {self.stage} membership changed during verification")
 
-    def _check_client(self, pool: Any, replica: int) -> None:
+    def check_client(self, pool: Any, replica: int) -> None:
         if (
             type(replica) is not int
             or not 0 <= replica < len(self.clients)
@@ -290,6 +368,10 @@ class ReplicaGroup:
             or not streams
             or len(wires) != len(streams)
             or any(s.suffix for s in streams)
+            or (
+                any(s.admission.session is not None for s in streams)
+                and (not self.duplex or len(streams) != 1 or streams[0].sample != 0 or streams[0].owner != request)
+            )
             or not self.by_wire.keys().isdisjoint(wires)
             or any(s.admission.closed or self.stage in s.admission.bound for s in streams)
         ):
@@ -297,8 +379,12 @@ class ReplicaGroup:
 
     def bind(self, pool: Any, request: str, streams: tuple[Any, ...], replica: int, requests: Sequence[Any]) -> None:
         self.preflight(request, streams)
-        self._check_client(pool, replica)
-        processors = {s.wire: r.request_id for s, r in zip(streams, requests, strict=True)}
+        self.check_client(pool, replica)
+        if (session := streams[0].admission.session) is not None and not session.owns(self.stage, replica):
+            raise ValueError("missing or stale rust_full session reservation")
+        processors = {
+            s.worker_id(self.stage, duplex=self.duplex): r.request_id for s, r in zip(streams, requests, strict=True)
+        }
         if len(set(processors.values())) != len(streams):
             raise ValueError("duplicate replica processor ID")
         entry = Admission(request, self.owners[replica], streams, processors)
@@ -310,8 +396,8 @@ class ReplicaGroup:
     def retire(self, request: str) -> None:
         entry = self.active.pop(request, None)
         if entry is not None:
-            for wire in entry.processors:
-                del self.by_wire[wire]
+            for stream in entry.streams:
+                del self.by_wire[stream.wire]
 
     def matches(self, request: str, streams: tuple[Any, ...]) -> bool:
         current = self.active.get(request)
@@ -325,10 +411,14 @@ class ReplicaGroup:
         if request not in self.active or (streams is not None and not self.matches(request, streams)):
             raise ValueError("missing or stale rust_full replica admission")
         entry = self.active[request]
-        self._check_client(pool, entry.owner.replica)
+        self.check_client(pool, entry.owner.replica)
         if (
             entry.closing
             or any(s.admission.closed for s in entry.streams)
+            or (
+                (session := entry.streams[0].admission.session) is not None
+                and not session.owns(self.stage, entry.owner.replica)
+            )
             or pool.get_bound_replica_id(request) != entry.owner.replica
         ):
             raise ValueError("retired or misrouted rust_full replica admission")
@@ -340,14 +430,20 @@ class ReplicaGroup:
             self.active.get(entry.request) is entry
             and not entry.closing
             and not any(s.admission.closed for s in entry.streams)
+            and ((session := entry.streams[0].admission.session) is None or session.owns(self.stage, replica))
             and replica < len(pool.clients)
             and pool.clients[replica] is self.clients[replica]
             and pool.get_bound_replica_id(entry.request) == replica
             and pool.is_replica_available(replica)
         )
 
-    def root(self, pool: Any, wire: str) -> str | None:
+    def lookup(self, worker_id: str) -> Admission | None:
+        wire = worker_id.partition(".")[0] if self.duplex and self.stage == 0 else worker_id
         entry = self.by_wire.get(wire)
+        return entry if entry is not None and worker_id in entry.processors else None
+
+    def root(self, pool: Any, wire: str) -> str | None:
+        entry = self.lookup(wire)
         return entry.request if entry is not None and self.live(pool, entry) else None
 
     def accept(self, pool: Any, replica: int, raw: Any) -> ReplicaPoll:
@@ -420,7 +516,7 @@ class ReplicaPoll:
             raw.finished_requests = {self.processor_ids[wire] for wire in finished if wire in self.processor_ids}
 
     def _resolve(self, wire: str) -> str | None:
-        entry = self.group.by_wire.get(wire)
+        entry = self.group.lookup(wire)
         if entry is None or not self.group.live(self.pool, entry):
             self.group.dropped_outputs += 1
             return None

@@ -78,6 +78,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStagePort,
+    reservation_args,
 )
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
@@ -3718,7 +3719,7 @@ class DuplexSessionRunner:
 
     async def _abort_request_background(self, request_ids: list[str], *, notify: bool) -> None:
         try:
-            await self.stage_port.abort_requests(request_ids)
+            await self.stage_port.abort_requests(request_ids, **reservation_args(self.session._stage_reservation))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

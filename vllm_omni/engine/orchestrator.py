@@ -1041,6 +1041,10 @@ class OrchestratorBase:
                 unused.difference_update(pending.request_artifact_dirs or ())
         cleanup_request_artifact_dirs(unused)
 
+    def _reserved_worker_name(self, name: str) -> bool:
+        """A resident resource may reserve future generations before their first ADD."""
+        return False
+
     async def _native_id_conflict(
         self,
         request_id: str,
@@ -1055,6 +1059,7 @@ class OrchestratorBase:
             if (
                 owner not in self.request_states
                 and name not in self._preparing_worker_frames
+                and not self._reserved_worker_name(name)
                 and not self._cfg_tracker.is_companion(name)
                 and not (
                     before_enqueue
@@ -1085,6 +1090,8 @@ class OrchestratorBase:
         # companions. A rejected ADD can already have queued follow-ups.
         if not native_streams_enabled():
             return False
+        if self._reserved_worker_name(request_id):
+            return True
         owner = self._cfg_tracker.get_parent_id(request_id) or self._native_worker_owners.get(request_id)
         if owner is None or owner == request_id or owner not in self.request_states:
             return self._pending_native_child(request_id)

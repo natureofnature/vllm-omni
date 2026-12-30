@@ -24,6 +24,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageSubmission,
     duplex_is_auxiliary_request,
     duplex_resource_request_id,
+    reservation_args,
 )
 from vllm_omni.engine.duplex.plugin import DuplexAuxiliaryRequest, duplex_text_history
 from vllm_omni.engine.duplex.session import helpers
@@ -464,7 +465,9 @@ class SessionMemoryRuntime:
                     if (request.stage_id, request_id) in session.request_resources:
                         cleanup = asyncio.create_task(
                             asyncio.wait_for(
-                                self._ctx.stage_port.cleanup([request_id], abort=True),
+                                self._ctx.stage_port.cleanup(
+                                    [request_id], abort=True, **reservation_args(self._ctx.session._stage_reservation)
+                                ),
                                 timeout=min(request.timeout_s, _CLEANUP_TIMEOUT_S),
                             )
                         )
