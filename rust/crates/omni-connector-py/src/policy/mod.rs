@@ -29,6 +29,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bridge::aura::judge::register(module)?;
     minicpm::register(module)?;
     module.add_class::<registry::StageRoute>()?;
+    module.add_class::<registry::replica::ReplicaOwner>()?;
     module.add_class::<RequestEdge>()?;
     module.add_class::<diffusion::inputs::glm::images::GlmImagePriors>()?;
     module.add_class::<Compiled>()?;

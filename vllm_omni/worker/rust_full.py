@@ -60,6 +60,7 @@ def _extension() -> Any:
         "Endpoint",
         "Producer",
         "StageRoute",
+        "ReplicaOwner",
         "StagePolicy",
         "InputPolicy",
         "PrewarmPolicy",
@@ -358,6 +359,9 @@ class RustFullDataPlane:
         self._snapshot_abi = native.SNAPSHOT_API_VERSION
         self._policy_abi = native.POLICY_API_VERSION
         self._provider_abi = native.RUNTIME_PROVIDER_API_VERSION
+        from vllm_omni.worker.rust_replicas import worker_owner
+
+        self._replica_owner = worker_owner(native, vllm_config, model_config)
         self._route = _stage_route(native, model_config)
         self._rank, self._width = sender_rank(vllm_config.parallel_config, self._route)
         self.tp_sender = self._width > 1
@@ -522,6 +526,7 @@ class RustFullDataPlane:
             "runtime": runtime,
             "owners": owners,
             "rank": self._rank,
+            "replica": self._replica_owner.report() if self._replica_owner is not None else None,
             "tp_size": self._width,
             "pumps": sum(thread.is_alive() for thread in self._threads),
             "worker_source": self._endpoint.worker_source()
@@ -887,10 +892,12 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
     inputs = []
     requires_multimodal_data = []
     engine_hooks = native.engine_edge_counts()
+    from vllm_omni.worker.rust_replicas import expected_replicas
+
     graph = verified_nodes(pools, local_stages=local_stages)
+    groups = expected_replicas(native, pools, local_stages)
+    identities: set[str] = set()
     for pool in pools:
-        if len(pool.live_replica_ids()) != 1:
-            raise ValueError("rust_full requires a dedicated local worker per stage")
         client = pool.stage_client
         processor = client.custom_process_input_func
         if processor is not None and type(processor) is not NativeInputProcessor:
@@ -948,31 +955,42 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
                     raise RuntimeError(f"rust_full scope, mode or streaming mismatch at stage {stage}")
             runtime_expected = (stage, _BACKEND, *signature[:2])
         descriptions.append(providers)
-        reports = await pool.collective_rpc(replica_id=replicas[0], method="get_omni_connector_coverage", timeout=30.0)
-        if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
-            raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
-        report = reports[0]
-        check_provider_report(providers, report, stage)
-        live_providers.append(report["providers"])
-        runtime = report.get("runtime")
-        producer, endpoint = report.get("producer"), report.get("endpoint")
-        probe = report.get("tripwires")
-        if (
-            not isinstance(runtime, (tuple, list))
-            or tuple(runtime) != runtime_expected
-            or report.get("extension_sha256") != digest
-            or report.get("snapshot_abi") != 1
-            or report.get("async_chunk") is not bool(model.async_chunk)
-            or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
-            or report.get("sink_bound") is not True
-            or report.get("owners") != route.owners()
-            or not same_topology(report.get("topology"), route.topology())
-            or report.get("policy_abi") != 1
-            or not _valid_transport(report, route.needs_transport)
-            or report.get("execution") != _execution(route, producer, endpoint)
-            or not _valid_probe(probe)
-        ):
-            raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
+        for replica in replicas:
+            reports = await pool.collective_rpc(replica_id=replica, method="get_omni_connector_coverage", timeout=30.0)
+            if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
+                raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
+            report = reports[0]
+            check_provider_report(providers, report, stage)
+            if groups is not None:
+                groups[stage].add(native, replica, report, identities, tuple(len(group.clients) for group in groups))
+            elif report.get("replica") is not None:
+                raise RuntimeError(f"Unexpected replica coverage at stage {stage}")
+            if replica == replicas[0]:
+                live_providers.append(report["providers"])
+            runtime = report.get("runtime")
+            producer, endpoint = report.get("producer"), report.get("endpoint")
+            probe = report.get("tripwires")
+            if (
+                not isinstance(runtime, (tuple, list))
+                or tuple(runtime) != runtime_expected
+                or report.get("extension_sha256") != digest
+                or report.get("snapshot_abi") != 1
+                or report.get("async_chunk") is not bool(model.async_chunk)
+                or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
+                or report.get("sink_bound") is not True
+                or report.get("owners") != route.owners()
+                or not same_topology(report.get("topology"), route.topology())
+                or report.get("policy_abi") != 1
+                or not _valid_transport(report, route.needs_transport)
+                or report.get("execution") != _execution(route, producer, endpoint)
+                or not _valid_probe(probe)
+            ):
+                raise RuntimeError(f"Invalid rust_full runtime, ABI or owner report at stage {stage}")
     check_peer_links(descriptions)
     await authorize_ordered_peers(pools, live_providers)
+    if groups is not None:
+        for pool, group in zip(pools, groups, strict=True):
+            group.check_membership(pool)
+        for pool, group in zip(pools, groups, strict=True):
+            pool._replica_group = group
     logger.info("Verified %d rust_full stages extension=%s", len(pools), digest)

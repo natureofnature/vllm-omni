@@ -18,6 +18,14 @@ def native_streams_enabled() -> bool:
     return os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
 
 
+@dataclass(slots=True)
+class _Admissions:
+    # Retained for exactly this UUID's lifetime. Releasing a stage route
+    # never grants the same stream a second admission at that stage.
+    closed: bool = False
+    bound: set[int] = field(default_factory=set)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkerStream:
     """One worker admission, retained across updates and shared along its edges."""
@@ -26,6 +34,7 @@ class WorkerStream:
     nonce: UUID = field(default_factory=uuid4)
     sample: int = 0
     suffix: str = ""
+    admission: _Admissions = field(default_factory=_Admissions, init=False, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.owner or not isinstance(self.nonce, UUID) or self.nonce.version != 4 or self.sample < 0:

@@ -14,6 +14,7 @@ from typing import Any
 from .config import ConnectorSpec, OmniTransferConfig
 
 TOPOLOGY = "_rust_full_topology"
+REPLICAS = "_rust_full_replicas"
 
 
 def _get(value: Any, name: str, default: Any = None) -> Any:
@@ -21,10 +22,10 @@ def _get(value: Any, name: str, default: Any = None) -> Any:
 
 
 def _untrusted(spec: Any) -> None:
-    if isinstance(spec, Mapping) and TOPOLOGY in spec:
+    if isinstance(spec, Mapping) and (TOPOLOGY in spec or REPLICAS in spec):
         raise ValueError("rust_full topology is reserved for the resolved stage graph")
     extra = _get(spec, "extra")
-    if isinstance(extra, Mapping) and TOPOLOGY in extra:
+    if isinstance(extra, Mapping) and (TOPOLOGY in extra or REPLICAS in extra):
         raise ValueError("rust_full topology cannot come from connector options")
 
 

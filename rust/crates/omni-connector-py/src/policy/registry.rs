@@ -6,6 +6,7 @@
 //! before admission. Each worker also validates its local role independently.
 
 mod graph;
+pub(super) mod replica;
 mod request;
 use super::*;
 use graph::Projection;

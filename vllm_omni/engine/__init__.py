@@ -101,6 +101,9 @@ class OmniEngineCoreRequest(EngineCoreRequest):
     # Typed per-request opt-in; lifted from SamplingParams.extra_args by the
     # ingress builder so the wire contract stays explicit.
     return_hidden_states: bool = False
+    # Private StagePool → engine admission. Ingress copies and model inputs
+    # deliberately do not inherit a transport grant.
+    _native_replica: tuple[str, int, int, str] | None = None
 
     @classmethod
     def from_request(

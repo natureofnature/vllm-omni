@@ -1115,3 +1115,27 @@ def test_shutdown_discards_queued_rows_only_after_pending_owner_settles(native):
         assert not tx.pumps_alive()
         assert all(key == "b" for key, _ in packets)
         rx.abort_requests({"a", "b"})
+
+
+def test_held_eof_blocks_a_different_request_on_the_same_external_stream(native):
+    with ExitStack() as stack:
+        source, talker, packets, held = _blocked_cohort(native, stack)
+        source.request_terminal({"a"})
+        _until(lambda: source._endpoint.counters()["submitted"] == 3)
+        with pytest.raises(RuntimeError, match="wire stream already belongs"):
+            _admit(source, talker, "other", "a")
+        assert source._producer.reserve_outputs(["other"]) == 0
+        held.close()
+        source.drain_outputs()
+        _until(lambda: ("a", [12, 7, 8, 9, 10]) in packets)
+        talker.abort_requests({"a"})
+        source._endpoint.release("a")
+        # The original claim and sender retirement have both completed.
+        # There must be no policy prefix left under the old stream key.
+        _admit(source, talker, "other", "a")
+        source.publish_output(_output_tokens(source, {"other": [44]}))
+        source.drain_outputs()
+        _until(lambda: ("other", [12, 44]) in packets)
+        assert not source.get_omni_connector_output().permanent_send_failures
+        source.abort_requests({"other", "b"})
+        talker.abort_requests({"other", "b"})

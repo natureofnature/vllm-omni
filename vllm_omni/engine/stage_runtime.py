@@ -773,6 +773,14 @@ class StageRuntime:
             replicas_per_stage,
             replica_devices_map,
         )
+        if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full" and any(n > 1 for n in replicas_per_stage):
+            from vllm_omni.worker.rust_replicas import prepare_replicas
+
+            prepare_replicas(
+                stage_plans,
+                tuple(replicas_per_stage),
+                distributed=isinstance(self, DistStageRuntime) or self._external_stage_addresses is not None,
+            )
         self._validate_mps_topology(stage_plans)
         self._validate_native_kv_topology(stage_plans)
         return stage_plans

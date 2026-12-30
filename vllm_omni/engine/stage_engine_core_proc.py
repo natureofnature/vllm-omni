@@ -218,10 +218,13 @@ class StageEngineCoreProc(EngineCoreProc):
         model_cls, _ = config.registry.resolve_model_cls(config.architectures, config)
         self._input_stream_factory = getattr(model_cls, "create_input_stream", None)
         self._early_input_prefetch = None
+        self._replica_owner = None
         if isinstance(self.model_executor, UniProcExecutor):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            plane = getattr(getattr(worker, "model_runner", None), "_omni_data_plane", None)
+            self._replica_owner = getattr(plane, "_replica_owner", None)
             input_ready = getattr(model, "input_ready", None)
             if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
                 self.scheduler.input_ready = input_ready
@@ -309,6 +312,14 @@ class StageEngineCoreProc(EngineCoreProc):
 
     def preprocess_add_request(self, request: OmniEngineCoreRequest) -> tuple[Any, int]:
         """Preserve omni payloads when vLLM builds its scheduler request."""
+        owner = getattr(self, "_replica_owner", None)
+        stamp = getattr(request, "_native_replica", None)
+        if owner is not None:
+            owner.check(request.external_req_id, stamp)
+            if request.request_id != request.external_req_id:
+                raise ValueError("misrouted native replica worker ID")
+        elif stamp is not None:
+            raise ValueError("native replica grant reached an unverified worker")
         scheduler_request, current_wave = super().preprocess_add_request(request)
         scheduler_request.additional_information = request.additional_information
         scheduler_request.external_req_id = getattr(request, "external_req_id", request.request_id)
@@ -428,6 +439,10 @@ class StageEngineCoreProc(EngineCoreProc):
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
             connector = getattr(model_config, "stage_connector_config", None) or {}
+            if os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+                from vllm_omni.worker.rust_replicas import check_launch
+
+                check_launch(model_config, omni_stage_id, omni_replica_id)
             connector_extra = connector.get("extra", {})
             if (
                 int(omni_replica_id) == 0

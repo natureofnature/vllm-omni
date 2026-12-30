@@ -593,6 +593,7 @@ class OrchestratorBase:
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self.request_states: dict[str, OrchestratorRequestState] = {}
         self._native_worker_owners: dict[str, str] = {}
+        self._replica_retirements: Any = None
         self._preparing_worker_frames: dict[str, object] = {}
         self._worker_frame_lock = asyncio.Lock()
         self._init_metrics_state(
@@ -1131,7 +1132,12 @@ class OrchestratorBase:
             for output_msg in abort_outputs:
                 await self.output_async_queue.put(output_msg)
 
-    async def _abort_request_ids(self, request_ids: list[str]) -> list[OutputMessage]:
+    async def _abort_request_ids(
+        self,
+        request_ids: list[str],
+        *,
+        owners: dict[str, Any] | None = None,
+    ) -> list[OutputMessage]:
         """Forward abort requests to all stage pools.
 
         Collects final-stage AR abort outputs (partial tokens) while request
@@ -1142,12 +1148,14 @@ class OrchestratorBase:
             return []
         abort_outputs: list[OutputMessage] = []
         for pool in self.stage_pools:
+            if owners is not None:
+                request_ids = [k for k in request_ids if self.request_states.get(k) is owners[k]]
             stage_outputs = await pool.abort_requests(request_ids) or []
             if bool(getattr(pool, "final_output", False)) and getattr(pool, "stage_type", None) != "diffusion":
                 final_output_type = getattr(pool.stage_client, "final_output_type", None) or "text"
                 for orch_req_id, request_output in stage_outputs:
                     req_state = self.request_states.get(orch_req_id)
-                    if req_state is None:
+                    if req_state is None or (owners is not None and req_state is not owners.get(orch_req_id)):
                         continue
                     final_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
                     if pool.stage_id not in final_stage_ids:
@@ -1171,7 +1179,10 @@ class OrchestratorBase:
                             stage_submit_ts=req_state.stage_submit_ts.get(pool.stage_id),
                         )
                     )
-            pool.release_bindings(request_ids)
+            # Replica routes are retired together after every owner has
+            # acknowledged abort. A failed RPC leaves a retryable admission.
+            if owners is None:
+                pool.release_bindings(request_ids)
         last_index_by_req: dict[str, int] = {}
         for index, output_msg in enumerate(abort_outputs):
             last_index_by_req[output_msg.request_id] = index
@@ -1344,6 +1355,10 @@ class OrchestratorBase:
     ) -> None:
         """Attribute one ready-queue residence sample to each request in a batch."""
         request_ids = {str(request_id) for request_id in (raw_terminal_request_ids or ())}
+        if request_ids:
+            pool = self.stage_pools[stage_id]
+            if (group := getattr(pool, "_replica_group", None)) is not None:
+                request_ids = {key for wire in request_ids if (key := group.root(pool, wire)) is not None}
         for output in outputs:
             request_id = getattr(output, "request_id", None)
             if request_id is None:
@@ -1387,14 +1402,27 @@ class OrchestratorBase:
         ``_finish_raw_terminal_requests`` once routing is done.
         """
         pool = self.stage_pools[stage_id]
-        await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs)
-        await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
+        poll = None
+        if getattr(pool, "_replica_group", None) is not None:
+            # Dequeue is the first safe point for both loops. A batch may
+            # have waited in ready_q while a logical ID changed owners.
+            poll = pool.accept_replica_poll(replica_id, raw_outputs)
+            await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs, poll=poll)
+            poll.retain(raw_outputs)
+            await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs, poll=poll)
+        else:
+            await self._route_upstream_first_audio(stage_id, replica_id, raw_outputs)
+            await self._handle_kv_ready_raw_outputs(stage_id, raw_outputs)
         reported_session_errors: set[str] = set()
 
         for eco in raw_outputs.outputs:
+            if poll is not None and not poll.live(eco.request_id):
+                continue
             mm_cache_miss_hashes = getattr(eco, "mm_cache_miss_hashes", None)
             if mm_cache_miss_hashes and stage_id != 0:
                 await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, mm_cache_miss_hashes)
+                if poll is not None and not poll.live(eco.request_id):
+                    continue
             # Emit kv_wait_s before _handle_kv_ready_raw_outputs'
             # async_chunk early-return so it lands in all modes.
             kv_params = getattr(eco, "kv_transfer_params", None)
@@ -1411,7 +1439,10 @@ class OrchestratorBase:
             req_state = self.request_states.get(request_id) if request_id is not None else None
             if req_state is None and getattr(eco, "finish_reason", None) == FinishReason.ERROR:
                 # A failed sample of an n > 1 request fails the request, through the error branch below.
-                parent_id = pool.parallel_sample_parent_id(request_id) if request_id is not None else None
+                if poll is not None:
+                    parent_id = poll.admissions[request_id].request
+                else:
+                    parent_id = pool.parallel_sample_parent_id(request_id) if request_id is not None else None
                 req_state = self.request_states.get(parent_id) if parent_id is not None else None
                 if req_state is not None and (getattr(eco, "is_segment_finished", False) or req_state.session_owned):
                     req_state = None
@@ -1499,13 +1530,19 @@ class OrchestratorBase:
                 eco, "action_capture_expected", False
             ):
                 await self._route_capture_step(stage_id, eco, req_state, segment_finished)
+                if poll is not None and not poll.live(eco.request_id):
+                    continue
 
             if await self._apply_raw_terminal_stage_finish(
                 stage_id,
                 eco,
                 req_state,
             ):
-                raw_terminal_request_ids.add(req_state.request_id)
+                raw_terminal_request_ids.add(
+                    poll.terminal(req_state.request_id) if poll is not None else req_state.request_id
+                )
+            if poll is not None and not poll.live(eco.request_id):
+                continue
 
             if (
                 await self._report_duplex_session_request_error(
@@ -1527,6 +1564,7 @@ class OrchestratorBase:
             replica_id,
             raw_outputs,
             iteration_stats=iteration_stats,
+            **({"poll": poll} if poll is not None else {}),
         )
         if reported_session_errors:
             # Duplex already enqueued the client error. Drop a processor
@@ -1557,7 +1595,9 @@ class OrchestratorBase:
 
         return processed
 
-    async def _route_upstream_first_audio(self, stage_id: int, replica_id: int, raw_outputs: Any) -> None:
+    async def _route_upstream_first_audio(
+        self, stage_id: int, replica_id: int, raw_outputs: Any, *, poll: Any = None
+    ) -> None:
         """Order explicitly marked first audio ahead of a codec that skipped it.
 
         The sender and codec run independently. Keep overtaking codec outputs,
@@ -1567,6 +1607,8 @@ class OrchestratorBase:
         kept = []
         final_output = self.stage_pools[stage_id].final_output
         for eco in raw_outputs.outputs:
+            if poll is not None and not poll.live(eco.request_id):
+                continue
             mm = getattr(eco, "multimodal_output", None)
             is_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_KEY, False))
             requires_first = isinstance(mm, dict) and bool(mm.pop(FIRST_AUDIO_REQUIRED_KEY, False))
@@ -1586,7 +1628,7 @@ class OrchestratorBase:
                 if not isinstance(audio, torch.Tensor) or audio.numel() == 0:
                     await self._handle_stage_error(stage_id, eco, error="Invalid or empty first-audio payload")
                     continue
-                req_state.pending_upstream_first_audio = (stage_id, eco)
+                req_state.pending_upstream_first_audio = (stage_id, poll.hold(eco) if poll is not None else eco)
                 await self._flush_upstream_first_audio(req_state)
                 continue
             if (
@@ -1596,7 +1638,9 @@ class OrchestratorBase:
                 and (requires_first or req_state.pending_first_audio_outputs)
                 and getattr(eco, "finish_reason", None) != FinishReason.ERROR
             ):
-                req_state.pending_first_audio_outputs.append((stage_id, replica_id, eco))
+                req_state.pending_first_audio_outputs.append(
+                    (stage_id, replica_id, poll.hold(eco) if poll is not None else eco)
+                )
                 continue
             kept.append(eco)
         raw_outputs.outputs = kept
@@ -1633,7 +1677,10 @@ class OrchestratorBase:
             # A promised first frame must either enter the codec accumulator
             # or fail its request; leaving it pending would stall completion.
             logger.exception("First-audio output processing failed for %s", req_state.request_id)
-            await self._handle_stage_error(codec_stage, first_output, error=str(error))
+            if self.request_states.get(req_state.request_id) is req_state:
+                await self._handle_stage_error(
+                    codec_stage, first_output, error=str(error), request_id=req_state.request_id
+                )
             return
         if self.request_states.get(req_state.request_id) is not req_state:
             return
@@ -2156,7 +2203,10 @@ class OrchestratorBase:
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
+        poll = getattr(outputs, "replica_poll", None)
         for output in outputs:
+            if poll is not None and not poll.live(output.request_id):
+                continue
             req_state = self.request_states.get(output.request_id)
             if req_state is None:
                 logger.warning(
@@ -2177,6 +2227,8 @@ class OrchestratorBase:
                 stage_metrics = self._attach_finished_stage_metrics(stage_id, replica_id, output, req_state)
 
             await self._route_output(stage_id, replica_id, output, req_state, stage_metrics)
+            if poll is not None and not poll.live(output.request_id):
+                continue
             self._note_routed_stage_output(stage_id, output, req_state)
 
     def _attach_finished_stage_metrics(
@@ -2229,6 +2281,7 @@ class OrchestratorBase:
         ``request_id`` overrides ``output.request_id``, e.g. the request of a failed n > 1 sample.
         """
         request_id = request_id or output.request_id
+        owner = self.request_states.get(request_id)
         if self._cfg_tracker.is_companion(request_id):
             parent_id = self._cfg_tracker.get_parent_id(request_id) or request_id
         else:
@@ -2252,6 +2305,8 @@ class OrchestratorBase:
                 mm_cache_miss_hashes=getattr(output, "mm_cache_miss_hashes", None),
             )
         )
+        if self.request_states.get(request_id) is not owner:
+            return
         await self._cleanup_request_ids(
             [parent_id, *self._cfg_tracker.cleanup_parent(parent_id)],
             abort=True,
@@ -2336,9 +2391,14 @@ class OrchestratorBase:
             error,
         )
         pool.evict_replica(replica_id)
+        # A request ID can be admitted again while reporting a sibling or
+        # waiting for an upstream abort. Keep the exact owners of this loss.
+        victims = dict(self.request_states)
         self._remove_stage_replica_metrics(stage_id, replica_id)
         await self._invalidate_dit_load(stage_id, replica_id)
-        if failed_request_id is not None:
+        if failed_request_id is not None and self.request_states.get(failed_request_id) is victims.get(
+            failed_request_id
+        ):
             # A rejected submission can retain its binding when abort also
             # fails. Evict before cleanup so it cannot abort the dead engine
             # again. Fail the attributed request first (the parent for CFG),
@@ -2346,8 +2406,8 @@ class OrchestratorBase:
             await self._fail_request_dead_stage(failed_request_id, stage_id)
         stage_has_live = bool(pool.live_replica_ids())
         failed_ids: list[str] = []
-        for req_id, req_state in list(self.request_states.items()):
-            if stage_id not in req_state.stage_submit_ts:
+        for req_id, req_state in victims.items():
+            if self.request_states.get(req_id) is not req_state or stage_id not in req_state.stage_submit_ts:
                 continue
             bound = pool.get_bound_replica_id(req_id)
             if bound == replica_id or not stage_has_live:
@@ -2366,6 +2426,8 @@ class OrchestratorBase:
         # stages (abort skips dead/evicted bindings), matching the
         # distributed-membership eviction path.
         for req_id in failed_ids:
+            if self.request_states.get(req_id) is not victims[req_id]:
+                continue
             await self._cleanup_request_ids(
                 [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
                 abort=True,
@@ -2393,6 +2455,7 @@ class OrchestratorBase:
             req_id,
             stage_id,
         )
+        victim = self.request_states.get(req_id)
         await self.output_async_queue.put(
             ErrorMessage(
                 error=f"Stage-{stage_id} has no live replica",
@@ -2401,6 +2464,8 @@ class OrchestratorBase:
                 stage_id=stage_id,
             )
         )
+        if self.request_states.get(req_id) is not victim:
+            return
         await self._cleanup_request_ids(
             [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
             abort=True,
@@ -2424,6 +2489,7 @@ class OrchestratorBase:
         client-error ErrorMessage (default `fatal=False`) so the engine keeps
         serving, then releases the request's state across every stage pool.
         """
+        victim = self.request_states.get(req_id)
         await self.output_async_queue.put(
             ErrorMessage(
                 error=error,
@@ -2433,6 +2499,8 @@ class OrchestratorBase:
                 stage_id=stage_id,
             )
         )
+        if self.request_states.get(req_id) is not victim:
+            return
         await self._cleanup_request_ids(
             [req_id, *self._cfg_tracker.cleanup_parent(req_id)],
             abort=True,
@@ -2474,9 +2542,26 @@ class OrchestratorBase:
         submitted under its parent's attribution) and is used to locate the
         replica that died.
         """
+        owner = None
+        if getattr(self, "stage_pools", ()) and getattr(self.stage_pools[0], "_replica_group", None) is not None:
+            owner = self.request_states.get(req_id)
+
+        def retired() -> bool:
+            return owner is not None and (
+                self.request_states.get(req_id) is not owner
+                or any(isinstance(s, WorkerStream) and s.admission.closed for s in owner.shm_stream_ids)
+            )
+
         try:
-            await dispatch()
-            return True
+            try:
+                await dispatch()
+            except Exception:
+                # Both late successes (owner check) and late exceptions
+                # belong to the old admission. Do not fail its successor.
+                if retired():
+                    return False
+                raise
+            return not retired()
         except NativeKVHandoffError as e:
             await self._fail_request_client_error(
                 req_id,
@@ -2610,6 +2695,45 @@ class OrchestratorBase:
         if not request_ids:
             return []
 
+        if getattr(self, "stage_pools", ()) and getattr(self.stage_pools[0], "_replica_group", None) is not None:
+            # The two dispatch loops can retire one request concurrently.
+            # Close even not-yet-bound streams before yielding to either.
+            if self._replica_retirements is None:
+                from vllm_omni.worker.rust_replicas import Retirements
+
+                self._replica_retirements = Retirements()
+
+            owners = {k: self.request_states.get(k) for k in request_ids}
+            for k, state in list(owners.items()):
+                for stream in getattr(state, "shm_stream_ids", ()):
+                    if isinstance(stream, WorkerStream):
+                        # A failed abort may be retried only as an abort. An
+                        # overtaking ordinary finish must not erase its owner.
+                        if stream.admission.closed and not abort and k not in self._replica_retirements.pending:
+                            del owners[k]
+                            break
+                        stream.admission.closed = True
+            request_ids = list(owners)
+
+            async def retire(keys: list[str]) -> list[OutputMessage]:
+                return await self._cleanup_request_batch(keys, abort, trace_error, owners)
+
+            # The approved graphs have no CFG expansion; an ordinary
+            # completion with no pending abort stays entirely synchronous.
+            if abort or self._replica_retirements.pending:
+                return await self._replica_retirements.settle(request_ids, retire)
+            return await retire(request_ids)
+        return await self._cleanup_request_batch(request_ids, abort, trace_error)
+
+    async def _cleanup_request_batch(
+        self,
+        request_ids: list[str],
+        abort: bool,
+        trace_error: str | None,
+        owners: dict[str, Any] | None = None,
+    ) -> list[OutputMessage]:
+        if owners is not None:
+            request_ids = [k for k in request_ids if self.request_states.get(k) is owners[k]]
         self._discard_shared_requests(request_ids)
         for req_id in request_ids:
             self._preparing_worker_frames.pop(req_id, None)
@@ -2641,7 +2765,11 @@ class OrchestratorBase:
                     cleanup_ids.append(cid)
         abort_outputs: list[OutputMessage] = []
         if abort:
-            abort_outputs = await self._abort_request_ids(cleanup_ids)
+            if owners is None:
+                abort_outputs = await self._abort_request_ids(cleanup_ids)
+            else:
+                abort_outputs = await self._abort_request_ids(cleanup_ids, owners=owners)
+                cleanup_ids = [k for k in cleanup_ids if self.request_states.get(k) is owners[k]]
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)
         for request_id in cleanup_ids:
@@ -2795,6 +2923,11 @@ class OrchestratorBase:
         pool = self.stage_pools[stage_id]
 
         for request_id in request_ids:
+            if (group := getattr(pool, "_replica_group", None)) is not None:
+                root = group.root(pool, request_id)
+                if root is None:
+                    continue
+                request_id = root
             req_state = self.request_states.get(request_id)
             if req_state is None:
                 continue
@@ -2813,6 +2946,8 @@ class OrchestratorBase:
                 if submitted_stage_ids.issubset(req_state.finished_stage_ids):
                     req_state.pending_final_output = None
                     await self.output_async_queue.put(pending)
+                    if self.request_states.get(request_id) is not req_state:
+                        continue
                     await self._cleanup_request_ids(
                         [
                             request_id,
@@ -2868,12 +3003,13 @@ class OrchestratorBase:
                     stage_submit_ts=req_state.stage_submit_ts.get(stage_id),
                 )
             )
-            await self._cleanup_request_ids(
-                [
-                    request_id,
-                    *self._cfg_tracker.cleanup_parent(request_id),
-                ]
-            )
+            if self.request_states.get(request_id) is req_state:
+                await self._cleanup_request_ids(
+                    [
+                        request_id,
+                        *self._cfg_tracker.cleanup_parent(request_id),
+                    ]
+                )
 
     def _maybe_clone_diffusion_params_for_cfg(self, request_id: str, params: Any) -> Any:
         """Attach CFG companion ids to diffusion sampling params when needed."""
@@ -2908,6 +3044,8 @@ class OrchestratorBase:
     ) -> None:
         """Route a processed output: send to frontend and/or forward."""
         req_id = output.request_id
+        group = getattr(self.stage_pools[stage_id], "_replica_group", None)
+        entry = group.active.get(req_id) if group is not None else None
         finished = output.finished
         submit_ts = req_state.stage_submit_ts.get(stage_id)
         segment_finished = req_state.streaming.enabled and req_state.streaming.segment(stage_id).finished
@@ -2979,6 +3117,8 @@ class OrchestratorBase:
                 )
             )
 
+        if group is not None and (entry is None or not group.live(self.stage_pools[stage_id], entry)):
+            return
         if self._pd_pair is not None and finished and stage_id == self._pd_pair[0]:
             kv_params = getattr(output, "kv_transfer_params", None)
             if kv_params is not None:
@@ -3047,6 +3187,10 @@ class OrchestratorBase:
             await self.output_async_queue.put(pending)
             request_finished = True
 
+        if group is not None and (
+            self.request_states.get(req_id) is not req_state or not group.live(self.stage_pools[stage_id], entry)
+        ):
+            return
         if request_finished and not req_state.session_owned:
             await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
 
@@ -3460,20 +3604,27 @@ class OrchestratorBase:
         self,
         stage_id: int,
         raw_outputs: EngineCoreOutputs,
+        *,
+        poll: Any = None,
     ) -> None:
         """Forward split requests once stage-0 KV is ready."""
         # A finished AR request may already have submitted its downstream
         # stage. Resolve a late lease failure before routing any ready
         # sibling in this same poll, including CFG and parallel samples.
         for raw_output in raw_outputs.outputs:
+            if poll is not None and not poll.live(raw_output.request_id):
+                continue
             params = getattr(raw_output, "kv_transfer_params", None)
             if not isinstance(params, dict) or not params.get("kv_error"):
                 continue
             req_id = raw_output.request_id
             if req_id not in self.request_states:
-                parent_id = self._cfg_tracker.get_parent_id(req_id) or self.stage_pools[
-                    stage_id
-                ].parallel_sample_parent_id(req_id)
+                if poll is not None:
+                    parent_id = poll.admissions[req_id].request
+                else:
+                    parent_id = self._cfg_tracker.get_parent_id(req_id) or self.stage_pools[
+                        stage_id
+                    ].parallel_sample_parent_id(req_id)
                 if parent_id is None or parent_id not in self.request_states:
                     continue
                 req_id = parent_id
@@ -3482,6 +3633,8 @@ class OrchestratorBase:
             return
 
         for raw_output in raw_outputs.outputs:
+            if poll is not None and not poll.live(raw_output.request_id):
+                continue
             kv_params = getattr(raw_output, "kv_transfer_params", None)
             if not (isinstance(kv_params, dict) and kv_params.get("kv_ready")):
                 continue
@@ -4901,6 +5054,19 @@ class Orchestrator(OrchestratorBase):
         reserved: tuple[str, ...] = ()
         if native_streams_enabled():
             n = getattr(sampling_params_list[stage_id], "n", 1) or 1
+            if (msg.cfg_companion_ids or msg.cfg_admission) and getattr(
+                self.stage_pools[0], "_replica_group", None
+            ) is not None:
+                self._discard_unowned_artifacts(artifact_dirs, self._shared_requests)
+                await self.output_async_queue.put(
+                    ErrorMessage(
+                        request_id=request_id,
+                        stage_id=stage_id,
+                        status_code=400,
+                        error="rust_full replicas do not support CFG",
+                    )
+                )
+                return
             reserved = (request_id, *(msg.cfg_companion_ids or {}).values())
             names = reserved
             if n > 1:
