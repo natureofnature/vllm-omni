@@ -64,6 +64,7 @@ pub(super) enum Context {
     Segment,
     Utterance,
     Model,
+    Diffusion,
 }
 
 pub(super) struct Builder {
@@ -348,6 +349,59 @@ static DIFFUSION_INPUT: Input = Input::new(
 const DIT: Role = ("dit", "diffusion");
 const TEXT_ENCODER: Role = ("text_encode", "diffusion");
 const DENOISE: Role = ("denoise", "diffusion");
+
+// Request-level transforms have no ordered data-plane endpoint. The
+// source may deliver a KV prefix through its separate cache manager.
+const fn request_prompt(
+    source: &'static str,
+    target: &'static str,
+    input: &'static Input,
+    multimodal: bool,
+) -> Edge {
+    Edge {
+        from: (source, "ar"),
+        to: (target, "diffusion"),
+        mode: Mode::Full,
+        can_start: true,
+        can_end: true,
+        carrier: Carrier::Engine {
+            input,
+            context: Context::Diffusion,
+            target_mode: Mode::Full,
+            distance: 1,
+            multimodal,
+        },
+    }
+}
+
+static ALPAMAYO: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.alpamayo2.reasoning2expert",
+    || Box::new(diffusion::inputs::Adapter::Alpamayo),
+);
+static AUK: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.auk.encoder2dit",
+    || Box::new(diffusion::inputs::Adapter::Auk),
+);
+static GLM: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.glm_image.ar2diffusion",
+    || Box::new(diffusion::inputs::Adapter::Glm),
+);
+static HUNYUAN: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.hunyuan_image3.ar2diffusion",
+    || Box::new(diffusion::inputs::Adapter::Hunyuan),
+);
+static MING_IMAGE: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ming_image.thinker2image",
+    || Box::new(diffusion::inputs::Adapter::MingImage),
+);
+static MING_FLASH: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.ming_flash_omni.thinker2imagegen",
+    || Box::new(diffusion::inputs::Adapter::MingFlash),
+);
+static MAMMOTH: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.mammoth_moda2.ar2diffusion",
+    || Box::new(diffusion::inputs::Adapter::Mammoth),
+);
 
 // These prompts travel through the engine. Any explicit worker
 // publication is owned by the diffusion stage's synchronous session.
@@ -811,6 +865,13 @@ static EDGES: &[Edge] = &[
     diffusion_prompt(TEXT_ENCODER, DIT, &DIFFUSION_INPUT, true, true),
     diffusion_prompt(TEXT_ENCODER, DENOISE, &DIFFUSION_INPUT, true, false),
     diffusion_prompt(DENOISE, ("decode", "diffusion"), &DIFFUSION_INPUT, false, true),
+    request_prompt("reasoning", "expert", &ALPAMAYO, false),
+    request_prompt("encoder", "dit", &AUK, true),
+    request_prompt("ar", "dit", &GLM, true),
+    request_prompt("AR", "dit", &HUNYUAN, true),
+    request_prompt("mllm", "dit", &MING_IMAGE, false),
+    request_prompt("thinker", "dit", &MING_FLASH, false),
+    request_prompt("ar", "dit", &MAMMOTH, false),
 ];
 
 #[pyfunction]

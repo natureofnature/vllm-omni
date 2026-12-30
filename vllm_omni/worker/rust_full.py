@@ -180,13 +180,13 @@ class NativeInputProcessor:
 
     @cached_property
     def __signature__(self) -> inspect.Signature:
-        """Expose model configuration only on edges that explicitly consume it."""
+        """Expose optional inputs only on edges that explicitly consume them."""
         signature = inspect.signature(self.__call__)
-        if self.engine_only and self._engine_policy.wants_target_model_config:
-            return signature
-        return signature.replace(
-            parameters=[p for p in signature.parameters.values() if p.name != "target_model_config"]
-        )
+        optional = {
+            "target_model_config": self.engine_only and self._engine_policy.wants_target_model_config,
+            "sampling_params": self.engine_only and self._engine_policy.wants_sampling_params,
+        }
+        return signature.replace(parameters=[p for p in signature.parameters.values() if optional.get(p.name, True)])
 
     def __reduce__(self):
         # Do not serialize process-local tokenizer objects into stage metadata.
@@ -205,6 +205,7 @@ class NativeInputProcessor:
         streaming_context: Any = None,
         *,
         target_model_config: Any = None,
+        sampling_params: Any = None,
     ) -> list[Any] | dict[str, Any] | None:
         streaming = bool(getattr(streaming_context, "enabled", False))
         if self.engine_only:
@@ -216,6 +217,7 @@ class NativeInputProcessor:
                 requires_multimodal_data=requires_multimodal_data,
                 streaming_context=streaming_context,
                 target_model_config=target_model_config,
+                sampling_params=sampling_params,
             )
         states = streaming_context.bridge_states if streaming else {}
         policy = states.get(self.path)

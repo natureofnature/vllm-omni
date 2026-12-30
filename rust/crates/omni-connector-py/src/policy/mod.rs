@@ -102,6 +102,10 @@ trait StagePolicy: Send + Sync {
 }
 
 trait InputTransform: Send + Sync {
+    fn wants_sampling_params(&self) -> bool {
+        false
+    }
+
     // Single-prompt adapters use None until their only source finishes.
     fn single_result(&self) -> bool {
         false
@@ -369,7 +373,12 @@ impl InputPolicy {
         self.context == Some(registry::Context::Model)
     }
 
-    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false,streaming_context=None,target_model_config=None))]
+    #[getter]
+    fn wants_sampling_params(&self) -> bool {
+        self.policy.wants_sampling_params()
+    }
+
+    #[pyo3(signature = (source_outputs, prompt=None, streaming=false, new_prompt_len_snapshot=None, *,requires_multimodal_data=false,streaming_context=None,target_model_config=None,sampling_params=None))]
     #[allow(clippy::too_many_arguments)]
     fn transform<'py>(
         slf: &Bound<'py, Self>,
@@ -380,6 +389,7 @@ impl InputPolicy {
         requires_multimodal_data: bool,
         streaming_context: Option<&Bound<'py, PyAny>>,
         target_model_config: Option<&Bound<'py, PyAny>>,
+        sampling_params: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Drop the Python borrow before entering tokenizers or model code.
         // A synchronous callback may invoke the same processor recursively.
@@ -414,6 +424,7 @@ impl InputPolicy {
                         snapshot: new_prompt_len_snapshot,
                         multimodal: requires_multimodal_data,
                         target: target_model_config,
+                        sampling: sampling_params,
                         context: streaming_context,
                     })
             }

@@ -17,6 +17,7 @@ pub(in crate::policy) struct Call<'a, 'py> {
     pub snapshot: Option<usize>,
     pub multimodal: bool,
     pub target: Option<&'a Bound<'py, PyAny>>,
+    pub sampling: Option<&'a Bound<'py, PyAny>>,
     pub context: Option<&'a Bound<'py, PyAny>>,
 }
 
@@ -48,6 +49,7 @@ impl<T: EngineProcessor> InputTransform for T {
             snapshot,
             multimodal: false,
             target: None,
+            sampling: None,
             context: None,
         })
     }

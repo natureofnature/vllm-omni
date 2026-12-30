@@ -4,6 +4,7 @@
 //! Engine prompts for synchronous diffusion pipelines. Only the H3 encoder
 //! publishes a worker-built payload. Wan publishes on the diffusion runner.
 mod h3;
+pub(super) mod inputs;
 
 use super::*;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError};
