@@ -11,7 +11,7 @@ use scope::{ChunkScope, Marker, Receiver};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -123,9 +123,16 @@ impl ShmBackend {
                 (_, false) => "locked-v2",
             };
             let marker = Marker::create(&root.join(visibility), wake_path, stage, tag, &id)?;
-            let receiver = wake_directory
-                .as_ref()
-                .and_then(|dir| Receiver::open(dir, stage, &id).ok());
+            let receiver = wake_directory.as_ref().and_then(|dir| {
+                Receiver::open(dir, stage, &id)
+                    .inspect_err(|error| {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "omni-shm stage {stage} FIFO unavailable ({error}), using timed polling"
+                        );
+                    })
+                    .ok()
+            });
             (Some(marker), receiver)
         } else {
             (None, None)

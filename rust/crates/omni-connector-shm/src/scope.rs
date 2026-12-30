@@ -34,6 +34,18 @@ fn open_private(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// A sweep or the last peer can remove an empty directory even with
+/// our directory descriptor open. Retry only before publishing an entry.
+fn publish_entry(directory: &Path, mut create: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut retries = 7;
+    loop {
+        match private_dir(directory).and_then(|_directory| create()) {
+            Err(e) if retries != 0 && e.kind() == io::ErrorKind::NotFound => retries -= 1,
+            result => return result,
+        }
+    }
+}
+
 pub struct ChunkScope {
     path: PathBuf,
     file: File,
@@ -172,18 +184,7 @@ impl Marker {
             .open(ROOT)?;
         file.lock()?;
         file.write_all(tag.as_bytes())?;
-        // A concurrent last close can retire an empty marker directory
-        // between creation and link. Retry only this pre-publication race.
-        for attempt in 0..8 {
-            match private_dir(directory).and_then(|_| super::transfer::link_anonymous(&file, &path))
-            {
-                Err(err) if attempt < 7 && err.kind() == io::ErrorKind::NotFound => continue,
-                result => {
-                    result?;
-                    break;
-                }
-            }
-        }
+        publish_entry(directory, || super::transfer::link_anonymous(&file, &path))?;
         Ok(Self {
             path,
             wake,
@@ -309,12 +310,24 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn open(dir: &Path, stage: u32, id: &str) -> io::Result<Self> {
-        let _directory = private_dir(dir)?;
         let path = dir.join(format!("{stage}_{id}"));
         let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        publish_entry(dir, || Self::make_fifo(&name))?;
+        Self::attach(path)
+    }
+
+    fn make_fifo(name: &std::ffi::CStr) -> io::Result<()> {
         // SAFETY: name points to the generated NUL-terminated private path.
         if unsafe { libc::mkfifo(name.as_ptr(), 0o600) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn attach(path: PathBuf) -> io::Result<Self> {
+        let created = fs::symlink_metadata(&path)?;
+        if created.uid() != uid() || !created.file_type().is_fifo() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
         // Linux O_RDWR holds a writer open to prevent spurious EOF.
         let fifo = OpenOptions::new()
@@ -322,8 +335,15 @@ impl Receiver {
             .write(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
+            .and_then(|file| {
+                let opened = file.metadata()?;
+                if (opened.dev(), opened.ino()) != (created.dev(), created.ino()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(file)
+            })
             .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
+                unlink_fifo(&path, &created);
             })?;
         Ok(Self {
             path,
@@ -364,9 +384,19 @@ impl Receiver {
     }
 }
 
+fn unlink_fifo(path: &Path, owner: &fs::Metadata) {
+    if fs::symlink_metadata(path)
+        .is_ok_and(|live| (live.dev(), live.ino()) == (owner.dev(), owner.ino()))
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if let Ok(owner) = self.fifo.metadata() {
+            unlink_fifo(&self.path, &owner);
+        }
     }
 }
 
@@ -392,5 +422,87 @@ pub fn wake(dir: &Path, stage: u32) {
                 let _ = file.write_all(&[0]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory() -> PathBuf {
+        let mut nonce = [0; 16];
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut nonce)
+            .unwrap();
+        Path::new(ROOT).join(format!("omni-test-{:032x}", u128::from_ne_bytes(nonce)))
+    }
+
+    #[test]
+    fn retiring_empty_wake_directory_retries_only_before_publication() -> io::Result<()> {
+        let directory = directory();
+        let dir = directory.with_extension("wake");
+        let id = "a".repeat(32);
+        let marker = Marker::create(&directory, dir.clone(), 2, "atomic-v1", &id)?;
+        let path = dir.join(format!("2_{id}"));
+        let name = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let mut count = 0;
+        publish_entry(&dir, || {
+            count += 1;
+            match count {
+                1..=3 => Marker::sweep(&directory, &dir),
+                4..=6 => drop(Marker::create(
+                    &directory,
+                    dir.clone(),
+                    1,
+                    "atomic-v1",
+                    &"b".repeat(32),
+                )?),
+                7 => {
+                    fs::remove_dir(&dir)?;
+                    return open_private(&dir).map(drop);
+                }
+                _ => (),
+            }
+            Receiver::make_fifo(&name)
+        })?;
+        assert_eq!(count, 8);
+        // A sender with no reader yet cannot remove a published FIFO.
+        wake(&dir, 2);
+        Marker::sweep(&directory, &dir);
+        assert!(
+            matches!(Receiver::open(&dir,2,&id), Err(e) if e.kind()==io::ErrorKind::AlreadyExists)
+        );
+        let receiver = Receiver::attach(path.clone())?;
+        Marker::sweep(&directory, &dir);
+        wake(&dir, 2);
+        assert!(receiver.wait(0, Duration::from_millis(100)));
+        fs::remove_file(&path)?;
+        fs::write(&path, b"replacement")?;
+        drop(receiver);
+        assert_eq!(fs::read(&path)?, b"replacement");
+        fs::remove_file(&path)?;
+        drop(marker);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_directory_is_bounded_and_other_errors_do_not_retry() -> io::Result<()> {
+        let dir = directory();
+        let mut attempts = 0;
+        let result = publish_entry(&dir, || {
+            attempts += 1;
+            fs::remove_dir(&dir)?;
+            open_private(&dir).map(drop)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts, 8);
+        let result = publish_entry(&dir, || {
+            attempts += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 9);
+        fs::remove_dir(dir)
     }
 }
