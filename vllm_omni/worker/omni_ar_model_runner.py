@@ -236,6 +236,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             manager = getattr(self, "kv_transfer_manager", None)
             if manager is not None and owns_native_kv(manager):
                 manager.close()
+            elif type(manager) is OmniKVTransferManager:
+                manager.detach_shm_sender()
         finally:
             super().shutdown()
 

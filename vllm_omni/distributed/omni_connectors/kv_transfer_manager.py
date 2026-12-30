@@ -1426,6 +1426,21 @@ class OmniKVTransferManager:
                 logger.exception("Failed to shut down KV prefetch executor")
             self._prefetch_executor = None
 
+    def detach_shm_sender(self) -> None:
+        """Stop a synchronous AR sender without reclaiming a live receiver's unread KV."""
+        connector = vars(self).get("_connector")
+        if connector is None or connector is False or not self.config.need_send_cache or self.config.need_recv_cache:
+            return
+        from .connectors.shm_connector import SharedMemoryConnector
+
+        if type(connector) is not SharedMemoryConnector or not connector._fence_publications(scoped_only=True):
+            return
+        try:
+            self.shutdown_prefetch()
+        finally:
+            self._connector = False  # Leave the manager installed and disable lazy initialization.
+            connector._detach_kv_sender()
+
     def close(self) -> None:
         """Stop prefetch work before closing the connector owned by this manager."""
         try:

@@ -817,12 +817,37 @@ class SharedMemoryConnector(OmniConnectorBase):
                 removed += self._cleanup_locked(key, generation)
         return removed
 
+    def _fence_publications(self, *, scoped_only: bool = False) -> bool:
+        with self._publication_lock:
+            if self._closed or (scoped_only and (not self._wire_mode or self._scope_fd is None)):
+                return False
+            self._closed = True
+            return True
+
+    def _release_chunk_scope(self) -> None:
+        if self._scope_fd is not None and self._scope_dir:
+            _close_fd(self._scope_fd)
+            self._scope_fd = None
+            self._retire_chunk_scope(self._scope_dir)
+
+    def _detach_kv_sender(self) -> None:
+        """After fencing, leave unread keys to peers holding this layout's shared scope lock.
+
+        Retire the scope now if already exclusive. A later joiner, even one
+        arriving during the rest of runner shutdown, has no retention guarantee.
+        """
+        try:
+            self._close_wakeups()
+        finally:
+            try:
+                self._drop_visibility()
+            finally:
+                self._release_chunk_scope()
+
     def close(self) -> None:
         """Fence new publications before surrendering the scope lease."""
-        with self._publication_lock:
-            if self._closed:
-                return
-            self._closed = True
+        if not self._fence_publications():
+            return
         with self._pending_keys_lock:
             keys = list(self._pending_keys.items())
         for key, generation in keys:
@@ -830,10 +855,7 @@ class SharedMemoryConnector(OmniConnectorBase):
                 self._cleanup_locked(key, generation)
         self._close_wakeups()
         self._drop_visibility()
-        if self._scope_fd is not None and self._scope_dir:
-            _close_fd(self._scope_fd)
-            self._scope_fd = None
-            self._retire_chunk_scope(self._scope_dir)
+        self._release_chunk_scope()
 
     def reap_consumed(self, *, max_keys: int = 64) -> None:
         """Bounded round-robin sweep; receivers unlink SHM in another process."""
