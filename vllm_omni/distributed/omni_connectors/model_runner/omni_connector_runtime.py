@@ -11,7 +11,8 @@ import threading
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from vllm.logger import init_logger
@@ -32,6 +33,18 @@ from vllm_omni.worker.scheduling_metadata_adapter import (
 )
 
 logger = init_logger("vllm_omni.worker.omni_connector_model_runner_mixin")
+
+
+@dataclass(eq=False, slots=True)
+class _FullPayloadAdmission:
+    """Stable through scheduler replay. Cleanup creates a new identity even for the same wire ID."""
+
+    stream: str
+    client_index: int
+    payload_sender_info: Any = None
+    state: Literal["waiting", "staged", "received", "failed"] = "waiting"
+    failure: tuple[int, str] | None = None
+
 
 if TYPE_CHECKING:
     from vllm_omni.config.model import OmniModelConfig
@@ -147,6 +160,7 @@ class _OmniConnectorRuntimeMixin:
     _chunk_finished_req_ids: set[str]
     _stage_recv_req_ids: set[str]
     _full_payload_pending_broadcast_req_ids: set[str]
+    _full_payload_admissions: dict[str, _FullPayloadAdmission]
     _async_chunk_updated_req_ids: set[str]
     _local_stage_payload_cache: dict[str, dict[str, Any]]
     _local_request_metadata: dict[str, SchedulingMetadataUpdate]
@@ -298,6 +312,10 @@ class _OmniConnectorRuntimeMixin:
         self._stage_recv_req_ids: set[str] = set()
         self._full_payload_pending_broadcast_req_ids: set[str] = set()
         self._async_chunk_updated_req_ids: set[str] = set()
+
+        # A full input's outcome outlives both the pending broadcast and
+        # the scheduler's one-shot ready or failure signal.
+        self._full_payload_admissions: dict[str, _FullPayloadAdmission] = {}
 
         # -- Model Runner local payload cache (RFC §2.4) --
         # Full stage payloads land here first on the recv side. We
@@ -491,6 +509,8 @@ class _OmniConnectorRuntimeMixin:
             pending_hold.discard(req_id)
         self._stage_recv_req_ids.discard(req_id)
         self._full_payload_pending_broadcast_req_ids.discard(req_id)
+        if not self._async_chunk:
+            self._full_payload_admissions.pop(req_id, None)
         self._async_chunk_updated_req_ids.discard(req_id)
         self._local_stage_payload_cache.pop(req_id, None)
         self._local_request_metadata.pop(req_id, None)

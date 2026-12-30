@@ -13,8 +13,8 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
+from dataclasses import dataclass, replace
 from dataclasses import fields as dataclasses_fields
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -24,6 +24,7 @@ from vllm_omni.data_entry_keys import OmniPayload, OmniPayloadStruct, returns_st
 from vllm_omni.distributed.omni_connectors.connectors.base import OmniConnectorBase, PermanentTransferError
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import (
+    _FullPayloadAdmission,
     _OmniConnectorRuntimeMixin,
     logger,
 )
@@ -32,6 +33,16 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.delivery import DeliverySkippedError, DeliveryTicket
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
+
+
+@dataclass(slots=True)
+class _FullPayloadFrame:
+    """The stream crosses ranks. Local admission identities never do."""
+
+    stream: str | None
+    payload: Any = None
+    update: SchedulingMetadataUpdate | None = None
+    failure: tuple[int, str] | None = None
 
 
 def _is_full_payload_row_tensor(key: str, value: Any) -> bool:
@@ -415,6 +426,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     def _stage_full_payload_locked(self, req_id: str, payload: OmniPayload) -> None:
         """Cache a received full payload for recv_full_payload_inputs() to publish."""
         self._local_stage_payload_cache[req_id] = self._snapshot_payload(payload)
+        if not self._async_chunk and (admission := self._full_payload_admissions.get(req_id)):
+            admission.state = "staged"
+            admission.payload_sender_info = None
+            if waits := getattr(self, "_recv_waiting_since", None):
+                waits.pop(req_id, None)
         # Publish full-payload readiness only after the aligned TP broadcast
         # path in recv_full_payload_inputs() has materialized the payload on all
         # local ranks. Publishing metadata / stage_recv from the background recv
@@ -427,26 +443,89 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         for req_id, payload in staged_payloads.items():
             self._local_stage_payload_cache[req_id] = self._snapshot_payload(payload)
 
-    def _snapshot_full_payload_results_locked(self) -> dict[str, Any] | None:
-        if not self._full_payload_pending_broadcast_req_ids:
-            return None
-        results: dict[str, Any] = {}
-        missing_req_ids: list[str] = []
-        for req_id in tuple(self._full_payload_pending_broadcast_req_ids):
-            payload = self._local_stage_payload_cache.get(req_id)
+    def _fail_full_payload_locked(
+        self, req_id: str, admission: _FullPayloadAdmission, failure: tuple[int, str], *, broadcast: bool
+    ) -> None:
+        if admission.failure is not None:
+            return
+        admission.state = "failed"
+        admission.failure = failure
+        admission.payload_sender_info = None
+        self._permanent_recv_failure_map()[req_id] = failure
+        self._local_stage_payload_cache.pop(req_id, None)
+        if broadcast:
+            self._full_payload_pending_broadcast_req_ids.add(req_id)
+
+    def _current_full_payload_locked(self, req_id: str, admission: _FullPayloadAdmission | None, leader: bool) -> bool:
+        if self._full_payload_admissions.get(req_id) is not admission:
+            return False
+        if admission is not None and self._request_ids_mapping.get(req_id) != admission.stream:
+            return False
+        if leader:
+            return req_id in self._full_payload_pending_broadcast_req_ids
+        # Direct TP consumers can receive a bare payload without ever
+        # registering a connector request on the follower.
+        return admission is None or admission.state == "waiting"
+
+    def _prepare_full_payload_frame(self, admission: _FullPayloadAdmission | None, payload: Any) -> _FullPayloadFrame:
+        if admission is not None and admission.failure is not None:
+            return _FullPayloadFrame(admission.stream, failure=admission.failure)
+        try:
             if payload is None:
-                missing_req_ids.append(req_id)
+                raise ValueError("staged full payload missing from local cache")
+            value = self._snapshot_payload(payload)
+            update = self._extract_scheduling_metadata_update(value)
+            return _FullPayloadFrame(admission.stream if admission else None, value, update)
+        except Exception as error:
+            # A registered payload has already been claimed. Refetching it
+            # cannot repair invalid metadata. Direct, unregistered adapters
+            # retain their exception and staged-retry contract.
+            if admission is None:
+                raise
+            failure = (admission.client_index, f"full input metadata: {error}")
+            return _FullPayloadFrame(admission.stream, failure=failure)
+
+    def _commit_full_payload_frames_locked(
+        self,
+        frames: dict[str, _FullPayloadFrame],
+        captured: dict[str, _FullPayloadAdmission | None],
+        leader: bool,
+    ) -> dict[str, Any] | None:
+        if not leader:
+            # Validate the entire collective before changing any sibling.
+            # A missing registration on entry is a rank disagreement. Only
+            # an admission invalidated during the collective can be stale.
+            for req_id, frame in frames.items():
+                admission = captured.get(req_id)
+                live = self._full_payload_admissions.get(req_id)
+                if admission is None:
+                    if frame.stream is not None or live is not None:
+                        raise RuntimeError("full payload TP frame has no captured admission")
+                elif live is admission:
+                    if frame.stream != admission.stream or self._request_ids_mapping.get(req_id) != admission.stream:
+                        raise RuntimeError("full payload TP stream differs from the local admission")
+                    if admission.state != "waiting":
+                        raise RuntimeError("full payload TP admission already completed")
+        results: dict[str, Any] = {}
+        for req_id, frame in frames.items():
+            admission = captured.get(req_id)
+            if not self._current_full_payload_locked(req_id, admission, leader):
                 continue
-            results[req_id] = self._snapshot_payload(payload)
-            # The caller clears this marker only after metadata extraction
-            # validates, so an adapter failure leaves the receive retryable.
-        if missing_req_ids:
-            logger.warning(
-                "[Stage-%s] _snapshot_full_payload_results_locked: "
-                "pending full-payload reqs missing from local cache: %s",
-                self._stage_id,
-                missing_req_ids,
-            )
+            self._full_payload_pending_broadcast_req_ids.discard(req_id)
+            self._pending_load_reqs.pop(req_id, None)
+            if frame.failure is not None:
+                # A local receive failure may already have been drained
+                # while the leader was waiting for the TP collective.
+                if admission is not None:
+                    self._fail_full_payload_locked(req_id, admission, frame.failure, broadcast=False)
+                continue
+            if admission is not None:
+                admission.state = "received"
+            self._local_stage_payload_cache[req_id] = frame.payload
+            results[req_id] = dict(frame.payload) if isinstance(frame.payload, dict) else frame.payload
+            if frame.update is not None:
+                self._local_request_metadata[req_id] = frame.update
+            self._stage_recv_req_ids.add(req_id)
         return results or None
 
     def _collect_async_chunk_fanout_packet_locked(self) -> dict[str, Any] | None:
@@ -595,35 +674,54 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             tp_group is None or getattr(tp_group, "world_size", 1) <= 1
         ) and not self._full_payload_pending_broadcast_req_ids:
             return None
-        is_data_transfer_rank = self.is_data_transfer_rank()
+        leader = self.is_data_transfer_rank()
+        captured: dict[str, _FullPayloadAdmission | None]
         with self._lock:
-            results = self._snapshot_full_payload_results_locked() if is_data_transfer_rank else None
-        results = self._broadcast_tp_payload_packet(results)
-        if not results:
-            return None
+            # Local identities fence cleanup followed by reuse of the same
+            # request ID and stream while a collective or adapter is running.
+            if leader:
+                staged = {
+                    key: self._local_stage_payload_cache.get(key)
+                    for key in self._full_payload_pending_broadcast_req_ids
+                }
+                captured = {key: self._full_payload_admissions.get(key) for key in staged}
+            else:
+                captured = dict(self._full_payload_admissions)
 
-        # Validate every update before committing any one-shot readiness state.
-        request_metadata: dict[str, SchedulingMetadataUpdate] = {}
-        for req_id, payload in results.items():
-            update = self._extract_scheduling_metadata_update(payload)
-            if update is not None:
-                request_metadata[req_id] = update
+        frames: dict[str, _FullPayloadFrame] = {}
+        direct_error = None
+        if leader:
+            for req_id, payload in staged.items():
+                try:
+                    frames[req_id] = self._prepare_full_payload_frame(captured[req_id], payload)
+                except Exception as error:
+                    # Unregistered adapters report exceptions to their caller.
+                    # Complete the aligned collective for any valid siblings.
+                    direct_error = error
+            with self._lock:
+                frames = {
+                    key: frame
+                    for key, frame in frames.items()
+                    if self._current_full_payload_locked(key, captured[key], True)
+                }
 
-        with self._lock:
-            self._apply_staged_payloads_locked(results)
-            self._local_request_metadata.update(request_metadata)
-            self._stage_recv_req_ids.update(results)
-            if is_data_transfer_rank:
-                self._full_payload_pending_broadcast_req_ids.difference_update(results)
-            for req_id in results:
-                self._pending_load_reqs.pop(req_id, None)
-        logger.debug(
-            "[Stage-%s] recv_full_payload_inputs: consumed %s reqs: %s, stage_recv_req_ids now=%s",
-            self._stage_id,
-            len(results),
-            list(results.keys()),
-            self._stage_recv_req_ids,
-        )
+        received = self._broadcast_tp_payload_packet(frames or None)
+        results = None
+        if received:
+            if not leader:
+                frames = {}
+                for req_id, frame in received.items():
+                    if not isinstance(frame, _FullPayloadFrame):
+                        # Only direct consumers without a wire admission can
+                        # receive the original bare payload representation.
+                        if req_id in captured:
+                            raise RuntimeError("registered TP full payload is missing its stream")
+                        frame = self._prepare_full_payload_frame(None, frame)
+                    frames[req_id] = frame
+            with self._lock:
+                results = self._commit_full_payload_frames_locked(frames, captured, leader)
+        if direct_error is not None:
+            raise direct_error
         return results
 
     def _get_model_config(self) -> Any:
@@ -1015,12 +1113,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 return
             native = getattr(self, "_rust_connector", None)
             previous = self._request_ids_mapping.get(request_id)
-            if native is not None and previous is not None and previous != stream:
-                native.retire(request_id, previous)
-                # A segment pause belongs to the old wire admission. Its
-                # accumulator must never seed a fresh stream on this ID.
-                self._paused_chunk_receivers.discard(request_id)
-                self._send_side_request_payload.pop(previous, None)
+            if previous is not None and previous != stream and (native is not None or not self._async_chunk):
+                if native is not None:
+                    native.retire(request_id, previous)
+                    # A segment pause belongs to the old wire admission. Its
+                    # accumulator must never seed a fresh stream on this ID.
+                    self._paused_chunk_receivers.discard(request_id)
+                    self._send_side_request_payload.pop(previous, None)
                 self._clear_recv_delivery_state(request_id)
             self._request_ids_mapping[request_id] = stream
             if request_id in self._stage_recv_req_ids:
@@ -1028,7 +1127,27 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             # Don't re-register if the finish sentinel was already received
             if request_id in self._chunk_stream_completed or request_id in getattr(self, "_paused_chunk_receivers", ()):
                 return
-            if isinstance(request.payload_sender_info, bytes):
+            if not self._async_chunk:
+                admission = self._full_payload_admissions.get(request_id)
+                if admission is not None and admission.stream == stream:
+                    return
+                info = request.payload_sender_info
+                admission = _FullPayloadAdmission(
+                    stream, self._task_client_index(request), info if isinstance(info, dict) else None
+                )
+                self._full_payload_admissions[request_id] = admission
+                if not self.is_data_transfer_rank():
+                    # A follower waits only for the aligned TP collective.
+                    return
+                if isinstance(info, bytes):
+                    try:
+                        self._stage_full_payload_locked(request_id, OmniSerializer.deserialize(info))
+                    except Exception as error:
+                        self._fail_full_payload_locked(
+                            request_id, admission, (admission.client_index, f"inline input: {error}"), broadcast=True
+                        )
+                    return
+            elif isinstance(request.payload_sender_info, bytes):
                 # The payload came on the request: stage it as if fetched, on the rank that fetches.
                 if self.is_data_transfer_rank():
                     self._stage_full_payload_locked(request_id, OmniSerializer.deserialize(request.payload_sender_info))
@@ -1298,6 +1417,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         waits = getattr(self, "_recv_waiting_since", None)
         if waits is not None:
             waits.pop(req_id, None)
+        if not self._async_chunk and req_id in self._full_payload_admissions:
+            failures = getattr(self, "_permanent_recv_failures", None)
+            if failures is not None:
+                failures.pop(req_id, None)
         super()._clear_recv_delivery_state(req_id)
 
     def _full_payload_recv_deadline(self, req_id: str) -> float | None:
@@ -1320,15 +1443,20 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
     def _recv_registration(self, req_id: str) -> tuple[Any, str]:
         with self._lock:
-            return self._pending_load_reqs.get(req_id), self._request_ids_mapping.get(req_id, req_id)
+            handle = self._pending_load_reqs.get(req_id)
+            if not self._async_chunk:
+                # A handle object may itself be reused after cleanup. The
+                # admission stays unique across that boundary.
+                handle = self._full_payload_admissions.get(req_id, handle)
+            return handle, self._request_ids_mapping.get(req_id, req_id)
 
     def _recv_current_locked(self, req_id: str, registration: tuple[Any, str]) -> bool:
         request, stream = registration
-        return (
-            req_id in self._pending_load_reqs
-            and self._pending_load_reqs[req_id] is request
-            and self._request_ids_mapping.get(req_id, req_id) == stream
-        )
+        if req_id not in self._pending_load_reqs or self._request_ids_mapping.get(req_id, req_id) != stream:
+            return False
+        if not self._async_chunk and req_id in self._full_payload_admissions:
+            return self._full_payload_admissions[req_id] is request
+        return self._pending_load_reqs[req_id] is request
 
     def _expire_recv_if_needed(self, req_id: str, registration: tuple[Any, str]) -> bool:
         """Stop polling a receive that has waited past the stage-input deadline."""
@@ -1420,7 +1548,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             self._recv_wait_since().pop(req_id, None)
             stage_id = getattr(self, "_stage_id", "?")
             message = f"Stage-{stage_id} connector receive failed for request {req_id!r}: {reason}"
-            self._permanent_recv_failure_map().setdefault(req_id, (self._task_client_index(request), message))
+            failure = self._task_client_index(request), message
+            if not self._async_chunk and (admission := self._full_payload_admissions.get(req_id)):
+                self._fail_full_payload_locked(req_id, admission, failure, broadcast=True)
+            else:
+                self._permanent_recv_failure_map().setdefault(req_id, failure)
         logger.error("%s", message)
         return True
 
@@ -2017,8 +2149,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._finished_load_reqs.clear()
                 chunk_finished = set(self._chunk_finished_req_ids)
                 self._chunk_finished_req_ids.clear()
-                request_metadata = dict(self._local_request_metadata)
-                self._local_request_metadata.clear()
+                request_metadata = {}
+                if self._async_chunk:
+                    request_metadata = dict(self._local_request_metadata)
+                    self._local_request_metadata.clear()
                 native = getattr(self, "_rust_connector", None)
                 if native is not None and self._model_mode != "ar":
                     # Model handoff can precede scheduler drain. Both transitions
@@ -2040,6 +2174,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         self._chunk_ready_req_ids.update(newly_finished)
         with self._lock:
             stage_payloads, self._run_stage_payloads = self._run_stage_payloads, {}
+            # Keep full admission metadata, ready signals and failures
+            # together across replacement on the same request ID.
+            if not self._async_chunk:
+                request_metadata = dict(self._local_request_metadata)
+                self._local_request_metadata.clear()
+            stage_received = set(self._stage_recv_req_ids)
+            self._stage_recv_req_ids.clear()
             permanent_send_failures = dict(self._permanent_send_failure_map())
             self._permanent_send_failures.clear()
             permanent_recv_failures = dict(self._permanent_recv_failure_map())
@@ -2050,7 +2191,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             chunk_finished_req_ids=chunk_finished,
             request_metadata=request_metadata,
             kv_sent_req_ids=list(self._kv_sent_req_ids),
-            stage_recv_req_ids=set(self._stage_recv_req_ids),
+            stage_recv_req_ids=stage_received,
             stage_payloads=stage_payloads,
             permanent_send_failures=permanent_send_failures,
             permanent_recv_failures=permanent_recv_failures,
@@ -2065,7 +2206,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             )
         self._chunk_ready_req_ids.clear()
         self._kv_sent_req_ids.clear()
-        self._stage_recv_req_ids.clear()
         return output
 
     def _validate_delivery_mode(self, wait_for_delivery: bool) -> None:

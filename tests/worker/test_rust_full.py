@@ -144,6 +144,7 @@ def test_real_runner_materialization_to_generation_and_terminal(streaming, atomi
         tx.drain_outputs()
         _until(lambda: rx.coverage()["endpoint"]["received"] >= 1)
         if not streaming:
+            rx.register_receivers([OmniChunkRecvHandle("r", "s")])
             assert rx.recv_full_payload_inputs(None) is not None
         signals = rx.get_omni_connector_output()
         assert not signals.permanent_recv_failures
@@ -157,6 +158,10 @@ def test_real_runner_materialization_to_generation_and_terminal(streaming, atomi
             assert rx.get_omni_connector_output().chunk_finished_req_ids == {"r"}
         else:
             assert signals.stage_recv_req_ids == {"r"}
+            rx.register_receivers([OmniChunkRecvHandle("r", "s")])
+            assert rx.recv_full_payload_inputs(None) is None
+            assert not rx.get_omni_connector_output().stage_recv_req_ids
+            assert rx.coverage()["endpoint"]["authorized"] == rx.coverage()["endpoint"]["received"] == 1
         tx_counts, rx_counts = tx.coverage(), rx.coverage()
         assert tx_counts["producer"]["encoded"] == tx_counts["endpoint"]["sent"] == rx_counts["endpoint"]["decoded"]
         assert not any(guard.snapshot()["counts"].values())

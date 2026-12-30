@@ -1692,6 +1692,7 @@ def test_abort_before_first_chunk_cleans_receiver_state():
         "_adaptive_states",
         "_get_req_chunk",
         "_pending_load_reqs",
+        "_full_payload_admissions",
         "_local_stage_payload_cache",
         "_local_request_metadata",
     ):

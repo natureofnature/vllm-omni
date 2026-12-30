@@ -442,6 +442,23 @@ class TestChunkCoordinatorUpdateRequestMetadata(unittest.TestCase):
 class TestWaitingForInputTransition(unittest.TestCase):
     """Test process_pending_full_payload_inputs transitions WAITING_FOR_INPUT."""
 
+    def test_preempted_request_does_not_need_a_second_received_signal(self):
+        coord = OmniSchedulingCoordinator(stage_id=1)
+        req = _make_request("r1", status=RequestStatus.WAITING_FOR_INPUT)
+        waiting = MockQueue([req])
+        coord.process_pending_full_payload_inputs(waiting, {"r1"})
+        self.assertEqual(req.status, RequestStatus.WAITING)
+        coord.finished_requests.clear()
+        # Preemption returns an admitted request to the scheduling queue.
+        # No fresh receive signal is available when it resumes.
+        req.status = RequestStatus.PREEMPTED
+        coord.process_pending_full_payload_inputs(waiting, set())
+        req.status = RequestStatus.WAITING
+        coord.process_pending_full_payload_inputs(waiting, set())
+        self.assertIn(req, waiting)
+        self.assertEqual(req.status, RequestStatus.WAITING)
+        self.assertFalse(coord.pending_input_registrations)
+
     def test_transition_on_recv(self):
         coord = OmniSchedulingCoordinator(stage_id=1)
 
