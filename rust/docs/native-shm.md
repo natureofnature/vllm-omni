@@ -1,9 +1,10 @@
 # Linux shared-memory backend
 
 `omni-connector-shm` implements scoped SHM I/O. `omni-connector-py` exposes
-it as `_omni_shm`. Python still owns serialization, scheduling and retry
-decisions. The synchronous helper has no worker threads, queue or implicit
-replay.
+it as `_omni_shm`. In the stateless `rust_helper` path, Python owns
+serialization, scheduling and retry decisions. The synchronous helper has
+no worker threads, queue or implicit replay. See the [worker guide](../README.md)
+for the stateful `rust` and `rust_full` paths.
 
 ## Build and verify
 

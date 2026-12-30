@@ -1,0 +1,7 @@
+# The campaign imports the archived comparison revision through PYTHONPATH.
+# Its vllm_omni package can be different from the tree containing the tools.
+extend = "../../../../pyproject.toml"
+src = ["../../../.."]
+
+[lint.isort]
+known-third-party = ["vllm_omni"]
