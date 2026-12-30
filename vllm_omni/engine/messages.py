@@ -163,6 +163,8 @@ class NextStageInputMessage(EngineQueueMessage, kw_only=True):
     # Currently, sampling params are set by the stage 0 call & carried to every later call
     sampling_params_list: list[OmniSamplingParams]
     requested_replica_id: int | None = None
+    # Consistency evidence for a native GLM replay. It grants no connector access.
+    native_source_record: bytes | None = None
 
     def ensure_valid(self, stage_types: Sequence[str | None]) -> None:
         """Raise ValueError if this input can't be submitted to its receiver stage correctly.
@@ -170,6 +172,10 @@ class NextStageInputMessage(EngineQueueMessage, kw_only=True):
         Fields come from the caller, so they may be any type.
         """
         self.check_stage_ids(len(stage_types))
+        if self.native_source_record is not None and (
+            type(self.native_source_record) is not bytes or len(self.native_source_record) != 65
+        ):
+            raise ValueError("invalid native source record")
         receiver_type = stage_types[self.receiver_stage_id]
         self._check_requests(receiver_type)
         self._check_sampling_params(stage_types)

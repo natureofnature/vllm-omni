@@ -394,6 +394,7 @@ class OrchestratorRequestState:
     final_output_stage_ids: set[int] = field(default_factory=set)
     yield_stage_id: int | None = None
     yield_stage_output: OmniRequestOutput | None = None
+    native_source_record: bytes | None = field(default=None, repr=False)
     finished_final_output_stage_ids: set[int] = field(default_factory=set)
     finished_stage_ids: set[int] = field(default_factory=set)
     pending_final_output: OutputMessage | None = None
@@ -3809,6 +3810,18 @@ class OrchestratorBase:
                     output,
                     diffusion_prompt,
                 )
+                if binding.image_priors:
+                    try:
+                        record = await binding.prepare_images(
+                            self.stage_pools[src_stage_id], req_id, req_state, diffusion_prompt
+                        )
+                    except ValueError as exc:
+                        if self.request_states.get(req_id) is not req_state:
+                            return
+                        raise NativeKVHandoffError(str(exc)) from exc
+                    if self.request_states.get(req_id) is not req_state:
+                        return
+                    req_state.native_source_record = record
             else:
                 submit_kwargs = self._diffusion_submit_kwargs(req_id, src_stage_id, next_metadata, req_state, output)
                 payload_sender_info = self._build_payload_sender_info(
@@ -4194,6 +4207,7 @@ class OrchestratorBase:
                 requests=requests,
                 submit_kwargs=submit_kwargs,
                 stage_output=req_state.yield_stage_output,
+                native_source_record=req_state.native_source_record,
                 prompt=req_state.prompt,
                 sampling_params_list=sampling_params_list,
             )
@@ -4724,6 +4738,10 @@ class Orchestrator(OrchestratorBase):
 
     def _validate_stage_input(self, msg: NextStageInputMessage) -> None:
         msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
+        binding = getattr(self.stage_pools[msg.receiver_stage_id], "_native_diffusion_binding", None)
+        expects_record = native_streams_enabled() and binding is not None and binding.image_priors
+        if (msg.native_source_record is not None) != expects_record:
+            raise ValueError("missing or unexpected native source record")
         if native_streams_enabled() and (
             len(msg.requests) != 1
             or any((getattr(p, "n", 1) or 1) != 1 for p in msg.sampling_params_list[msg.receiver_stage_id :])
@@ -4746,7 +4764,7 @@ class Orchestrator(OrchestratorBase):
                 binding = getattr(self.stage_pools[receiver_stage_id], "_native_diffusion_binding", None)
                 if binding is not None:
                     prepared = None
-                    if binding.worker_origin is not None:
+                    if binding.worker_origin is not None or binding.image_priors:
                         prepared = await self._prepare_worker_frame(msg, binding)
                         if prepared is None:
                             return

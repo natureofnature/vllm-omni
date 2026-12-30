@@ -610,6 +610,7 @@ class StageMetadata:
     # Multi-replica: replica_id distinguishes replicas of the same stage.
     # For single-replica stages this defaults to 0.
     replica_id: int = 0
+    native_request_graph: list[dict[str, Any]] | None = None
 
 
 def _apply_rocm_attention_backend(
@@ -2266,6 +2267,9 @@ def build_diffusion_config(
         )
 
     od_config.num_gpus = num_devices_per_stage
+    if getattr(metadata, "native_request_graph", None) is not None:
+        # Internal deployment evidence, never part of a public prompt.
+        setattr(od_config, "_native_request_graph", metadata.native_request_graph)
     if metadata.cfg_kv_collect_func is not None:
         od_config.cfg_kv_collect_func = metadata.cfg_kv_collect_func
     return od_config

@@ -5,7 +5,7 @@
 //! accept completed model data only and never construct a worker endpoint.
 
 mod auk;
-mod glm;
+pub(in crate::policy) mod glm;
 mod glyph;
 mod hunyuan;
 mod mammoth;
@@ -117,13 +117,15 @@ fn dimension(value: &Bound<'_, PyAny>, default: i64) -> PyResult<i64> {
     }
 }
 
+const FORWARDED_OPTIONS: [&str; 4] = [
+    "seed",
+    "num_inference_steps",
+    "guidance_scale",
+    "negative_prompt",
+];
+
 fn forward_options(prompt: &Bound<'_, PyDict>, out: &Bound<'_, PyDict>) -> PyResult<()> {
-    for key in [
-        "seed",
-        "num_inference_steps",
-        "guidance_scale",
-        "negative_prompt",
-    ] {
+    for key in FORWARDED_OPTIONS {
         if let Some(value) = prompt.get_item(key)? {
             out.set_item(key, value)?;
         }

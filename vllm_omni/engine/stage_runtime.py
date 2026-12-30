@@ -1050,6 +1050,13 @@ class StageRuntime:
                     else extract_legacy_stage_metadata(replica_cfg)
                 )
                 replica_metadata.replica_id = replica_id
+                if (
+                    replica_metadata.stage_type == "diffusion"
+                    and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
+                ):
+                    from vllm_omni.distributed.omni_connectors.utils.topology import TOPOLOGY
+
+                    replica_metadata.native_request_graph = stage_connector_spec.get(TOPOLOGY)
                 replica_vllm_config = self._prepare_replica_vllm_config(
                     stage_vllm_config,
                     replica_cfg,

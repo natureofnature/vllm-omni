@@ -156,3 +156,25 @@ SHM interchange, sender rejection, stale handles, mesh agreement,
 cancellation, model handoffs and concurrent KV prefetch. Building with
 `--features control-zmq` also exercises the Wan NIXL profiles through
 both stage clients using local sockets and a stand-in for the vendor API.
+
+## GLM image handoffs
+
+The verified GLM request edge accepts one active request per stage, with
+prefix caching disabled. Before submitting AR work the controller snapshots
+the source through the installed vLLM image parser. Accepted array and tensor
+pixels must be uint8 and parse as image inputs. GLM's Hugging Face image
+processor converts their channels and layout. Both stages receive the same
+oriented RGB pixels. Embeddings cannot supply source pixels for editing.
+
+A yielded GLM input carries a 65-byte `native_source_record`. Its first byte
+identifies the canonicalization version. The remaining bytes identify the
+source admission and bind the route, edit mode, target dimensions, target
+prior, and ordered image pixels, grids and prior rows. A text request
+explicitly records zero source images. Replay uses a private snapshot of
+the submitted data. It may run several times and on other engines with the
+same protocol. Run both ends with matching message schemas.
+
+The record detects inconsistent edits. It grants no storage access and
+provides no authentication against callers who control the complete message.
+Prompt text and sampling options remain independent of the image record.
+Downstream sampling overrides for the bound prior tensors are rejected.

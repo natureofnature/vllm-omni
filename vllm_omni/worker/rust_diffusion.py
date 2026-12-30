@@ -46,7 +46,23 @@ def rank_coverage(worker: Any) -> dict[str, Any]:
             raise RuntimeError("unexpected diffusion world membership")
     if deployment["active"] and (deployment["world_size"] != size or deployment["rank"] != rank):
         raise RuntimeError("native diffusion rank disagrees with the worker world")
+    request = {}
+    graph = getattr(cfg, "_native_request_graph", None)
+    if graph is not None:
+        edge = native.RequestEdge.resolve(graph)
+        if (
+            edge is None
+            or edge.target != cfg.model_stage
+            or edge.target_tp != size
+            or model.kv_transfer_manager.connector is not None
+            or model.kv_transfer_manager.config.need_recv_cache
+            or model.kv_transfer_manager.config.need_send_cache
+            or (edge.image_priors and (cfg.max_num_seqs != 1 or cfg.enable_prefix_caching))
+        ):
+            raise RuntimeError("Native diffusion request deployment mismatch")
+        request = {"edge": edge.signature}
     return {
+        **request,
         "rank": rank,
         "size": size,
         "stage": int(cfg.stage_id),
@@ -68,6 +84,41 @@ def _prepare_frame(frame: bytes) -> Any:
     return _extension().StageTransfer._prepare_worker_frame(frame)
 
 
+async def _prepare_offloop(fn: Any, *args: Any) -> Any:
+    job = asyncio.get_running_loop().run_in_executor(None, fn, *args)
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # The executor cannot cancel a running decoder. Join its one
+        # invocation before releasing the admission or interpreter.
+        while not job.done():
+            with suppress(Exception, asyncio.CancelledError):
+                await asyncio.shield(job)
+        with suppress(Exception, asyncio.CancelledError):
+            job.result()
+        raise
+    except (ValueError, TypeError, KeyError, RuntimeError, OverflowError, IndexError, AttributeError, OSError) as exc:
+        raise ValueError(f"invalid external diffusion data: {exc}") from exc
+
+
+async def _prepare_glm(fn: Any, *args: Any) -> Any:
+    # Pillow can open a PNG successfully and raise SyntaxError on a
+    # malformed later chunk only when the image is copied or decoded.
+    try:
+        return await _prepare_offloop(fn, *args)
+    except SyntaxError as exc:
+        raise ValueError("invalid GLM image data") from exc
+
+
+@dataclass(frozen=True)
+class _PreparedImage:
+    source: Any
+    original: Any
+    sampling: Any
+    record: bytes
+    value: Any
+
+
 @dataclass(frozen=True)
 class DiffusionBinding:
     """Admission authority owned by a verified local pool, never by a prompt."""
@@ -77,6 +128,11 @@ class DiffusionBinding:
     optional: tuple[str, ...]
     outputs: tuple[str, ...]
     worker_origin: bytes | None
+    request_edge: Any = None
+
+    @property
+    def request_signature(self) -> str | None:
+        return self.request_edge.signature if self.request_edge is not None else None
 
     def _worker_handoff(
         self,
@@ -140,6 +196,31 @@ class DiffusionBinding:
             raise NativeKVHandoffError("lost native diffusion stage receipt")
         return prompt, {"stage_payload_receipt": receipt}
 
+    @property
+    def image_priors(self) -> bool:
+        return self.request_edge is not None and self.request_edge.image_priors
+
+    async def prepare_images(
+        self, source: StagePool, request: str, state: OrchestratorRequestState, prompt: Any
+    ) -> bytes | None:
+        from vllm_omni.engine.worker_stream import WorkerStream
+
+        streams = source._admission_streams(request, state)
+        if len(streams) != 1 or not isinstance(streams[0], WorkerStream) or streams[0].owner != request:
+            raise ValueError("missing GLM image admission")
+        original = state.prompt
+        record = await _prepare_glm(
+            self.request_edge.prepare_prompt,
+            prompt,
+            original,
+            streams[0].wire,
+            state.sampling_params_list[self.stage],
+            request if state.yield_stage_id == source.stage_id else None,
+        )
+        if state.prompt is not original or source._admission_streams(request, state) != streams:
+            raise ValueError("GLM source changed while preparing its handoff")
+        return record
+
     def _external_frame(self, msg: NextStageInputMessage) -> bytes | None:
         submit = msg.submit_kwargs or {}
         worker = self.worker_origin is not None
@@ -155,24 +236,32 @@ class DiffusionBinding:
         return frame if isinstance(frame, bytes) else None
 
     async def prepare_worker(self, msg: NextStageInputMessage) -> Any:
-        """The worker thread gets immutable bytes only, never a stream or deployment."""
+        """No stream or provider capability crosses to the preparation thread."""
         frame = self._external_frame(msg)
+        if self.image_priors:
+            from vllm_omni.worker.rust_full import _extension
+
+            original, source, record, sampling = (
+                msg.prompt,
+                msg.requests[0],
+                msg.native_source_record,
+                msg.sampling_params_list[self.stage],
+            )
+            if self.inputs or self.worker_origin is not None or original is None or record is None:
+                raise ValueError("missing or conflicting GLM source record")
+
+            def check() -> Any:
+                staged, receipt = _extension().StageTransfer._external_input(
+                    source, msg.request_id, self.stage, (), (), None, original
+                )
+                if receipt is not None:
+                    raise ValueError("unexpected connector receipt on GLM input")
+                return self.request_edge.resume_prompt(staged, original, sampling, record)
+
+            return _PreparedImage(source, original, sampling, record, await _prepare_glm(check))
         if frame is None:
             raise ValueError("missing external diffusion worker frame")
-        job = asyncio.get_running_loop().run_in_executor(None, _prepare_frame, frame)
-        try:
-            return await asyncio.shield(job)
-        except asyncio.CancelledError:
-            # The executor cannot cancel a running decoder. Join its one
-            # invocation before releasing the admission or interpreter.
-            while not job.done():
-                with suppress(Exception, asyncio.CancelledError):
-                    await asyncio.shield(job)
-            with suppress(Exception, asyncio.CancelledError):
-                job.result()
-            raise
-        except (ValueError, TypeError, KeyError, RuntimeError, OverflowError) as exc:
-            raise ValueError(f"invalid external diffusion data: {exc}") from exc
+        return await _prepare_offloop(_prepare_frame, frame)
 
     def admit_external(
         self,
@@ -184,6 +273,18 @@ class DiffusionBinding:
         from vllm_omni.worker.rust_full import _extension
 
         frame = self._external_frame(msg)
+        if self.image_priors:
+            if (
+                not isinstance(prepared, _PreparedImage)
+                or prepared.record != msg.native_source_record
+                or prepared.source is not msg.requests[0]
+                or prepared.original is not msg.prompt
+                or prepared.sampling is not msg.sampling_params_list[self.stage]
+            ):
+                raise ValueError("GLM source changed during validation")
+            return prepared.value, {}
+        if msg.native_source_record is not None:
+            raise ValueError("unexpected GLM source record")
         if frame is not (prepared.data if prepared is not None else None):
             raise ValueError("external worker payload changed during preparation")
         try:
@@ -203,7 +304,7 @@ class DiffusionBinding:
                     raise ValueError("no diffusion inputs were returned")
                 return staged, {}
             return staged, {"stage_payload_receipt": receipt}
-        except (ValueError, TypeError, KeyError, RuntimeError, OverflowError) as exc:
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, RuntimeError, OverflowError) as exc:
             raise ValueError(f"invalid external diffusion data: {exc}") from exc
 
 
@@ -222,7 +323,7 @@ def _rows(reply: Any, size: int) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: r["rank"])
 
 
-def _deployment(stage: Any, rank: int) -> dict[str, Any]:
+def _deployment(stage: Any, rank: int, request: Any = None) -> dict[str, Any]:
     from vllm_omni.distributed.omni_connectors.utils.ordered import SHM, STORES
 
     topology = stage.stage_pipeline_config
@@ -231,6 +332,8 @@ def _deployment(stage: Any, rank: int) -> dict[str, Any]:
     index = stage.stage_id
     size = int(stage.parallel_config.world_size)
     active = bool(spec)
+    if request is not None and active:
+        raise ValueError("Unexpected cache provider on a prompt-only edge")
     inputs = list(topology.stage_input_payload_keys)
     outputs = list(topology.stage_output_payload_keys)
     if (inputs or outputs) and (not active or not spec.get("wakeup_scope")):
@@ -251,12 +354,14 @@ def _deployment(stage: Any, rank: int) -> dict[str, Any]:
         "endpoint": active and rank == 0,
         "provider": spec.get("type"),
         "scope": spec.get("wakeup_scope"),
-        "source": index - 1 if inputs else None,
+        "source": index - 1 if inputs or (request is not None and config.get("engine_input_source")) else None,
         "target": index + 1 if outputs else None,
     }
 
 
-def _check_diffusion_worker(stage: Any, reports: Any, digest: str, native: Any) -> list[dict[str, Any]]:
+def _check_diffusion_worker(
+    stage: Any, reports: Any, digest: str, native: Any, request: Any = None
+) -> list[dict[str, Any]]:
     from vllm_omni.distributed.omni_connectors.utils.topology import same_topology
 
     width = int(stage.parallel_config.world_size)
@@ -267,7 +372,9 @@ def _check_diffusion_worker(stage: Any, reports: Any, digest: str, native: Any) 
         stats = row.get("stats")
         if not isinstance(deployment, dict) or type(deployment.get("authorized")) is not bool:
             raise RuntimeError("Missing diffusion endpoint ownership report")
-        expected = _deployment(stage, rank)
+        if row.get("edge") != (request.signature if request is not None else None):
+            raise RuntimeError("Mismatched diffusion request edge")
+        expected = _deployment(stage, rank, request)
         expected["authorized"] = deployment["authorized"]
         for edge, field in (("source", "inbound_identity"), ("target", "outbound_identity")):
             required = expected["endpoint"] and expected[edge] is not None
@@ -323,7 +430,7 @@ async def _seal(pool: Any, index: int, before: list[dict[str, Any]], sender: dic
 
 async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -> None:
     """Check every declared model edge, live endpoint and rank before admitting a request."""
-    from vllm_omni.distributed.omni_connectors.utils.topology import diffusion_routes
+    from vllm_omni.distributed.omni_connectors.utils.topology import diffusion_routes, request_graph
     from vllm_omni.worker.rust_full import NativeInputProcessor, _digest, _extension
     from vllm_omni.worker.rust_sender import check_sender_ranks, sender_settings
 
@@ -333,20 +440,34 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
     if getattr(native, "STAGE_TRANSFER_API_VERSION", None) != 1:
         raise RuntimeError("Missing native diffusion stage transfer ABI")
     digest = _digest(native)
-    routes = diffusion_routes(stages)
+    request = request_graph(stages)
+    edge = request[0] if request is not None else None
+    routes = diffusion_routes(stages) if edge is None else [None, None]
     hooks = native.engine_edge_counts()
     senders: dict[int, dict[str, Any]] = {}
     workers: dict[int, list[dict[str, Any]]] = {}
     for index, (pool, stage, route) in enumerate(zip(pools, stages, routes, strict=True)):
+        if (
+            edge is not None
+            and edge.image_priors
+            and (stage.scheduler_config.max_num_seqs != 1 or stage.cache_config.enable_prefix_caching)
+        ):
+            raise ValueError("Native GLM requires max_num_seqs=1 and disabled prefix caching")
         if pool.stage_id != index or pool.stage_type != stage.stage_type or list(pool.live_replica_ids()) != [0]:
             raise ValueError(f"Expected one local replica for diffusion graph stage {index}")
         client = pool.stage_client
         hook = client.custom_process_input_func
         path = stage.custom_process_input_func
+        # RequestEdge validates the pipeline's media requirements. Diffusion
+        # never runs the LLM preprocessor, so its client gets the original
+        # prompt directly and both metadata constructors set this flag false.
+        multimodal = (
+            False if edge is not None and stage.stage_type == "diffusion" else bool(stage.requires_multimodal_data)
+        )
         if (
             client.model_stage != stage.model_stage
             or list(client.engine_input_source or ()) != list(stage.input_sources)
-            or bool(getattr(client, "requires_multimodal_data", False)) != bool(stage.requires_multimodal_data)
+            or bool(getattr(client, "requires_multimodal_data", False)) != multimodal
             or getattr(client, "async_chunk_prewarm_payload_func", None) is not None
             or (hook is None) != (path is None)
             or (
@@ -361,7 +482,11 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
             raise ValueError(f"Mismatched diffusion graph processor or source at stage {index}")
         reports = await pool.collective_rpc(replica_id=0, method="get_omni_connector_coverage", timeout=30.0)
         if pool.stage_type == "diffusion":
-            workers[index] = _check_diffusion_worker(stage, reports, digest, native)
+            workers[index] = _check_diffusion_worker(stage, reports, digest, native, edge)
+        elif edge is not None:
+            from vllm_omni.worker.rust_request import check_request_ranks
+
+            check_request_ranks(edge, pool.stage_vllm_config, reports)
         else:
             actual, width, runtime, providers = sender_settings(native, pool.stage_vllm_config)
             if (
@@ -403,7 +528,12 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
             ):
                 raise ValueError(f"Conflicting diffusion providers or payload fields at stage {index}")
         binding = DiffusionBinding(
-            index, tuple(local["inputs"]), tuple(local["optional"]), tuple(local["outputs"]), origin
+            index,
+            tuple(local["inputs"]),
+            tuple(local["optional"]),
+            tuple(local["outputs"]),
+            origin,
+            edge,
         )
         existing = getattr(pools[index], "_native_diffusion_binding", None)
         if existing is not None and binding != existing:

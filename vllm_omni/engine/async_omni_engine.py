@@ -305,6 +305,13 @@ class AsyncOmniEngine(OmniEngineBase):
                 names = item if isinstance(item, Mapping) else dir(item)
                 if any(isinstance(key, str) and key.startswith("_") and key.endswith("_transfer") for key in names):
                     raise ValueError("Transfer fields are reserved for internal stage handoffs")
+            pools = getattr(self, "stage_pools", [])
+            if not entry_stage_id and len(pools) == 2:
+                binding = getattr(pools[1], "_native_diffusion_binding", None)
+                if binding is not None and getattr(binding, "image_priors", False) is True:
+                    # One canonical source feeds both the AR processor and
+                    # the subsequent VAE even if the caller edits its input.
+                    prompt = binding.request_edge.snapshot_prompt(prompt)
         trace_headers = capture_trace_headers(trace_headers)
         request_timestamp = float(arrival_time) if arrival_time is not None else time.time()
         effective_sampling_params_list: list[OmniSamplingParams] = (

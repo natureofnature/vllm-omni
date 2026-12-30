@@ -7,7 +7,7 @@
 
 use super::*;
 
-#[derive(FromPyObject)]
+#[derive(FromPyObject, serde::Serialize)]
 #[pyo3(from_item_all)]
 pub(super) struct Node {
     pub stage: u32,
@@ -28,7 +28,7 @@ impl Node {
         (&self.model_stage, &self.worker_type)
     }
 
-    fn accepts(&self, source: &Node, edge: &Edge) -> bool {
+    pub(super) fn accepts(&self, source: &Node, edge: &Edge) -> bool {
         let worker = edge.worker();
         if source.role() != edge.from
             || matches!(source.role(), ASR | JOY) && !source.multimodal

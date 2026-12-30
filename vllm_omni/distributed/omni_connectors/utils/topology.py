@@ -151,6 +151,38 @@ class ResolvedEdges:
         return {edge: spec for edge, spec in connectors.items() if edge in workers}
 
 
+def _request_node(stage: Any) -> dict[str, Any]:
+    pipeline = stage.stage_pipeline_config
+    kv = stage.connector_config.omni_kv_config or {}
+    role = "diffusion" if stage.stage_type == "diffusion" else stage.worker_type
+    return {
+        **_local_node(stage),
+        "worker_type": role,
+        "width": stage.parallel_config.world_size,
+        "tp": stage.parallel_config.tensor_parallel_size,
+        "collector": stage.cfg_kv_collect_func,
+        "send": kv.get("need_send_cache", False),
+        "receive": kv.get("need_recv_cache", False),
+        "per_sample": kv.get("per_sample_kv", False),
+        "payload": bool(
+            pipeline.stage_input_payload_keys
+            or pipeline.stage_input_optional_payload_keys
+            or pipeline.stage_output_payload_keys
+        ),
+    }
+
+
+def request_graph(stages: Sequence[Any]) -> tuple[Any, list[dict[str, Any]]] | None:
+    """Identify request-level transforms independently of ordered worker links."""
+    if len(stages) != 2 or _get(stages[0], "stage_type") != "llm" or _get(stages[1], "stage_type") != "diffusion":
+        return None
+    if not all(_get(s, "stage_pipeline_config") is not None for s in stages):
+        return None
+    nodes = [_request_node(stage) for stage in stages]
+    edge = import_module("_omni_shm").RequestEdge.resolve(nodes)
+    return (edge, nodes) if edge is not None else None
+
+
 def diffusion_routes(stages: Sequence[Any]) -> list[Any]:
     """Resolve full worker and engine edges from the declared local model graph."""
     if len(stages) < 2 or any(_get(stage, "stage_pipeline_config") is None for stage in stages):
@@ -197,6 +229,8 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
         if all(s.stage_type == "diffusion" for s in local_stages):
             return None
         validate_declarations({}, local_stages)
+        if request_graph(local_stages) is not None:
+            return ResolvedEdges((), frozenset({("0", "1")}))
         routes = diffusion_routes(local_stages)
         workers = tuple(
             (source, target, False)
@@ -292,6 +326,11 @@ def project_stage_topology(
     for edge in (getattr(transfer, "connectors", None) or {}).values():
         _untrusted(edge)
     validate_declarations({}, (*local_stages, stage))
+    if request := request_graph(local_stages):
+        _, nodes = request
+        if stage_id not in (0, 1) or stage is None or not same_topology(_request_node(stage), nodes[stage_id]):
+            raise ValueError("rust_full request stage differs from its declared local edge")
+        return {"extra": {"role": "none"}, TOPOLOGY: nodes}
     if _get(stage, "stage_type") == "diffusion" or any(
         _get(node, "stage_type") == "diffusion" for node in local_stages
     ):

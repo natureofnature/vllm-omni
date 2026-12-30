@@ -53,9 +53,16 @@ def sender_rank(parallel: Any, route: Any) -> tuple[int, int]:
     width = getattr(parallel, "tensor_parallel_size", 1)
     if width == 1 and not route.worker_to_diffusion:
         return 0, 1
+    if not route.worker_to_diffusion:
+        raise ValueError("rust_full requires TP=PP=1 outside a verified full-payload sender")
+    return local_tp_rank(parallel)
+
+
+def local_tp_rank(parallel: Any) -> tuple[int, int]:
+    """Read a complete local tensor-parallel group from the actual worker."""
+    width = getattr(parallel, "tensor_parallel_size", 1)
     if (
-        not route.worker_to_diffusion
-        or type(width) is not int
+        type(width) is not int
         or width < 1
         or any(
             getattr(parallel, attr, 1) != 1

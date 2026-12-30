@@ -2895,3 +2895,15 @@ def test_failed_deferred_draft_is_not_retried(monkeypatch):
         runner.take_draft_token_ids()
     readback.assert_not_called()
     assert runner.take_draft_token_ids() == "tokens"
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA required")
+def test_glm_device_prior_cuda(monkeypatch):
+    from tests.worker.test_rust_glm_images import _check_device_prior
+
+    native = pytest.importorskip("_omni_shm")
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", "rust_full")
+    with torch.cuda.stream(torch.cuda.Stream()):
+        _check_device_prior(native, "cuda")

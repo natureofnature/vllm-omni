@@ -82,7 +82,10 @@ _PACKED_TYPES = (PackedOutputSnapshot, NativePackedOutputSnapshot)
 
 
 def _snapshot_backend(runner: object) -> ModuleType | None:
-    if getattr(getattr(runner, "_omni_data_plane", None), "backend", None) == "rust_full":
+    if (
+        getattr(getattr(runner, "_omni_data_plane", None), "backend", None) == "rust_full"
+        or getattr(runner, "_native_request_edge", None) is not None
+    ):
         return import_module("_omni_shm")
     return None
 
@@ -345,6 +348,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
             # Discard it without clearing metadata already bound to live requests.
             flush_pending_metadata(())
         if not dummy_run:
+            if (images := getattr(self, "_native_glm_images", None)) is not None:
+                images.step(scheduler_output)
             self._handle_kv_transfer_pre(scheduler_output)
         previous_state = self.execute_model_state if not dummy_run else None
         output = super().execute_model(
@@ -460,6 +465,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
         text_hidden, multimodal_outputs = self.model_state.postprocess_model_output(
             raw_output, input_batch, self.req_states
         )
+        if (images := getattr(self, "_native_glm_images", None)) is not None:
+            multimodal_outputs = images.collect(self.encoder_cache, input_batch, multimodal_outputs) or {}
         # Per-request hidden-state opt-in (RL teacher rollouts): slice the
         # logits-consumed tensor now, while input_batch still reflects this
         # step's schedule; OmniAsyncOutput owns the D2H copy.

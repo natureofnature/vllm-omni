@@ -335,6 +335,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._validate_parallel_support()
         self._hidden_state_req_ids = set()
         self._omni_data_plane: OmniRunnerDataPlane | RustFullDataPlane | None
+        self._native_request_edge: Any = None
         self._omni_connector_probe = None
         if not rust_full_enabled() and os.environ.get("VLLM_OMNI_CONNECTOR_TRIPWIRES") == "1":
             from benchmarks.distributed.omni_connectors.worker_tripwires import WorkerTripwires
@@ -344,7 +345,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             )
         try:
             if rust_full_enabled():
-                self._omni_data_plane = RustFullDataPlane(self.vllm_config, self.model_config)
+                from vllm_omni.worker.rust_request import request_edge
+
+                self._native_request_edge = request_edge(self.vllm_config)
+                self._omni_data_plane = (
+                    None
+                    if self._native_request_edge is not None
+                    else RustFullDataPlane(self.vllm_config, self.model_config)
+                )
             elif uses_native_mrv2_data_plane(self.model_config):
                 self._omni_data_plane = OmniRunnerDataPlane(self.vllm_config, self.model_config)
             else:

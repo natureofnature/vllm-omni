@@ -128,6 +128,18 @@ def _release_runner_shm_resources(worker: Any, request_ids: list[str]) -> int:
 def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, input_queue: Any = None) -> bool:
     """Bind the TP1 in-process runner control plane directly to its scheduler."""
     strict = os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
+    if strict:
+        from vllm_omni.worker.rust_request import bind_request_ranks, request_edge
+
+        edge = request_edge(getattr(model_executor, "vllm_config", None))
+        if edge is not None:
+            if (
+                getattr(scheduler, "_native_data_plane", False)
+                or getattr(scheduler, "input_coordinator", None) is not None
+            ):
+                raise RuntimeError("A native request edge cannot own a scheduler data plane or input coordinator")
+            bind_request_ranks(model_executor, edge)
+            return False
     driver_worker = getattr(model_executor, "driver_worker", None)
     worker = getattr(driver_worker, "worker", None)
     runner = getattr(worker, "model_runner", None)

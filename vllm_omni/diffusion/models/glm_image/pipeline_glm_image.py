@@ -90,6 +90,11 @@ def get_glm_image_pre_process_func(od_config: OmniDiffusionConfig):
         if "additional_information" not in prompt:
             prompt["additional_information"] = {}
 
+        native_sizes = None
+        if getattr(od_config, "_native_request_graph", None) is not None and not request.is_dummy_run():
+            from vllm_omni.worker.rust_full import _extension
+
+            native_sizes = _extension().GlmImagePriors.sizes(prompt, request.sampling_params)
         if raw_image is None:
             # Text-to-image mode, no preprocessing needed
             return request
@@ -104,8 +109,10 @@ def get_glm_image_pre_process_func(od_config: OmniDiffusionConfig):
         preprocessed = []
         height, width = None, None
 
-        for img in images:
-            if isinstance(img, PIL.Image.Image):
+        for index, img in enumerate(images):
+            if native_sizes is not None:
+                img_h, img_w = native_sizes[index]
+            elif isinstance(img, PIL.Image.Image):
                 img_h, img_w = img.size[::-1]  # PIL is (width, height)
             else:
                 img_h, img_w = img.shape[:2]
@@ -123,7 +130,7 @@ def get_glm_image_pre_process_func(od_config: OmniDiffusionConfig):
                 height, width = img_h, img_w
 
         # Store in request
-        prompt["additional_information"]["preprocessed_image"] = processed  # type: ignore
+        prompt["additional_information"]["preprocessed_image"] = preprocessed if native_sizes is not None else processed  # type: ignore
         prompt["additional_information"]["prompt_image"] = images  # type: ignore
         request.prompt = prompt
         if request.sampling_params.height is None:
@@ -711,6 +718,27 @@ class GlmImagePipeline(nn.Module, DiffusionPipelineProfilerMixin, SupportsCompon
             img = first_prompt.get("additional_information", {}).get("preprocessed_image")
             if img is not None:
                 preprocessed_images = [img]
+            if (
+                getattr(getattr(self, "od_config", None), "_native_request_graph", None) is not None
+                and not is_dummy_warmup
+            ):
+                from vllm_omni.worker.rust_full import _extension
+
+                sizes = _extension().GlmImagePriors.sizes(first_prompt, req.sampling_params)
+                if sizes or img is not None:
+                    if not sizes or not isinstance(img, list) or len(sizes) != len(img):
+                        raise ValueError("missing GLM source condition")
+                    # VaeImageProcessor returns a one-item batch. The VAE
+                    # path below inserts the batch axis itself.
+                    preprocessed_images = []
+                    for prepared, shape in zip(img, sizes, strict=True):
+                        if (
+                            prepared.ndim != 4
+                            or tuple(prepared.shape[:2]) != (1, 3)
+                            or tuple(prepared.shape[-2:]) != tuple(shape)
+                        ):
+                            raise ValueError("GLM conditioning size differs from its source grid")
+                        preprocessed_images.append(prepared[0])
 
         # Priority: prompt dict (from ar2diffusion) > sampling_params
         # ar2diffusion returns adjusted height/width that matches prior_token_ids

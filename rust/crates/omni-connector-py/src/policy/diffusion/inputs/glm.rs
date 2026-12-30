@@ -23,27 +23,207 @@ fn size(
     }
 }
 
-fn source_image<'py>(media: &Bound<'py, PyAny>) -> PyResult<(bool, Bound<'py, PyAny>)> {
+fn images<'py>(media: &Bound<'py, PyAny>) -> PyResult<(bool, Bound<'py, PyAny>)> {
     let py = media.py();
     if mapping(media)? {
         for key in ["image", "img2img", "images"] {
             let value = get(media, key)?;
             if !value.is_none() {
-                let present = key != "images" || value.is_truthy()?;
-                let first = if let Ok(rows) = value.cast::<PyList>() {
-                    if rows.is_empty() {
-                        py.None().into_bound(py)
-                    } else {
-                        rows.get_item(0)?
-                    }
-                } else {
-                    value
-                };
-                return Ok((present, first));
+                return Ok((
+                    key != "images" || !value.is_instance_of::<PyList>() || !value.is_empty()?,
+                    value,
+                ));
             }
         }
     }
     Ok((false, py.None().into_bound(py)))
+}
+
+pub(in crate::policy) mod images;
+pub(in crate::policy) mod record;
+
+/// Called before AR input processing and before the request can queue.
+/// Own the canonical image objects and the fields used by the handoff.
+pub(in crate::policy) fn snapshot<'py>(
+    original: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyAny>> {
+    if original.is_instance_of::<PyString>() {
+        return Ok(original.clone());
+    }
+    let out = as_prompt(original.py(), Some(original))?.copy()?;
+    for key in [
+        "modalities",
+        "mm_processor_kwargs",
+        "additional_information",
+    ] {
+        if let Some(value) = out.get_item(key)? {
+            if value.is_instance_of::<PyDict>() || value.is_instance_of::<PyList>() {
+                out.set_item(key, value.call_method0("copy")?)?;
+            }
+        }
+    }
+    if let Some(source) = source_images(&out)? {
+        let media = PyDict::new(original.py());
+        media.set_item("image", source)?;
+        out.set_item("multi_modal_data", media)?;
+    }
+    Ok(out.into_any())
+}
+
+/// Reuse the installed AR model's input boundary. GLM aliases img2img
+/// to image. The vLLM base parser owns orientation, palette/alpha and
+/// the distinction between image pixels and embeddings.
+fn source_pixels<'py>(image: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+    use pyo3::sync::PyOnceLock;
+    static PARSER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    static PROCESSOR: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let py = image.py();
+    let parser = PARSER.get_or_try_init(py, || {
+        py.import("vllm.multimodal.parse")?
+            .getattr("MultiModalDataParser")?
+            .call0()
+            .map(Bound::unbind)
+    })?;
+    let media = PyDict::new(py);
+    media.set_item("image", image)?;
+    let prepared = parser
+        .bind(py)
+        .call_method1("parse_mm_data", (media,))?
+        .get_item("image")?
+        .call_method0("get_processor_data")?;
+    let rows = get(&prepared, "images")?;
+    if rows.is_none() {
+        return Err(bad(
+            "native GLM requires pixels and does not support image embeddings",
+        ));
+    }
+    let pil = py.import("PIL.Image")?;
+    let class = pil.getattr("Image")?;
+    let mut sources = Vec::new();
+    for row in rows.try_iter()? {
+        let row = row?;
+        if row.is_instance(&class)? {
+            if !row.getattr("mode")?.eq("RGB")? {
+                return Err(bad("GLM parser did not return RGB image data"));
+            }
+            sources.push(row);
+            continue;
+        }
+        // Diffusers expects float tensors/arrays in [0,1], whereas GLM's
+        // AR processor consumes uint8 [0,255] and infers CHW/HWC itself.
+        // Canonical RGB PIL is lossless on the diffusion wire. This
+        // conversion never runs for ordinary PIL inputs.
+        let dtype = row.getattr("dtype")?;
+        if !dtype.eq(py.import("numpy")?.getattr("dtype")?.call1(("uint8",))?)?
+            && !dtype.eq(py.import("torch")?.getattr("uint8")?)?
+        {
+            return Err(bad("native GLM requires uint8 image pixels"));
+        }
+        let processor = PROCESSOR.get_or_try_init(py, || {
+            py.import("transformers.models.glm_image.image_processing_glm_image")?
+                .getattr("GlmImageImageProcessor")?
+                .call0()
+                .map(Bound::unbind)
+        })?;
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("do_convert_rgb", true)?;
+        let rgb = processor
+            .bind(py)
+            .call_method("process_image", (row,), Some(&kwargs))?;
+        let [channels, h, w] = rgb.getattr("shape")?.extract::<[usize; 3]>()?;
+        if channels != 3
+            || h == 0
+            || w == 0
+            || !rgb
+                .getattr("dtype")?
+                .eq(py.import("torch")?.getattr("uint8")?)?
+        {
+            return Err(bad("GLM processor returned an unsupported image layout"));
+        }
+        let array = rgb
+            .call_method0("cpu")?
+            .call_method1("permute", (1, 2, 0))?
+            .call_method0("numpy")?;
+        sources.push(pil.call_method1("fromarray", (array,))?);
+    }
+    if sources.is_empty() {
+        return Err(bad("empty GLM source image list"));
+    }
+    if sources.len() == 1 && !image.is_instance_of::<PyList>() {
+        return Ok(sources.remove(0));
+    }
+    Ok(PyList::new(py, sources)?.into_any())
+}
+
+fn source_images<'py>(original: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let prompt = as_prompt(original.py(), Some(original))?;
+    let media = get(&prompt, "multi_modal_data")?;
+    let (present, image) = images(&media)?;
+    if mapping(&media)? {
+        let mut names = 0;
+        for key in ["image", "img2img", "images"] {
+            if !get(&media, key)?.is_none() {
+                names += 1;
+            }
+        }
+        if names > 1 {
+            return Err(bad("ambiguous GLM image aliases"));
+        }
+    }
+    let modes = get(&prompt, "modalities")?;
+    if !present && modes.is_instance_of::<PyList>() && modes.contains("img2img")? {
+        return Err(bad("GLM image editing requires source images"));
+    }
+    if !present {
+        return Ok(None);
+    }
+    source_pixels(&image).map(Some)
+}
+
+/// Verify the AR receipt before attaching any image to the installed
+/// consumer. Standalone hooks still accept the ungrouped public payload.
+pub(in crate::policy) fn attach_image(
+    out: &Bound<'_, PyDict>,
+    original: &Bound<'_, PyAny>,
+    stream: &str,
+) -> PyResult<()> {
+    let source = source_images(original)?;
+    let extra = get(out, "extra")?.cast_into::<PyDict>()?;
+    let frames = get(&extra, "_prior_frames")?;
+    let priors = get(&extra, "prior_token_image_ids")?;
+    if source.is_none() && frames.is_none() && priors.is_none() {
+        return Ok(());
+    }
+    let image = source.ok_or_else(|| bad("missing GLM source image"))?;
+    if frames.is_none() || priors.is_none() || priors.len()? != 1 {
+        return Err(bad("missing or ambiguous GLM source image or prior"));
+    }
+    let n = image.cast::<PyList>().map_or(1, |v| v.len());
+    let packed = priors.get_item(0)?;
+    let images::Manifest {
+        grids,
+        fingerprints,
+        priors,
+    } = images::check_frames(&frames, &packed, stream, n)?;
+    extra.del_item("_prior_frames")?;
+    extra.set_item("prior_token_image_ids", priors)?;
+    extra.set_item(
+        "source_image_fingerprints",
+        images::pixels(&image, &grids, &fingerprints)?,
+    )?;
+    extra.set_item("prior_image_grids", grids)?;
+    extra.set_item(
+        "prior_image_fingerprints",
+        fingerprints
+            .iter()
+            .map(|d| d.map(usize::from))
+            .collect::<Vec<_>>(),
+    )?;
+
+    let media = PyDict::new(original.py());
+    media.set_item("image", image)?;
+    out.set_item("multi_modal_data", media)?;
+    Ok(())
 }
 
 fn ids<'py>(
@@ -154,7 +334,7 @@ pub(super) fn build<'py>(call: Call<'_, 'py>) -> PyResult<Payload<'py>> {
     let height = size(call, &prompt, "height", "target_h")?;
     let width = size(call, &prompt, "width", "target_w")?;
     let media = get(&prompt, "multi_modal_data")?;
-    let (present, image) = source_image(&media)?;
+    let (present, image) = images(&media)?;
     let modes = get(&prompt, "modalities")?;
     let mut mm = attr(&source, "multimodal_output")?;
     let fallback = !mm.is_truthy()?;
@@ -182,6 +362,12 @@ pub(super) fn build<'py>(call: Call<'_, 'py>) -> PyResult<Payload<'py>> {
     };
     let extra = PyDict::new(py);
     extra.set_item("prior_token_ids", prior)?;
+    if mm.is_truthy()? && mapping(&mm)? {
+        let frames = get(&get(&mm, "ids")?, "prior_frames")?;
+        if !frames.is_none() {
+            extra.set_item("_prior_frames", frames)?;
+        }
+    }
     extra.set_item(
         "prior_token_image_ids",
         prior_images(&torch, &raw, fallback)?,
@@ -192,7 +378,16 @@ pub(super) fn build<'py>(call: Call<'_, 'py>) -> PyResult<Payload<'py>> {
     out.set_item("width", width)?;
     out.set_item("extra", extra)?;
     if call.multimodal && media.is_truthy()? {
-        out.set_item("pil_image", image)?;
+        let first = if let Ok(rows) = image.cast::<PyList>() {
+            if rows.is_empty() {
+                py.None().into_bound(py)
+            } else {
+                rows.get_item(0)?
+            }
+        } else {
+            image
+        };
+        out.set_item("pil_image", first)?;
     }
     forward_options(&prompt, &out)?;
     Ok(Some(out))

@@ -86,6 +86,10 @@ class OmniWorkerMixin:
 
     def get_omni_connector_coverage(self) -> dict[str, Any] | None:
         """Observe the active transport and outstanding work outside timed phases."""
+        if getattr(self.model_runner, "_native_request_edge", None) is not None:
+            from vllm_omni.worker.rust_request import request_coverage
+
+            return request_coverage(self.model_runner)
         plane = getattr(self.model_runner, "_omni_data_plane", None)
         if plane is None:
             return None

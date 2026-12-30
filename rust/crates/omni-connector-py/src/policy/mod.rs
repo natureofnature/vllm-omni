@@ -28,6 +28,8 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bridge::aura::judge::register(module)?;
     minicpm::register(module)?;
     module.add_class::<registry::StageRoute>()?;
+    module.add_class::<registry::RequestEdge>()?;
+    module.add_class::<diffusion::inputs::glm::images::GlmImagePriors>()?;
     module.add_class::<Compiled>()?;
     module.add_class::<InputPolicy>()?;
     module.add_function(wrap_pyfunction!(registry::check_topology, module)?)?;

@@ -26,7 +26,7 @@ import os
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import lru_cache
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -2210,6 +2210,11 @@ class GlmImageForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP
 
         return list(image_embeddings_list), prior_token_info
 
+    def bind_glm_image_priors(self, images: Any) -> None:
+        """After warmup, keep each source prior with its cached embedding."""
+        self._prior_token_cache = None
+        self._native_glm_images = images
+
     def embed_multimodal(
         self,
         **kwargs: object,
@@ -2266,6 +2271,10 @@ class GlmImageForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP
 
         # Process images through vision encoder and get VQ-VAE tokens
         image_embeddings, prior_token_info = self._process_image_input(image_input)
+        if (images := getattr(self, "_native_glm_images", None)) is not None:
+            return images.attach(
+                image_embeddings, prior_token_info["ids"]["prior_image"], image_input["image_grid_thw"]
+            )
 
         # Cache prior_token_info for retrieval in forward()
         # This is needed because vLLM doesn't pass pixel_values to forward
