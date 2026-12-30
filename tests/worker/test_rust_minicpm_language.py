@@ -311,6 +311,9 @@ async def test_shipped_profiles_use_one_physical_edge_and_require_prewarm_bindin
         planes, pools = _open(stages, configs, stack)
         await verify_rust_full_stages(pools)
         assert not planes[0]._route.needs_transport
+        if mode != "duplex" or not stream:
+            with pytest.raises(RuntimeError, match="resumable"):
+                planes[0].register_request(_duplex_admission("r", "wire"))
         assert planes[1]._route.inbound is None
         assert planes[1]._route.outbound == planes[2]._route.inbound == (1, 2)
         assert pools[1].stage_client.custom_process_input_func.path == path
@@ -770,3 +773,150 @@ def test_late_duplicate_acceptance_cannot_consume_newer_admission(native):
     a.accepted()
     assert accepted is states[KEY] and accepted.condition_seq == 1
     assert set(states) == {KEY, "duplex"}
+
+
+def _duplex_admission(rid, stream, seq=None):
+    from vllm import SamplingParams
+
+    from vllm_omni.core.sched.output import OmniNewRequestData
+    from vllm_omni.engine.duplex.contracts import DuplexFence
+    from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
+    from vllm_omni.engine.orchestrator import build_engine_core_request_from_tokens
+    from vllm_omni.request import OmniRequest
+
+    tokens = [1, 2, 3, 4]
+    prompt = (
+        {"prompt_token_ids": tokens}
+        if seq is None
+        else build_duplex_append_prompt(
+            request_id=rid,
+            fence=DuplexFence("session", 3, 7),
+            seq=seq,
+            turn_seq=seq,
+            payload={"type": "text", "text_token_ids": [seq]},
+            final=False,
+            session_config={},
+            runtime_config={},
+            prompt_token_ids=tokens,
+            model_fields={},
+        )
+    )
+    wire = build_engine_core_request_from_tokens(rid, prompt, SamplingParams(stop_token_ids=[9]), resumable=True)
+    wire.external_req_id = stream
+    request = OmniRequest.from_engine_core_request(wire, block_hasher=None)
+    data = OmniNewRequestData.from_request(request, (), tokens)
+    assert data.resumable and data.external_req_id == stream
+    return data
+
+
+@pytest.mark.parametrize("profile", ["minicpmo_4_5", "minicpmo_5_5_audio"])
+def test_duplex_language_admits_repeated_segments_without_codec_ownership(native, monkeypatch, profile):
+    from uuid import uuid4
+
+    from tests.worker import test_rust_minicpm as codec
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+
+    monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "duplex")
+    stages, transfer = _stages(profile, True)
+    configs = _project(stages, transfer)
+    with ExitStack() as stack:
+        (source, sender, receiver), _ = _open(stages, configs, stack)
+        sid = uuid4().hex
+        for value in (2, 5):
+            source.register_request(_duplex_admission("r", sid, value))
+            row = {"latent": torch.tensor([value])}
+            output = codec._output([row])
+            source.reserve_output(output)
+            source.publish_output(output)
+            assert output.inter_stage_outputs is None and output.pooler_output == [row]
+        final = _duplex_admission("r", sid)
+        final.resumable = False
+        source.register_request(final)
+        assert source.request_terminal({"r"}) == 0
+        source.abort_requests({"r"})
+        assert source.coverage()["endpoint"] is source.coverage()["producer"] is None
+        assert not source.pumps_alive()
+        with pytest.raises(ValueError, match="no engine-only resumable commits"):
+            source.commit_resumable_outputs([object()])
+
+        stream = uuid4().hex
+        ready: list = []
+        receiver.set_omni_connector_output_sink(ready.append)
+        sender.register_request(_duplex_admission("r", stream))
+        receiver.register_receivers([OmniChunkRecvHandle("decoder", stream)])
+        output = codec._output([codec._duplex_delta(15, 16, turn_end=True)], tokens=[[9]])
+        sender.reserve_output(output)
+        sender.publish_output(output)
+        sender.drain_outputs()
+        codec.endpoint_tests._until(lambda: bool(ready))
+        assert not ready[0].permanent_recv_failures
+        packet = receiver.pop_local_stage_payload("decoder")
+        assert packet["codes"]["audio"].flatten().tolist()[-2:] == [15, 16]
+        assert packet["meta"]["stream_finished"] and packet["meta"]["turn_end"]
+        assert sender.coverage()["endpoint"]["sent"] == 1
+        assert not packet["meta"]["finished"]
+        receiver.update_pending_generation_recv_hold(["decoder"], set())
+        sender.request_terminal({"r"})
+        sender.drain_outputs()
+        codec.endpoint_tests._until(lambda: len(ready) == 2)
+        assert ready[-1].chunk_finished_req_ids == {"decoder"}
+        assert sender.coverage()["endpoint"]["sent"] == receiver.coverage()["endpoint"]["received"] == 2
+        receiver.abort_requests({"decoder"})
+
+
+def test_duplex_language_rechecks_late_worker_ownership_and_stop(native):
+    from collections import UserDict
+
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+    from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS, RETURN_STAGE_PAYLOAD_KEY
+    from vllm_omni.engine.serialization import serialize_additional_information
+
+    local, transfer = _stages("minicpmo_4_5", True)
+    with ExitStack() as stack:
+        (source, *_), _ = _open(local, _project(local, transfer), stack)
+        row = _duplex_admission("r", "wire", 1)
+        source.register_request(row)
+        for invalid in (0, 1, None, "true"):
+            row.resumable = invalid
+            with pytest.raises(RuntimeError, match="invalid resumable"):
+                source.register_request(row)
+        for flag in (True, False):
+            row = _duplex_admission("r", "wire", 2)
+            row.resumable = flag
+            tags: object
+            for tags in (
+                {RETURN_STAGE_PAYLOAD_KEY: True},
+                serialize_additional_information({RETURN_STAGE_PAYLOAD_KEY: True}),
+                {ASYNC_CHUNK_PREWARM_NS + ".ref_audio": torch.ones(1)},
+                {"_stage_payload_transfer": {}},
+            ):
+                row.additional_information = tags
+                with pytest.raises(RuntimeError, match="worker payloads"):
+                    source.register_request(row)
+            row.additional_information = None
+            row.payload_sender_info = {"stage": 0}
+            with pytest.raises(RuntimeError, match="worker payloads"):
+                source.register_request(row)
+            row.payload_sender_info = None
+            malformed: object
+            for malformed in ([("_stage_payload_transfer", {})], UserDict({"_stage_payload_transfer": {}})):
+                row.additional_information = malformed
+                with pytest.raises(RuntimeError, match="invalid duplex language additional information"):
+                    source.register_request(row)
+            row.additional_information = {}
+            row.model_intermediate_buffer = {"codes": {"audio": torch.ones(1)}}
+            with pytest.raises(RuntimeError, match="worker payloads"):
+                source.register_request(row)
+        with pytest.raises(ValueError, match="no incoming"):
+            source.register_receivers([OmniChunkRecvHandle("r", "wire")])
+        source.close()
+        with pytest.raises(RuntimeError, match="stopping"):
+            source.register_request(_duplex_admission("r", "wire", 3))
+
+
+def test_duplex_language_requires_current_route_descriptor(native, monkeypatch):
+    from vllm_omni.worker import rust_full
+
+    monkeypatch.setattr(native, "StageRoute", object)
+    with pytest.raises(RuntimeError, match="duplex language admission"):
+        rust_full._extension()

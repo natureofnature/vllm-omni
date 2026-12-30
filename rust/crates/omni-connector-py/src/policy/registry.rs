@@ -1395,6 +1395,23 @@ impl StageRoute {
         self.inbound().is_some() || self.outbound().is_some()
     }
 
+    /// A duplex language request remains on the engine across input appends.
+    /// The codec producer starts on the following talker stage.
+    #[getter]
+    fn duplex_language(&self) -> bool {
+        self.stage == 0
+            && self.async_chunk
+            && self.engine_source
+            && self.projection.as_ref().is_some_and(|p| {
+                p.node.session == "duplex"
+                    && p.outgoing
+                        .and_then(|link| link.edge.input())
+                        .is_some_and(|input| {
+                            std::ptr::eq(input, &MINI45) || std::ptr::eq(input, &MINI55)
+                        })
+            })
+    }
+
     /// A pure text prompt edge has no worker pumps or transport even
     /// when tensor-parallel workers produce its engine output.
     #[getter]

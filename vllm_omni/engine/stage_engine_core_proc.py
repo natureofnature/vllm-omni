@@ -320,10 +320,21 @@ class StageEngineCoreProc(EngineCoreProc):
                 raise ValueError("misrouted native replica worker ID")
         elif stamp is not None:
             raise ValueError("native replica grant reached an unverified worker")
+        # Sender contacts go to receiver handles, not scheduled model
+        # rows. Check this wire-only field before a segment can be merged
+        # into an existing session and lose its provenance.
+        sender_info = getattr(request, "payload_sender_info", None)
+        if sender_info is not None and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
+            model = self.vllm_config.model_config
+            if model.stage_id == 0 and getattr(model, "session_mode", "turn") == "duplex":
+                from vllm_omni.worker.rust_full import _extension, _stage_route
+
+                if _stage_route(_extension(), model).duplex_language:
+                    raise ValueError("duplex language input cannot own worker payloads")
         scheduler_request, current_wave = super().preprocess_add_request(request)
         scheduler_request.additional_information = request.additional_information
         scheduler_request.external_req_id = getattr(request, "external_req_id", request.request_id)
-        scheduler_request.payload_sender_info = getattr(request, "payload_sender_info", None)
+        scheduler_request.payload_sender_info = sender_info
         # Lift the client-side extra_args opt-in onto the typed field here:
         # frontends that build a plain EngineCoreRequest (input processors,
         # run-request ingestion) never see the omni wire field.

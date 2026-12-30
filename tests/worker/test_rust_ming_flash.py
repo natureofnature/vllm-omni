@@ -251,7 +251,7 @@ def test_thinker_executes_and_aborts_without_connector(two_request_ar_runner, na
         assert not any(worker._omni_connector_probe.snapshot()["counts"].values())
 
 
-def _scheduler(cfg):
+def _scheduler(cfg, scheduler_type=None):
     from vllm.config import CacheConfig, ObservabilityConfig, SchedulerConfig
     from vllm.config.ec_manager_config import EncoderCacheManagerConfig
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -282,7 +282,7 @@ def _scheduler(cfg):
     cfg.max_in_flight_tokens = 4096
     cfg.is_mm_encoder_only = False
     cfg.profiler_config = SimpleNamespace(profiler=None)
-    return OmniGenerationScheduler(cfg, KVCacheConfig(8, [], []), None, block_size=16)
+    return (scheduler_type or OmniGenerationScheduler)(cfg, KVCacheConfig(8, [], []), None, block_size=16)
 
 
 @pytest.mark.asyncio

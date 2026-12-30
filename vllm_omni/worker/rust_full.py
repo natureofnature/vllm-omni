@@ -23,6 +23,8 @@ from vllm.logger import init_logger
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane, uses_native_resumable_speech
+from vllm_omni.core.sched.output import OmniNewRequestData
+from vllm_omni.data_entry_keys import ASYNC_CHUNK_PREWARM_NS, returns_stage_payload
 from vllm_omni.distributed.omni_connectors.utils.ordered import (
     SDK_PROVIDERS,
     SHM,
@@ -32,6 +34,7 @@ from vllm_omni.distributed.omni_connectors.utils.ordered import (
     describe_links,
 )
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, verified_nodes, worker_graph
+from vllm_omni.engine import AdditionalInformationPayload
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_omni.worker.rust_sender import sender_rank
 from vllm_omni.worker.warmup import is_warmup_request
@@ -91,6 +94,8 @@ def _extension() -> Any:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
     if getattr(native, "POLICY_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
+    if not hasattr(native.StageRoute, "duplex_language"):
+        raise RuntimeError("Incompatible rust_full extension (duplex language admission required)")
     if getattr(native, "RUNTIME_PROVIDER_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (ordered provider ABI 1 required)")
     return native
@@ -363,6 +368,7 @@ class RustFullDataPlane:
 
         self._replica_owner = worker_owner(native, vllm_config, model_config)
         self._route = _stage_route(native, model_config)
+        self._duplex_language = self._route.duplex_language
         self._rank, self._width = sender_rank(vllm_config.parallel_config, self._route)
         self.tp_sender = self._width > 1
         self.tp_follower = self._rank != 0
@@ -600,8 +606,36 @@ class RustFullDataPlane:
             raise RuntimeError("rust_full cannot register requests before scheduler binding")
         if self._transport:
             self._producer.register_request(request)
-        elif self._stopping or getattr(request, "resumable", False):
-            raise RuntimeError("rust_full engine stage cannot register a stopped or resumable request")
+        elif self._stopping:
+            raise RuntimeError("rust_full engine stage is stopping")
+        elif self._duplex_language:
+            # Duplex appends carry model input, never a worker transfer.
+            # Recheck the final (non-resumable) update as well.
+            if type(request) is not OmniNewRequestData or type(request.resumable) is not bool:
+                raise RuntimeError("invalid resumable language request")
+            info = request.additional_information
+            tags = info.entries if isinstance(info, AdditionalInformationPayload) else info
+            if info is not None and not isinstance(tags, dict):
+                raise RuntimeError("invalid duplex language additional information")
+            # The framework's append envelope carries the session and model
+            # fields under duplex, not a prior worker's codec output.
+            buffer = request.model_intermediate_buffer
+            if (
+                getattr(request, "payload_sender_info", None) is not None
+                or returns_stage_payload(info)
+                or (
+                    buffer is not None
+                    and (not isinstance(buffer, dict) or buffer.keys() - {"request_id", "global_request_id", "duplex"})
+                )
+                or any(
+                    key == "_stage_payload_transfer" or key.partition(".")[0] == ASYNC_CHUNK_PREWARM_NS
+                    for key in tags or {}
+                    if isinstance(key, str)
+                )
+            ):
+                raise RuntimeError("duplex language input cannot own worker payloads")
+        elif getattr(request, "resumable", False):
+            raise RuntimeError("rust_full engine stage cannot register a resumable request")
 
     def register_receivers(self, handles: list[Any]) -> None:
         if self.awaiting_start:
