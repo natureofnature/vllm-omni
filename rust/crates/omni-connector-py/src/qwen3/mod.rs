@@ -27,6 +27,7 @@ pub(crate) mod prompt;
 mod thinker;
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(prompt::prewarm_prompt_length, module)?)?;
     module.add_class::<Qwen3Policy>()
 }
 

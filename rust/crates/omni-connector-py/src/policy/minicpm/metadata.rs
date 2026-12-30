@@ -95,7 +95,13 @@ pub(super) struct Segment<'py> {
 
 impl<'py> Segment<'py> {
     pub fn read(torch: Torch<'_, 'py>, step: &Step<'_, 'py>) -> PyResult<Self> {
-        let meta = get(step.output, "meta")?;
+        let mut meta = step.output.py().None().into_bound(step.output.py());
+        if delta::mapping(step.output)? {
+            let candidate = get(step.output, "meta")?;
+            if delta::mapping(&candidate)? {
+                meta = candidate;
+            }
+        }
         let integer = |key| scalar(&get(&meta, key)?);
         let flag = |key| integer(key).map(|value| value.unwrap_or(0) != 0);
         let native = flag("native_duplex")?;

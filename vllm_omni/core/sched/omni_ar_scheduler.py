@@ -38,6 +38,7 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
 from vllm_omni.core.sched.pd_rotation import LocalPDRotator
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
+from vllm_omni.core.sched.rust_prompt import apply_prompt_plan, bind_prompt_planner
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
@@ -267,6 +268,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._rust_prompt_planner = bind_prompt_planner(self.vllm_config.model_config)
         policy_path = getattr(self.vllm_config.model_config, "scheduler_window_policy", None)
         if isinstance(policy_path, str) and policy_path:
             self._window_policy = resolve_obj_by_qualname(policy_path)()
@@ -2845,6 +2847,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _update_native_streaming_prompt(self, session: Request, payload: dict[str, Any]) -> bool | None:
         """Delegate streaming prompt policy to the stage's payload processor."""
+        if not hasattr(self, "_rust_prompt_planner"):
+            self._rust_prompt_planner = bind_prompt_planner(self.vllm_config.model_config)
+        if self._rust_prompt_planner is not None:
+            return apply_prompt_plan(
+                self._rust_prompt_planner,
+                session,
+                payload,
+                self.max_model_len,
+                self._streaming_sample_room(),
+                self.hash_block_size,
+                getattr(self, "num_hash_lookahead_tokens", 0),
+            )
         if not hasattr(self, "_native_prompt_hook"):
             path = getattr(self.vllm_config.model_config, "custom_process_next_stage_input_func", None)
             processor = resolve_obj_by_qualname(path) if path else None

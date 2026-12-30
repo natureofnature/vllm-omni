@@ -11,7 +11,7 @@ const ASSISTANT: i64 = 77091;
 
 /// Match the Talker prompt layout. Every user turn contributes its entire
 /// span; the final assistant turn contributes nine fixed control tokens.
-pub(super) fn prompt_len(prompt: &[i64], output_len: usize) -> PyResult<usize> {
+pub(crate) fn prompt_len(prompt: &[i64], output_len: usize) -> PyResult<usize> {
     let mut starts = prompt
         .iter()
         .enumerate()
@@ -29,6 +29,23 @@ pub(super) fn prompt_len(prompt: &[i64], output_len: usize) -> PyResult<usize> {
         }
     }
     Ok(total)
+}
+
+/// Size the initial placeholder using the same rule as Talker. Preserve
+/// the orchestrator's fallback for malformed prompts such as a final
+/// im_start without a role. No input here belongs to a live token cursor.
+#[pyfunction]
+pub(super) fn prewarm_prompt_length(prompt: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let size = prompt
+        .extract::<Vec<i64>>()
+        .and_then(|ids| prompt_len(&ids, 0));
+    match size {
+        Ok(value) => Ok(value.max(1)),
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyIndexError>(prompt.py()) => {
+            Ok(prompt.len()?.max(1))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Default)]

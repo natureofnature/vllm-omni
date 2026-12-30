@@ -494,3 +494,33 @@ def test_rejects_incompatible_worker_role_mode_and_left_context(native, path):
             native.StagePolicy(path, SimpleNamespace(), model, {})
     with pytest.raises(ValueError, match="codec chunk config"):
         _policy(native, path, codec_left_context_frames=-1)
+
+
+@pytest.mark.parametrize("with_ranges", [False, True])
+def test_full_materialization_preserves_every_step_mask(native, _pair, with_ranges):
+    with _running(native, _pair, FULL) as (sender, tx, rx):
+        sender.register_request(admission())
+        rx.register("decoder", "s")
+        for index, valid in enumerate([True, False, True]):
+            row = {"codes.audio": torch.tensor([[index + 1]]), "meta.codec_frame_valid": torch.tensor([valid])}
+            opts = {"full_payload_token_ranges": {"r": (index, index + 1)}} if with_ranges else {}
+            _publish(sender, _output([row], **opts))
+        sender.request_terminal({"r"})
+        sender.drain_outputs()
+        assert not sender.drain_failures()
+        endpoint_tests._until(lambda: rx.counters()["received"] == 1)
+        assert tx.counters()["submitted"] == 1
+        packet = rx.full_inputs()["decoder"]
+        assert packet["codes"]["audio"].tolist() == [4218] * 3 + [1, 3]
+        assert packet["meta"]["codec_chunk_frames"] == 2
+
+
+@pytest.mark.parametrize(
+    "data", [None, {"meta": [5], "codes": {"audio": [42]}}, [[1, 2], torch.tensor([3])], torch.tensor([4])]
+)
+@pytest.mark.parametrize("path", [STREAM, UNIT])
+def test_non_mapping_terminal_rows_have_no_duplex_metadata(native, data, path):
+    from vllm_omni.model_executor.models.minicpmo_4_5 import MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
+
+    assert MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK == 26
+    _compare(native, path, [(_request("wire"), data, True)])

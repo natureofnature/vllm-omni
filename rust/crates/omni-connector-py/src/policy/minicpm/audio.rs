@@ -207,7 +207,26 @@ impl PrewarmPolicy {
                 Ok(None)
             }
             Err(err) if err.is_instance_of::<PyException>(prompt.py()) => {
-                ERRORS.fetch_add(1, Relaxed);
+                if ERRORS.fetch_add(1, Relaxed) == 0 {
+                    let py = prompt.py();
+                    // The reference is optional and may carry private audio.
+                    // Log the error class only. Logging must never prevent
+                    // dispatch of the ordinary placeholder.
+                    let _ = py
+                        .import("logging")
+                        .and_then(|module| {
+                            module.call_method1("getLogger", ("vllm_omni.rust_full.prewarm",))
+                        })
+                        .and_then(|logger| {
+                            logger.call_method1(
+                                "debug",
+                                (
+                                    "MiniCPM-o Code2Wav prewarm skipped (%s)",
+                                    err.get_type(py).name()?,
+                                ),
+                            )
+                        });
+                }
                 Ok(None)
             }
             Err(err) => Err(err),

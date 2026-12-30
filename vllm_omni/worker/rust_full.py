@@ -63,6 +63,8 @@ def _extension() -> Any:
         "StagePolicy",
         "InputPolicy",
         "PrewarmPolicy",
+        "PromptPlanner",
+        "prewarm_prompt_length",
         "prewarm_counts",
         "pack_minicpm_handoff",
         "unpack_minicpm_handoff",
@@ -852,6 +854,16 @@ def _valid_transport(report: dict[str, Any], required: bool) -> bool:
     )
 
 
+def _verify_prewarm(native: Any, expected: str | None, prewarm: Any) -> None:
+    # The declared binding must exist even in full mode. Whether a given
+    # streaming placeholder includes a voice remains request-dependent.
+    if prewarm is None:
+        if expected is not None:
+            raise ValueError("Missing declared rust_full prewarm payload processor")
+    elif type(prewarm) is not native.PrewarmPolicy or prewarm.processor != expected:
+        raise ValueError("Unsupported rust_full prewarm payload processor")
+
+
 async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[Any] = ()) -> None:
     """Validate the resolved model graph and installed workers before admission."""
     if any(pool.stage_type == "diffusion" for pool in pools):
@@ -878,11 +890,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         sources.append(list(client.engine_input_source or ()))
         route = _stage_route(native, pool.stage_vllm_config.model_config, graph)
         prewarm = getattr(client, "async_chunk_prewarm_payload_func", None)
-        if not (
-            (prewarm is None and route.prewarm is None)
-            or (type(prewarm) is native.PrewarmPolicy and prewarm.processor == route.prewarm)
-        ):
-            raise ValueError("Unsupported rust_full prewarm payload processor")
+        _verify_prewarm(native, route.prewarm, prewarm)
         routes.append(route)
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     descriptions = []

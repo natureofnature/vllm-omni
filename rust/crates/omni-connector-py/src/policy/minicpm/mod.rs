@@ -9,6 +9,7 @@ mod delta;
 mod metadata;
 mod packet;
 mod stream;
+mod window;
 
 use super::{attr, ops::*, Config, InputTransform, Payload, StagePolicy, Step};
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
@@ -29,6 +30,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(audio::pack_minicpm_handoff, module)?)?;
     module.add_function(wrap_pyfunction!(audio::unpack_minicpm_handoff, module)?)?;
     module.add_class::<audio::PrewarmPolicy>()?;
+    module.add_class::<window::PromptPlanner>()?;
     module.add_function(wrap_pyfunction!(audio::prewarm_counts, module)?)?;
     Ok(())
 }
