@@ -277,7 +277,7 @@ def publish(plane, native, item, req_ids):
         if native:
             plane.reserve_output(item)
         else:
-            plane.reserve_outputs(item.req_ids)
+            item._native_output_admissions = plane.reserve_outputs(item.req_ids)
         plane.publish_output(item)
 
 

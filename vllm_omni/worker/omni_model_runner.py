@@ -615,7 +615,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             if isinstance(plane, RustFullDataPlane):
                 plane.reserve_output(output)
             else:
-                plane.reserve_outputs(output.req_ids)
+                output._native_output_admissions = plane.reserve_outputs(output.req_ids)
 
     def _attach_native_data_plane_signals(self, output: Any) -> Any:
         plane = getattr(self, "_omni_data_plane", None)

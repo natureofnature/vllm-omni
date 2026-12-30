@@ -55,6 +55,9 @@ class _NativeRequestState:
     # own output (cancel, error or a parked close), so the runner has no
     # finish reason. MiniCPM-o duplex Talkers only end this way.
     aborted: bool = False
+    # Carries no model state. A segment append keeps this identity, a new
+    # admission never does, even if both internal and external IDs repeat.
+    admission: object = field(default_factory=object, compare=False, repr=False)
 
     def accept_tokens(self, token_ids: list[int]) -> None:
         """Fence publications past the sampled stop, before scheduler ACK.
@@ -118,6 +121,7 @@ class _NativeRequestState:
 @dataclass(frozen=True)
 class _NativeOutputBatch:
     req_ids: list[str]
+    admissions: Mapping[str, object]
     inter_stage_outputs: list[Any | None] | None
     sampled_token_ids: list[list[int]] | None
     perf_chunks: dict[str, tuple[int, int]] | None = None
@@ -307,6 +311,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 assert isinstance(batch, _NativeOutputBatch)
                 self.complete_outputs(
                     req_ids=batch.req_ids,
+                    admissions=batch.admissions,
                     inter_stage_outputs=batch.inter_stage_outputs,
                     sampled_token_ids=batch.sampled_token_ids,
                     perf_chunks=batch.perf_chunks,
@@ -319,9 +324,13 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._native_output_queue.task_done()
 
     def publish_output(self, output: OmniModelRunnerOutput) -> None:
-        """Enqueue a materialized batch and remove transported output aliases."""
+        """Publish the runner's tagged output once and remove transported aliases.
+
+        Untagged direct outputs can only refer to the current admission.
+        """
         inter_stage_outputs = getattr(output, "inter_stage_outputs", None)
         req_ids = list(output.req_ids)
+        admissions = getattr(output, "_native_output_admissions", None)
         sampled = getattr(output, "sampled_token_ids", None)
         if getattr(self, "_native_resumable", False) and self._can_send:
             # Materialization precedes scheduler consumption. Keep tensor
@@ -329,9 +338,13 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             eligible = []
             perf_chunks = getattr(output, "_duplex_perf_chunks", None) or {}
             with self._native_output_lock:
+                if admissions is None:
+                    admissions = self._output_admissions(req_ids)
                 uncommitted_perf_chunks = self._uncommitted_perf_chunks_map()
                 for index, req_id in enumerate(req_ids):
                     if req_id in self._uncommitted_payloads:
+                        if not self._admitted(req_id, admissions):
+                            continue
                         payload = inter_stage_outputs[index] if inter_stage_outputs is not None else None
                         self._uncommitted_payloads[req_id].append(payload)
                         uncommitted_perf_chunks.setdefault(req_id, deque()).append(perf_chunks.get(req_id))
@@ -344,6 +357,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             queued_payloads = inter_stage_outputs
         self.enqueue_outputs(
             req_ids=req_ids,
+            admissions=admissions,
             inter_stage_outputs=queued_payloads,
             sampled_token_ids=sampled,
             perf_chunks=output._duplex_perf_chunks,
@@ -351,6 +365,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             full_payload_prefix_cache_keys=getattr(output, "full_payload_prefix_cache_keys", None),
         )
         # Clear only after enqueueing succeeds: the queue retains the payload.
+        if hasattr(output, "_native_output_admissions"):
+            del output._native_output_admissions
         # Keep independent pooling results and inline output without a send path.
         if inter_stage_outputs is not None and output.pooler_output is inter_stage_outputs and self._can_send:
             output.pooler_output = None
@@ -373,15 +389,20 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         perf_chunks: dict[str, tuple[int, int]] | None = None,
         full_payload_token_ranges: dict[str, tuple[int, int]] | None = None,
         full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None,
+        admissions: Mapping[str, object] | None = None,
     ) -> None:
-        """Transfer one completed model batch to the ordered output worker."""
+        """Queue a reserved batch, or bind an unreserved direct call at enqueue."""
         self._raise_output_error()
         if self._native_output_closed:
             raise RuntimeError("native output worker is closed")
         if not req_ids:
             return
+        if admissions is None:
+            with self._native_output_lock:
+                admissions = self._output_admissions(req_ids)
         batch = _NativeOutputBatch(
             req_ids=req_ids,
+            admissions=admissions,
             inter_stage_outputs=inter_stage_outputs,
             sampled_token_ids=sampled_token_ids,
             perf_chunks=perf_chunks,
@@ -479,7 +500,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 # Only the connector sender can commit materialized outputs.
                 self._uncommitted_payloads.setdefault(req_id, deque())
                 self._uncommitted_perf_chunks_map().setdefault(req_id, deque())
-            if req_id not in self._uncommitted_payloads:
+            if previous is None:
                 self._native_outputs_in_flight.pop(req_id, None)
             self._native_terminal_pending.discard(req_id)
             info = getattr(request_data, "additional_information", None)
@@ -489,6 +510,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._native_requests[req_id] = _NativeRequestState(
                     request_id=req_id,
                     external_req_id=external_req_id,
+                    admission=previous.admission if previous is not None else object(),
                     skip_chunk_send=skip_chunk_send,
                     prompt_token_ids=list(getattr(request_data, "prompt_token_ids", None) or []),
                     additional_information=info,
@@ -589,13 +611,31 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     self._native_terminal_pending.discard(commit.request_id)
                     self._cleanup_finished_entries([commit.request_id])
 
-    def reserve_outputs(self, req_ids: list[str]) -> None:
-        """Keep request state alive until deferred runner outputs are consumed."""
+    def _output_admissions(self, req_ids: list[str]) -> dict[str, object]:
+        return {
+            req_id: state.admission for req_id in req_ids if (state := self._native_requests.get(req_id)) is not None
+        }
+
+    def _admitted(self, req_id: str, admissions: Mapping[str, object]) -> bool:
+        state = self._native_requests.get(req_id)
+        return state is not None and state.admission is admissions.get(req_id)
+
+    def reserve_outputs(self, req_ids: list[str]) -> dict[str, object]:
+        """Hold the current admissions until deferred publication.
+
+        The runner attaches the returned map to its output before materialization.
+        Direct callers deferring work across scheduler updates must pass this map
+        unchanged to enqueue_outputs or complete_outputs. Untagged calls bind
+        to the current requests at entry and cannot identify a previous owner.
+        """
         self._raise_output_error()
         # Native TP executors materialize async output on the replying leader
-        # only. A peer rank never completes a deferred publication hold.
+        # only. Peer ranks take no holds, but a synchronous result can
+        # still update that rank's local token accounting.
         if not self.is_data_transfer_rank():
-            return
+            with self._native_output_lock:
+                return self._output_admissions(req_ids)
+        admissions = {}
         with self._native_output_lock:
             for req_id in dict.fromkeys(req_ids):
                 state = self._native_requests.get(req_id)
@@ -603,7 +643,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     continue
                 if self._uses_resumable_commits(state.resumable) and req_id not in self._uncommitted_payloads:
                     continue
+                admissions[req_id] = state.admission
                 self._native_outputs_in_flight[req_id] += 1
+        return admissions
 
     def _release_output_reservation(self, req_id: str) -> None:
         """Release one output hold while the caller holds the native output lock."""
@@ -723,10 +765,38 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         perf_chunks: dict[str, tuple[int, int]] | None = None,
         full_payload_token_ranges: dict[str, tuple[int, int]] | None = None,
         full_payload_prefix_cache_keys: dict[str, frozenset[str]] | None = None,
+        admissions: Mapping[str, object] | None = None,
     ) -> int:
-        """Commit one deferred output batch, then release its lifecycle holds."""
+        """Commit a reserved batch, or bind a synchronous direct call at entry."""
         send_lock_held = False
         with self._native_output_lock:
+            if admissions is None:
+                admissions = self._output_admissions(req_ids)
+            elif any(not self._admitted(r, admissions) for r in req_ids) or (
+                # A resumable row can leave the batch before enqueue. Its
+                # stale perf tag alone would disable deferral for a sibling.
+                perf_chunks and any(not self._admitted(r, admissions) for r in perf_chunks)
+            ):
+                # An abort can overtake the materializer or the output queue.
+                # Only compact on a mismatch, keeping all row indices aligned.
+                keep = [i for i, req_id in enumerate(req_ids) if self._admitted(req_id, admissions)]
+                if not keep:
+                    return self._emit_ready_terminals()
+                req_ids = [req_ids[i] for i in keep]
+                if inter_stage_outputs is not None:
+                    inter_stage_outputs = [inter_stage_outputs[i] for i in keep if i < len(inter_stage_outputs)]
+                if sampled_token_ids is not None:
+                    sampled_token_ids = [sampled_token_ids[i] for i in keep if i < len(sampled_token_ids)]
+                if perf_chunks:
+                    perf_chunks = {r: perf_chunks[r] for r in req_ids if r in perf_chunks}
+                if full_payload_token_ranges:
+                    full_payload_token_ranges = {
+                        r: full_payload_token_ranges[r] for r in req_ids if r in full_payload_token_ranges
+                    }
+                if full_payload_prefix_cache_keys:
+                    full_payload_prefix_cache_keys = {
+                        r: full_payload_prefix_cache_keys[r] for r in req_ids if r in full_payload_prefix_cache_keys
+                    }
             entries, finished_req_ids = self._build_chunk_entries(
                 req_ids=req_ids,
                 inter_stage_outputs=inter_stage_outputs,
@@ -751,9 +821,13 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if send_lock_held:
                 self._native_send_lock.release()
         with self._native_output_lock:
-            self._cleanup_finished_entries(finished_req_ids)
+            # Releasing send ordering may let an abort and readmission win.
+            # The per-ID count belongs exclusively to the current admission.
+            if finished_req_ids:
+                self._cleanup_finished_entries([r for r in finished_req_ids if self._admitted(r, admissions)])
             for req_id in dict.fromkeys(req_ids):
-                self._release_output_reservation(req_id)
+                if self._admitted(req_id, admissions):
+                    self._release_output_reservation(req_id)
             return emitted + self._emit_ready_terminals()
 
     def register_receivers(self, handles: list[Any]) -> None:
@@ -1085,6 +1159,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 with self._state_lock():
                     if req_id in self._failed_send_req_ids():
                         self._pending_full_payload_send.pop(req_id, None)
+                # A resumable EOS commit can retire this admission while
+                # later model steps are still reserved. They now have no
+                # right to release a hold, even on a prewarmed successor.
+                self._native_outputs_in_flight.pop(req_id, None)
                 self._uncommitted_payloads.pop(req_id, None)
                 getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
                 self._paused_chunk_receivers.discard(req_id)
