@@ -487,14 +487,20 @@ impl Producer {
         let py = extra.py();
         let stage = model_config.getattr("stage_id")?.extract::<u32>()?;
         let parallel = attr(vllm_config, "parallel_config")?;
+        let streaming = attr(model_config, "async_chunk")?.is_truthy()?;
+        let direct_shm = !extra.contains("runtime_links")?;
         let mut synchronous_terminal = false;
         for axis in ["tensor_parallel_size", "pipeline_parallel_size"] {
             let width = attr(&parallel, axis)?;
             if !width.is_none() && !width.eq(1)? {
+                let width = width.extract::<usize>()?;
                 if axis == "tensor_parallel_size"
-                    && width.extract::<usize>()? > 1
+                    && width > 1
                     && sender.as_ref().is_some_and(|(route, rank)| {
-                        *rank == 0 && route.get().permits_sender(stage, processor)
+                        *rank == 0
+                            && route
+                                .get()
+                                .permits_sender(stage, processor, width, streaming, direct_shm)
                     })
                 {
                     synchronous_terminal = true;
@@ -505,7 +511,6 @@ impl Producer {
                 ));
             }
         }
-        let streaming = attr(model_config, "async_chunk")?.is_truthy()?;
         let session = attr(model_config, "session_mode")?;
         let resumable = streaming
             && (session.is_none() || session.eq("turn")?)
@@ -774,7 +779,7 @@ impl Producer {
                 // producer's last host copy has returned. Check the endpoint
                 // first; a claimed receiver-only terminal supersedes that copy.
                 let receiver = if self.role.synchronous_terminal {
-                    None // The validated H3 TP sender has no inbound edge.
+                    None // A validated TP sender has no inbound edge.
                 } else {
                     self.endpoint.get().prewarmed(&req)?
                 };

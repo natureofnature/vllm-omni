@@ -18,6 +18,7 @@ from tests.engine import test_duplex_orchestrator as duplex
 from tests.worker import test_rust_full as full
 from tests.worker import test_rust_ming_flash as flash
 from tests.worker import test_rust_minicpm_language as mini
+from tests.worker import test_rust_tp_sources as ranks
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
@@ -32,10 +33,15 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("profile", ["minicpmo_4_5", "minicpmo_5_5_audio"])
-async def test_registered_duplex_appends_and_final_stop(native, monkeypatch, profile):
+@pytest.mark.parametrize("tp", [False, True])
+async def test_registered_duplex_appends_and_final_stop(native, monkeypatch, profile, tp):
     monkeypatch.setenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", "duplex")
-    local, transfer = mini._stages(profile, True)
-    configs = mini._project(local, transfer)
+    if tp:
+        deployed = "minicpmo_4_5_8x4090" if profile == "minicpmo_4_5" else profile
+        _, configs = ranks._configs(deployed, False)
+    else:
+        local, transfer = mini._stages(profile, True)
+        configs = mini._project(local, transfer)
     cfg = configs[0]
     cfg.model_config.max_model_len = 4096
     cfg.use_v2_model_runner = True
@@ -61,10 +67,16 @@ async def test_registered_duplex_appends_and_final_stop(native, monkeypatch, pro
     plugin = MiniCPMO55DuplexPlugin(duplex._encode_audio) if profile.endswith("audio") else None
     orch, clients, rpc, _ = duplex._build(stages=3, plugin=plugin)
     with ExitStack() as stack:
-        plane = full._plane(cfg, stack)
-        runner = full._runner(plane)
-        runner.vllm_config = cfg
-        runner.model_config = cfg.model_config
+        if tp:
+            executor, workers = ranks._simulate(monkeypatch, stack, cfg)
+            ranks.sender.start(executor)
+            runners = [w.model_runner for w in workers]
+            assert len(runners) == (4 if profile == "minicpmo_4_5" else 2)
+        else:
+            runner = full._runner(full._plane(cfg, stack))
+            runner.vllm_config = cfg
+            runner.model_config = cfg.model_config
+            runners = [runner]
         try:
             orch.stage_pools[0]._stage_vllm_config = cfg
             # No pretrained tokenizer on this CPU fixture. Supply a unit
@@ -86,7 +98,8 @@ async def test_registered_duplex_appends_and_final_stop(native, monkeypatch, pro
                 fields = fresh.model_intermediate_buffer["duplex"]
                 assert fields["seq"] == seq and fields["payload"] and fields["session_config"]
                 assert fields["runtime_config"]["ref_audio_data"]
-                runner._prepare_native_data_plane(scheduled)
+                for runner in runners:
+                    runner._prepare_native_data_plane(scheduled)
                 token = req.sampling_params.stop_token_ids[0]
                 result = OmniModelRunnerOutput(
                     req_ids=[req.request_id], sampled_token_ids=[[token]], sampled_token_ids_materialized=True
@@ -98,9 +111,10 @@ async def test_registered_duplex_appends_and_final_stop(native, monkeypatch, pro
             scheduler.add_request(admit(wire))
             final = scheduler.schedule()
             assert not final.chunk_commits
-            runner._prepare_native_data_plane(final)
+            for runner in runners:
+                runner._prepare_native_data_plane(final)
+                assert runner._omni_data_plane.coverage()["quiescent"]
             assert not scheduler.requests
-            assert plane.coverage()["quiescent"]
             for flag in (True, False):
                 wire.resumable = flag
                 wire.payload_sender_info = {"source_host": "127.0.0.1", "source_port": 51099}

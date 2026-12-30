@@ -50,6 +50,7 @@ def _deploy(native, monkeypatch, stack):
         width = stage.parallel_config.tensor_parallel_size
         cfg.parallel_config.tensor_parallel_size = width
         cfg.kv_transfer_config = None
+        cfg.cache_config = stage.cache_config
         cfg.parallel_config.prefill_context_parallel_size = 1
         cfg.model_config.max_model_len = 4096
         metadata = bridge.extract_stage_metadata_from_omni_stage_config(stage)
@@ -108,6 +109,7 @@ async def test_shipped_text_prompt_rank_ownership_and_single_handoff(native, mon
             for report in reports:
                 assert report["endpoint"] is None and not report["pumps"]
                 assert report["carrier"] == "engine" and report["output_rank"] == 0
+                assert report["snapshot"] == ("rust" if report["rank"] == report["stage"] == 0 else "none")
                 assert report["tripwires"]["enabled"] and not any(report["tripwires"]["counts"].values())
         msg = admissions._add(1)
         msg.prompt.additional_information = None
@@ -236,12 +238,17 @@ def test_thinker_executes_and_aborts_without_connector(two_request_ar_runner, na
         d = _deploy(native, monkeypatch, stack)
         worker = d.workers[0][rank].model_runner
         ar = two_request_ar_runner
+        ar._native_output_role = worker._native_output_role
         # Undo the CPU step's snapshot stubs before the worker probe closes.
         step = stack.enter_context(monkeypatch.context())
         staged, scheduled, _ = bridge._execute_two_rows(ar, step, worker)
-        result = staged.get_output()
-        assert result.omni_connector_output is None
-        assert result.sampled_token_ids == [[1], [2]]
+        if rank == 0:
+            result = staged.get_output()
+            assert result.omni_connector_output is None
+            assert result.sampled_token_ids == [[1], [2]]
+        else:
+            assert staged is None
+        ar.postprocess_sampled.assert_called_once()
         scheduled.num_scheduled_tokens = {}
         scheduled.finished_req_ids = {"a", "b"}
         scheduled.discarded_req_ids = {"b"}
@@ -431,3 +438,22 @@ def test_generation_constructor_failure_restores_tripwires(native, monkeypatch):
     with pytest.raises(RuntimeError, match="dummy generation buffer"):
         OmniGenerationModelRunner(config)
     assert flash.thinker2talker_token_only is builder
+
+
+def test_prompt_cache_guard_only_applies_to_multi_rank_sources(native, monkeypatch):
+    from vllm_omni.worker.rust_request import request_edge
+    from vllm_omni.worker.rust_sender import bind_output_role
+
+    with ExitStack() as stack:
+        d = _deploy(native, monkeypatch, stack)
+        source, target = d.configs
+        assert source.cache_config.enable_prefix_caching is False
+        source.cache_config.enable_prefix_caching = True
+        with pytest.raises(ValueError, match="TP source output"):
+            request_edge(source)
+        source.parallel_config.tensor_parallel_size = 1
+        for config in (source, target):
+            config.cache_config.enable_prefix_caching = True
+            assert request_edge(config).width == 1
+            role = bind_output_role(SimpleNamespace(vllm_config=config), 0)
+            assert role.rank == 0 and not role.follower

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sys
+from functools import partial
 from typing import Any
 
 from vllm.logger import init_logger
@@ -14,7 +15,7 @@ from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replic
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, worker_graph
 from vllm_omni.worker.rust_full import _digest, _extension, enabled
 from vllm_omni.worker.rust_prompt import PromptStage, check_prompt_ranks, prompt_coverage, prompt_stage
-from vllm_omni.worker.rust_sender import local_tp_rank
+from vllm_omni.worker.rust_sender import bind_output_role, local_tp_rank
 
 logger = init_logger(__name__)
 
@@ -113,9 +114,11 @@ def request_coverage(runner: Any) -> dict[str, Any]:
     return dict(_header(edge, rank, native), cache=cache)
 
 
-def _request_report(worker: Any) -> dict[str, Any]:
+def _request_report(worker: Any, *, output_rank: int | None = None) -> dict[str, Any]:
     runner = getattr(worker, "worker", worker).model_runner
     edge = runner._native_request_edge
+    if isinstance(edge, PromptStage) and output_rank is not None:
+        bind_output_role(runner, output_rank)
     if edge.cache:
         runner._ensure_kv_transfer_manager()
     if edge.image_priors and getattr(runner, "_native_glm_images", None) is None:
@@ -202,13 +205,21 @@ def bind_request_ranks(executor: Any, edge: Any) -> None:
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
     width = edge.width if isinstance(edge, PromptStage) else edge.source_tp
+    output_rank = 0
     if isinstance(executor, MultiprocExecutor):
-        if executor.world_size != width or executor.local_world_size != width or executor.output_rank != 0:
+        output_rank = executor.output_rank
+        if (
+            executor.world_size != width
+            or executor.local_world_size != width
+            or type(output_rank) is not int
+            or output_rank != 0
+        ):
             raise RuntimeError("Native request edges require local TP with output rank zero")
     elif not isinstance(executor, UniProcExecutor) or width != 1:
         raise RuntimeError("Native request edges require a local executor")
     try:
-        reports = executor.collective_rpc(_request_report, timeout=45)
+        report = partial(_request_report, output_rank=output_rank) if isinstance(edge, PromptStage) else _request_report
+        reports = executor.collective_rpc(report, timeout=45)
         check_request_ranks(edge, executor.vllm_config, reports)
     except BaseException:
         if edge.cache:

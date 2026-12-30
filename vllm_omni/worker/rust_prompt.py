@@ -11,7 +11,7 @@ from typing import Any
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replica_id
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology
 from vllm_omni.worker.rust_full import _digest, _extension, _stage_route, _valid_probe, enabled
-from vllm_omni.worker.rust_sender import local_tp_rank
+from vllm_omni.worker.rust_sender import OutputRole, local_tp_rank, local_width, validate_output_options
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,7 @@ class PromptStage:
     cache = False
     image_priors = False
 
-    def report(self, rank: int, native: Any, digest: str) -> dict[str, Any]:
+    def report(self, rank: int, native: Any, digest: str, output_rank: int = 0) -> dict[str, Any]:
         stage = self.route.stage
         return {
             "runtime": (stage, "rust_full", None, None),
@@ -31,14 +31,12 @@ class PromptStage:
             "rank": rank,
             "size": self.width,
             "replica_id": 0,
-            # Required executor selection. bind_request_ranks checks the live
-            # output_rank on the engine before collecting worker reports.
-            "output_rank": 0,
+            "output_rank": output_rank,
             "model_stage": self.route.model_stage,
             "processor": self.route.prompt_handoff,
             "topology": self.route.topology(),
             "carrier": "engine",
-            "snapshot": "none" if stage else "rust",
+            "snapshot": "rust" if not stage and rank == output_rank else "none",
             "extension_sha256": digest,
             "policy_abi": native.POLICY_API_VERSION,
             "snapshot_abi": native.SNAPSHOT_API_VERSION,
@@ -55,7 +53,8 @@ def prompt_stage(config: Any, graph: list[dict[str, Any]]) -> PromptStage | None
     if route.prompt_handoff is None:
         return None
     spec = model.stage_connector_config
-    width = config.parallel_config.tensor_parallel_size
+    width = local_width(config.parallel_config)
+    validate_output_options(config, width)
     if (
         sys.platform != "linux"
         or bool(getattr(model, "supports_native_mrv2_data_plane", False))
@@ -67,8 +66,6 @@ def prompt_stage(config: Any, graph: list[dict[str, Any]]) -> PromptStage | None
         or not graph[0]["multimodal"]
         or spec.get("name") is not None
         or not same_topology(spec.get("extra"), {"role": "none", "stage_id": route.stage})
-        or type(width) is not int
-        or width < 1
         or (route.stage == 1 and width != 1)
     ):
         raise ValueError("invalid engine-only text stage")
@@ -82,11 +79,13 @@ def prompt_coverage(runner: Any, edge: PromptStage, native: Any) -> dict[str, An
 
     stage = edge.route.stage
     rank, width = local_tp_rank(runner.vllm_config.parallel_config)
+    bound = getattr(runner, "_native_output_role", None)
     live = request_edge(runner.vllm_config)
     if (
         not enabled()
         or not isinstance(live, PromptStage)
         or not same_topology(live.route.topology(), edge.route.topology())
+        or bound != OutputRole(rank, width, 0)
         or width != edge.width
         or get_omni_replica_id() != 0
         or not isinstance(runner, OmniGenerationModelRunner if stage else OmniARModelRunner)
@@ -97,7 +96,7 @@ def prompt_coverage(runner: Any, edge: PromptStage, native: Any) -> dict[str, An
         raise RuntimeError("invalid engine-only worker ownership")
     probe = getattr(runner, "_omni_connector_probe", None)
     return dict(
-        edge.report(rank, native, _digest(native)),
+        edge.report(rank, native, _digest(native), bound.output_rank),
         tripwires=probe.snapshot() if probe is not None else {"enabled": False, "counts": {}},
     )
 

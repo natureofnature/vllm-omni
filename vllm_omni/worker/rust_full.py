@@ -36,7 +36,7 @@ from vllm_omni.distributed.omni_connectors.utils.ordered import (
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, verified_nodes, worker_graph
 from vllm_omni.engine import AdditionalInformationPayload
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
-from vllm_omni.worker.rust_sender import sender_rank
+from vllm_omni.worker.rust_sender import OutputRole, sender_rank, source_width, verify_sender_reports
 from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
@@ -96,6 +96,8 @@ def _extension() -> Any:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
     if not hasattr(native.StageRoute, "duplex_language"):
         raise RuntimeError("Incompatible rust_full extension (duplex language admission required)")
+    if not hasattr(native.StageRoute, "source_tp"):
+        raise RuntimeError("Incompatible rust_full extension (TP source routes required)")
     if getattr(native, "RUNTIME_PROVIDER_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (ordered provider ABI 1 required)")
     return native
@@ -132,7 +134,7 @@ def _connector_extra(config: Any, stage: int, route: Any, sender_tp: int = 1) ->
             raise ValueError("atomic_chunk_shm applies only to SHM links")
     elif name != SHM:
         raise ValueError("rust_full store providers require explicit runtime_links")
-    allowed_width = sender_tp if route.worker_to_diffusion else 1
+    allowed_width = sender_tp if route.worker_to_diffusion or sender_tp == route.source_tp else 1
     if ranks and (int(ranks.get("from_tp", allowed_width)) != allowed_width or int(ranks.get("to_tp", 1)) != 1):
         raise ValueError("rust_full connector rank mapping disagrees with the stage")
     if extra.get("implementation", "rust") != "rust":
@@ -148,7 +150,7 @@ def _connector_extra(config: Any, stage: int, route: Any, sender_tp: int = 1) ->
 def _validate(vllm_config: Any, model: Any) -> tuple[int, str]:
     parallel = vllm_config.parallel_config
     if sys.platform != "linux" or getattr(parallel, "pipeline_parallel_size", 1) != 1:
-        raise ValueError("rust_full requires Linux and TP=PP=1")
+        raise ValueError("rust_full requires Linux and PP=1")
     if not uses_native_mrv2_data_plane(model):
         raise ValueError("rust_full requires the native MRv2 data plane")
     if not model.async_chunk and getattr(model, "scheduling_metadata_adapter", None) is not None:
@@ -369,15 +371,18 @@ class RustFullDataPlane:
         self._replica_owner = worker_owner(native, vllm_config, model_config)
         self._route = _stage_route(native, model_config)
         self._duplex_language = self._route.duplex_language
-        self._rank, self._width = sender_rank(vllm_config.parallel_config, self._route)
+        self._rank, self._width = sender_rank(vllm_config, self._route)
+        self._output_role: OutputRole | None = None
         self.tp_sender = self._width > 1
         self.tp_follower = self._rank != 0
         self._transport = self._route.needs_transport and not self.tp_follower
-        extra = _connector_extra(model_config, stage, self._route, self._width) if self._transport else None
+        extra = _connector_extra(model_config, stage, self._route, self._width) if self._route.needs_transport else None
         self._ordered = extra is not None and "runtime_links" in extra
         if extra is not None:
             self._route.validate_options(model_config, extra)
-        self._provider_links = describe_links(native, self._route, stage, extra) if extra is not None else {}
+        self._provider_links = (
+            describe_links(native, self._route, stage, extra) if self._transport and extra is not None else {}
+        )
         self._can_send = self._route.outbound is not None and not self.tp_follower
         self._sink: Callable[[OmniConnectorOutput], None] | None = None
         self._drain_lock = threading.RLock()
@@ -420,7 +425,7 @@ class RustFullDataPlane:
         cls.check_warmup_ids(schedule.num_scheduled_tokens)
         cls.check_warmup_ids(schedule.finished_req_ids)
 
-    def start(self) -> None:
+    def start(self, *, output_role: OutputRole | None = None) -> None:
         """Acquire native resources only once model and KV initialization succeeded."""
         from vllm_omni.core.sched.omni_scheduler_mixin import DEFAULT_INPUT_WAIT_TIMEOUT_S
 
@@ -428,6 +433,10 @@ class RustFullDataPlane:
             raise RuntimeError("rust_full is stopping")
         if self._startup is None:
             return
+        if self.tp_sender and not self._route.worker_to_diffusion:
+            if output_role != OutputRole(self._rank, self._width, 0):
+                raise RuntimeError("TP source must bind the executor output rank before startup")
+            self._output_role = output_role
         stage, mode, extra, vllm_config, model_config, native = self._startup
         self._startup = None
         try:
@@ -534,6 +543,7 @@ class RustFullDataPlane:
             "rank": self._rank,
             "replica": self._replica_owner.report() if self._replica_owner is not None else None,
             "tp_size": self._width,
+            "output_rank": self._output_role.output_rank if self._output_role is not None else None,
             "pumps": sum(thread.is_alive() for thread in self._threads),
             "worker_source": self._endpoint.worker_source()
             if self._route.worker_to_diffusion and self._transport
@@ -971,10 +981,13 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         replicas = list(pool.live_replica_ids())
         route = routes[stage]
         model = pool.stage_vllm_config.model_config
+        width = source_width(pool.stage_vllm_config, route)
+        if local_stages and local_stages[stage].parallel_config.tensor_parallel_size != width:
+            raise ValueError(f"rust_full TP width disagrees with the local stage {stage}")
         runtime_expected: tuple[int, str, str | None, bool | None] = (stage, _BACKEND, None, None)
         providers = {}
         if route.needs_transport:
-            extra = _connector_extra(model, stage, route)
+            extra = _connector_extra(model, stage, route, width)
             options[stage] = extra
             route.validate_options(model, extra, options[route.inbound[0]] if route.inbound is not None else None)
             providers = describe_links(native, route, stage, extra)
@@ -991,9 +1004,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         descriptions.append(providers)
         for replica in replicas:
             reports = await pool.collective_rpc(replica_id=replica, method="get_omni_connector_coverage", timeout=30.0)
-            if not isinstance(reports, list) or len(reports) != 1 or not isinstance(reports[0], dict):
-                raise RuntimeError(f"Missing rust_full coverage for stage {stage}")
-            report = reports[0]
+            report = verify_sender_reports(reports, width, route, digest, runtime_expected, providers)
             check_provider_report(providers, report, stage)
             if groups is not None:
                 groups[stage].add(native, replica, report, identities, tuple(len(group.clients) for group in groups))
@@ -1011,7 +1022,7 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
                 or report.get("snapshot_abi") != 1
                 or report.get("async_chunk") is not bool(model.async_chunk)
                 or report.get("processor") != getattr(model, "custom_process_next_stage_input_func", None)
-                or report.get("sink_bound") is not True
+                or report.get("sink_bound") is not (width == 1)
                 or report.get("owners") != route.owners()
                 or not same_topology(report.get("topology"), route.topology())
                 or report.get("policy_abi") != 1

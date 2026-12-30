@@ -335,6 +335,11 @@ static HIGGS_V2_INPUT: Input = Input::new(
     audio::higgs_v2_input,
 );
 
+const STEP_STREAM: &str =
+    "vllm_omni.model_executor.stage_input_processors.step_audio2.thinker2token2wav_async_chunk";
+const MING3_STREAM: &str =
+    "vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_async_chunk";
+
 static STEP_INPUT: Input = Input::new(
     "vllm_omni.model_executor.stage_input_processors.step_audio2.thinker2token2wav",
     audio::samples::step_input,
@@ -610,7 +615,7 @@ static EDGES: &[Edge] = &[
     engine_prompt("thinker", "ming3_tts", &MING3_INPUT),
     codec(
         Mode::Stream,
-        "vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_async_chunk",
+        MING3_STREAM,
         bridge::ming::stream,
         "thinker",
         "ming3_tts",
@@ -644,7 +649,7 @@ static EDGES: &[Edge] = &[
     engine_prompt("step_audio2_thinker", "token2wav", &STEP_INPUT),
     codec(
         Mode::Stream,
-        "vllm_omni.model_executor.stage_input_processors.step_audio2.thinker2token2wav_async_chunk",
+        STEP_STREAM,
         audio::samples::step_stream,
         "step_audio2_thinker",
         "token2wav",
@@ -1168,8 +1173,19 @@ pub(crate) enum Readiness {
 }
 
 impl StageRoute {
-    pub(crate) fn permits_sender(&self, stage: u32, processor: Option<&str>) -> bool {
-        self.worker_to_diffusion() && self.stage == stage && self.processor() == processor
+    pub(crate) fn permits_sender(
+        &self,
+        stage: u32,
+        processor: Option<&str>,
+        width: usize,
+        streaming: bool,
+        direct_shm: bool,
+    ) -> bool {
+        self.stage == stage
+            && self.async_chunk == streaming
+            && self.processor() == processor
+            && (self.worker_to_diffusion()
+                || direct_shm && self.outbound().is_some() && self.source_tp() == Some(width))
     }
 
     pub(crate) fn readiness(
@@ -1426,8 +1442,40 @@ impl StageRoute {
         .then_some(input.path)
     }
 
-    /// H3 assembles complete conditioning only on TP rank zero. Other
-    /// worker models need a separately verified gather or receive fanout.
+    /// These sources expose complete sampled tokens or language-model rows
+    /// on the output rank. Require both ends of the resolved graph, including
+    /// MiniCPM's session mode, before suppressing any other rank's host copy.
+    #[getter]
+    fn source_tp(&self) -> Option<usize> {
+        let p = self.projection.as_ref()?;
+        let link = p.outgoing?;
+        if link.source != 0 || link.target != 1 || p.incoming.is_some() || !p.node.multimodal {
+            return None;
+        }
+        match (
+            p.node.session.as_str(),
+            self.async_chunk,
+            link.edge.worker(),
+        ) {
+            ("turn", true, Some(builder)) if matches!(builder.path, STEP_STREAM | MING3_STREAM) => {
+                Some(2)
+            }
+            ("turn", false, None) if std::ptr::eq(link.edge.input()?, &STEP_INPUT) => Some(2),
+            ("duplex", true, None) => {
+                let input = link.edge.input()?;
+                if std::ptr::eq(input, &MINI45) {
+                    Some(4)
+                } else if std::ptr::eq(input, &MINI55) {
+                    Some(2)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// H3 assembles complete conditioning only on the component leader.
     #[getter]
     fn worker_to_diffusion(&self) -> bool {
         self.inbound().is_none()

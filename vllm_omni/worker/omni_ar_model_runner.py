@@ -468,6 +468,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._last_multimodal_outputs = None
         snapshot_slot = None
         self._last_multimodal_snapshot_slot = None
+        output_role = getattr(self, "_native_output_role", None)
+        local_sample_only = output_role is not None and output_role.follower
         raw_output = self._reconstruct_raw_model_output(
             hidden_states=hidden_states,
             multimodal_outputs=multimodal_outputs,
@@ -481,7 +483,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # Per-request hidden-state opt-in (RL teacher rollouts): slice the
         # logits-consumed tensor now, while input_batch still reflects this
         # step's schedule; OmniAsyncOutput owns the D2H copy.
-        hidden_state_slices = self._collect_hidden_state_slices(text_hidden, input_batch)
+        hidden_state_slices = None if local_sample_only else self._collect_hidden_state_slices(text_hidden, input_batch)
         if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
             # The raw forward cannot publish this state: make_omni_output()
             # above creates the current feedback frame.
@@ -491,7 +493,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         uses_scheduler_speculative_payload = self._uses_scheduler_speculative_payload()
         if (
-            not uses_scheduler_speculative_payload
+            not local_sample_only
+            and not uses_scheduler_speculative_payload
             and bool(getattr(self.model_config, "async_chunk", False))
             and multimodal_outputs
         ):
@@ -618,6 +621,20 @@ class OmniARModelRunner(OmniGPUModelRunner):
             input_batch,
             self.req_states.prompt_len.np,
         )
+
+        if local_sample_only:
+            # All ranks perform the sample and logit collectives above. MP
+            # consumes only the output rank, so a follower's deferred copy
+            # would have no consumer. Advance its device state in place.
+            self.postprocess_sampled(
+                input_batch.idx_mapping,
+                sampler_output.sampled_token_ids,
+                num_sampled,
+                num_rejected,
+                input_batch.query_start_loc,
+            )
+            self.kv_connector.post_forward(finished_req_ids)
+            return None
 
         # --- Omni: pooler_output ---
         engine_output_type = getattr(self.vllm_config.model_config, "engine_output_type", "text")
