@@ -117,6 +117,17 @@ pub(super) fn claim(
     extra: &Bound<'_, PyDict>,
     sending: bool,
 ) -> PyResult<Spec> {
+    let cache = name == "MooncakeTransferEngineConnector" && extra.contains("paired_kv_layout")?;
+    // Cache declarations are compared before deployment scope injection.
+    // This temporary value is never returned, bound or used for I/O.
+    let comparison;
+    let options = if cache {
+        comparison = extra.copy()?;
+        comparison.set_item("wakeup_scope", "declaration")?;
+        &comparison
+    } else {
+        extra
+    };
     #[cfg(feature = "control-zmq")]
     if crate::provider::is_device_read(name) {
         return crate::provider::spec::ordered_read(source, target, name, extra, sending);
@@ -124,26 +135,37 @@ pub(super) fn claim(
     #[cfg(feature = "control-zmq")]
     let normalized;
     #[cfg(feature = "control-zmq")]
-    let extra = if name == "NixlConnector" && extra.contains("zmq_port")? {
+    let options = if name == "NixlConnector" && extra.contains("zmq_port")? {
         normalized = extra.copy()?;
         normalized.set_item("zmq_port", crate::provider::device::route::base(extra)?)?;
         &normalized
     } else {
-        extra
+        options
     };
     let config = resolve_native_spec(
         name,
-        extra,
+        options,
         Some(if sending { source } else { target }),
         Some(if sending { "sender" } else { "receiver" }),
         Some(source),
         Some(target),
-        (name == "MooncakeTransferEngineConnector").then_some("request_forwarding"),
+        (name == "MooncakeTransferEngineConnector").then_some(if cache {
+            "kv_transfer"
+        } else {
+            "request_forwarding"
+        }),
         0,
         0,
         false,
     )?;
     let mut spec = Spec::parse(name, &config)?;
+    if cache {
+        spec.scope = extra
+            .get_item("wakeup_scope")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?;
+    }
     // An edge declaration describes the sender base and the receiver's
     // callback. Validate each side as actually deployed, then compare in
     // the same orientation before collapsing duplicate declarations.

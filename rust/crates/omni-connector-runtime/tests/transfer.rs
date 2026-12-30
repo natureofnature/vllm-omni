@@ -88,6 +88,32 @@ fn checked_nonoverlapping_aligned_ownership() {
 }
 
 #[test]
+fn rollback_withdraws_only_the_original_unclaimed_offer() {
+    let (src, sender) = book();
+    let (_, receiver) = book();
+    let original = receive(&sender, &receiver, "key", 11);
+    assert!(sender.withdraw(&original.offer));
+    assert_eq!(src.usage().payload, 0);
+    receiver.abandon(&original);
+    let new = receive(&sender, &receiver, "key", 11);
+    assert!(!sender.withdraw(&original.offer));
+    assert_eq!(send(&sender, &original, Request::Pull), Status::Unknown);
+    assert_eq!(src.usage().payload, 11);
+    assert_eq!(send(&sender, &new, Request::Pull), Status::Pending);
+    assert!(!sender.withdraw(&new.offer));
+    grant(&sender, &receiver, &new);
+    let permit = sender
+        .begin(&new, Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(!sender.withdraw(&new.offer));
+    drop(permit);
+    assert_eq!(send(&sender, &new, Request::Poll), Status::Uncertain);
+    assert!(!sender.withdraw(&new.offer));
+    assert_eq!(sender.stats().quarantined_bytes, 11);
+    assert_eq!(src.usage().payload, 11);
+}
+
+#[test]
 fn lost_replies_reconcile_without_repeating_write() {
     let (src, sender) = book();
     let (dst, receiver) = book();

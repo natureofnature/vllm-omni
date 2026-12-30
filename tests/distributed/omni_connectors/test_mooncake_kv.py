@@ -71,6 +71,9 @@ def test_owned_kv_frame_is_verified_and_consumed_once(native, monkeypatch, prefe
             monkeypatch.setattr(OmniSerde, name, kv._forbidden, raising=False)
         if packed == "native":
             assert kv._send(tx) == ["r"]
+        stats = tx.connector.health()
+        assert stats["puts"] == 1
+        assert stats["bytes_transferred"] == stats["payload_bytes"] > 0
         if prefetch:
             rx.start_prefetch(dict(request_id="r", kv_sender_info=advertised), torch.device("cpu"))
             assert rx.wait_prefetch(timeout=4) and rx.stats()["prefetched"] == 1

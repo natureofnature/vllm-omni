@@ -71,6 +71,14 @@ impl super::NativeEndpoint {
                 cfg.max_payload,
             )));
         }
+        #[cfg(feature = "control-zmq")]
+        if let Some(pair) = self.cache_pair() {
+            if edge != (0, 1) {
+                return Err(PyValueError::new_err("unexpected TP cache edge"));
+            }
+            self.validate_pair(extra)?;
+            return Ok(Some(pair.identity.clone()));
+        }
         if !matches!(spec.kind, Kind::Shm | Kind::Store(_)) {
             return Ok(None);
         }
@@ -224,6 +232,11 @@ fn parse_routes(local: u32, scope: &str, specs: &Bound<'_, PyDict>) -> PyResult<
             ));
         }
         let extra = required(route, "extra")?.cast_into::<PyDict>()?;
+        if extra.contains("paired_kv_layout")? || extra.contains("_paired_kv_rank")? {
+            return Err(PyValueError::new_err(
+                "paired TP cache cannot carry ordered worker payloads",
+            ));
+        }
         let spec = identity::claim(source, target, &name, &extra, sending)?;
         #[cfg(feature = "control-zmq")]
         let spec = {

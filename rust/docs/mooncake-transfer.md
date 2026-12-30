@@ -52,6 +52,9 @@ the connection. Allow the reader to finish before closing the producer.
 
 ## KV and diffusion stage payloads
 
+For the narrower Hunyuan cache-only topology with two local ranks
+per stage, see the [TP2 profile](mooncake-tp2.md).
+
 For a `rust_full` pair, the KV manager can share its endpoint with the
 synchronous diffusion payload worker. Both stages use the same
 `omni_kv_config.connector_config` declaration, with one rank per stage

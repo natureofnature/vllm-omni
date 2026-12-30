@@ -19,6 +19,7 @@ pub(crate) struct Contact {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Config {
+    pub cache: Option<Box<super::cache::Pair>>,
     pub bind: Contact,
     pub sender: Option<Contact>,
     pub receiver: Option<Contact>,
@@ -124,7 +125,8 @@ impl Config {
         }
         .filter(|d| !d.is_zero() && d.as_secs() <= u32::MAX as u64)
         .ok_or_else(|| PyValueError::new_err("invalid buffer_ttl_seconds"))?;
-        Ok(Self {
+        let mut cfg = Self {
+            cache: None,
             bind,
             sender,
             receiver,
@@ -139,6 +141,8 @@ impl Config {
                 i32::MAX as usize,
             )? as u64),
             query: Duration::from_millis(number(extra, "control_timeout_ms", 250, 60000)? as u64),
-        })
+        };
+        cfg.cache = super::cache::Pair::parse(extra, &cfg)?.map(Box::new);
+        Ok(cfg)
     }
 }

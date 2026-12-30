@@ -1,0 +1,68 @@
+# Explicit same-host TCP experiment. See rust/docs/mooncake-tp2.md.
+# Keep the checkpoint's actual KV dimensions and a verified CPU pool size
+# in launch settings. Both stages must agree on the complete layout.
+pipeline: hunyuan_image_3_moe
+async_chunk: false
+trust_remote_code: true
+
+connectors:
+  local_cache:
+    name: MooncakeTransferEngineConnector
+    extra:
+      implementation: rust
+      protocol: "tcp"
+      host: "127.0.0.1"
+      receiver_host: "127.0.0.1"
+      zmq_port: 50051
+      receiver_zmq_port: 50351
+      memory_pool_device: "cpu"
+      memory_pool_size: ${oc.decode:${oc.env:OMNI_MC_TP_POOL_BYTES}}
+      paired_kv_layout:
+        version: 1
+        layers: ${oc.decode:${oc.env:OMNI_MC_TP_LAYERS}}
+        dtype: ${oc.env:OMNI_MC_TP_DTYPE}
+        heads_per_rank: ${oc.decode:${oc.env:OMNI_MC_TP_HEADS}}
+        head_dim: ${oc.decode:${oc.env:OMNI_MC_TP_HEAD_DIM}}
+        max_tokens: ${oc.decode:${oc.env:OMNI_MC_TP_MAX_TOKENS}}
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    gpu_memory_utilization: 0.95
+    enforce_eager: true
+    max_num_batched_tokens: 32768
+    devices: "0,1"
+    tensor_parallel_size: 2
+    hf_overrides:
+      rope_parameters:
+        mrope_section: [0, 32, 32]
+        rope_type: default
+    omni_kv_config:
+      need_send_cache: true
+    output_connectors:
+      to_stage_1: local_cache
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1
+      top_k: -1
+      max_tokens: 8192
+      detokenize: true
+      skip_special_tokens: false
+      include_stop_str_in_output: true
+
+  - stage_id: 1
+    max_num_seqs: 1
+    enforce_eager: true
+    devices: "2,3"
+    distributed_executor_backend: "mp"
+    omni_kv_config:
+      need_recv_cache: true
+      enable_kv_async_prefetch: false
+    parallel_config:
+      tensor_parallel_size: 2
+      enable_expert_parallel: true
+    input_connectors:
+      from_stage_0: local_cache
+    default_sampling_params:
+      num_inference_steps: 50
+      guidance_scale: 0

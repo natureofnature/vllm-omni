@@ -45,6 +45,14 @@ impl RequestEdge {
         self.processor.as_deref() == Some(GLM.path)
     }
 
+    #[getter]
+    pub(crate) fn hunyuan_tp2(&self) -> bool {
+        self.processor.as_deref() == Some(HUNYUAN.path)
+            && self.cache
+            && self.source_tp == 2
+            && self.target_tp == 2
+    }
+
     fn new_image_priors(&self) -> PyResult<diffusion::inputs::glm::images::GlmImagePriors> {
         if !self.image_priors() {
             return Err(invalid());

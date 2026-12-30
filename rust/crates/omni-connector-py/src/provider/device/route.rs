@@ -148,7 +148,24 @@ pub(in crate::provider) fn project_pair(
     rank: u32,
     replica: u32,
 ) -> PyResult<()> {
-    if rank != 0 || replica != 0 {
+    let tp2 = extra.contains("paired_kv_layout")?;
+    if extra.contains("_paired_kv_rank")? {
+        return Err(PyValueError::new_err(
+            "paired KV contacts were already projected",
+        ));
+    }
+    if tp2
+        && (purpose != "kv_transfer"
+            || rank > 1
+            || replica != 0
+            || std::env::var("VLLM_OMNI_REPLICA_ID").is_ok_and(|id| id.parse::<u32>() != Ok(0))
+            || !extra.contains("zmq_port")?)
+    {
+        return Err(PyValueError::new_err(
+            "paired KV requires two local ranks and explicit contacts",
+        ));
+    }
+    if (!tp2 && rank != 0) || replica != 0 {
         return Err(PyValueError::new_err(
             "paired transfer supports one rank per stage",
         ));
@@ -201,6 +218,35 @@ pub(in crate::provider) fn project_pair(
     let host = require("host")?;
     let callback_host = require("receiver_host")?;
     let callback_port = require("receiver_zmq_port")?;
+    let callback_port = if tp2 {
+        let source = Purpose::KvTransfer
+            .port(base(extra)?, stage, 0, 0)
+            .map_err(PyValueError::new_err)?;
+        let callback = u16::try_from(integer(&callback_port)?)
+            .map_err(|_| PyValueError::new_err("invalid paired KV callback port"))?;
+        let last =
+            |port| omni_connector_runtime::kv::rank_port(port, 1).map_err(PyValueError::new_err);
+        let ports = [source, last(source)?, callback, last(callback)?];
+        if stage != 0
+            || integer(&require("to_stage")?)? != 1
+            || callback == 0
+            || ports
+                .iter()
+                .enumerate()
+                .any(|(i, p)| ports[..i].contains(p))
+            || host.extract::<&str>()? != "127.0.0.1"
+            || callback_host.extract::<&str>()? != "127.0.0.1"
+        {
+            return Err(PyValueError::new_err(
+                "paired KV requires four distinct loopback contacts on edge 0 to 1",
+            ));
+        }
+        extra.set_item("_paired_kv_rank", rank)?;
+        extra.set_item("receiver_zmq_port", ports[2 + rank as usize])?;
+        require("receiver_zmq_port")?
+    } else {
+        callback_port
+    };
     match role.as_deref() {
         Some("sender") => extra.set_item("zmq_port", port)?,
         Some("receiver") => {

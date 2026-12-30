@@ -97,7 +97,8 @@ class _Engine:
             return -1
         ctypes.memmove(dst, src, sizes[0])
         if self.fault == "digest":
-            ctypes.memset(dst, 0, 1)
+            # Packed KV frames often begin with a zero length-prefix byte.
+            ctypes.c_uint8.from_address(dst).value ^= 1
         if self.fault == "guard":
             ctypes.memset(dst + sizes[0], 0, 1)
         return 0

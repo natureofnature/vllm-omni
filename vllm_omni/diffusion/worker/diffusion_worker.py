@@ -496,6 +496,14 @@ class DiffusionWorker:
 
         return {"worker_reports": _run_and_gather_rank_values("connector coverage", lambda: rank_coverage(self))}
 
+    def authorize_native_cache_pair(self, peers: list[dict[str, Any]]) -> dict[str, Any]:
+        """Every receiver rank must have pinned its own cache producer."""
+        from vllm_omni.worker.rust_request import authorize_rank
+
+        return {
+            "cache_ranks": _run_and_gather_rank_values("cache pair", lambda: authorize_rank(self.model_runner, peers))
+        }
+
     def authorize_ordered_stage_source(
         self, edge: tuple[int, int, int], provider: tuple[str, str], report: dict[str, Any]
     ) -> dict[str, Any]:

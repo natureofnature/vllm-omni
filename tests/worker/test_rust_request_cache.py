@@ -104,7 +104,7 @@ async def _admit(d, *, samples=1, cfg=False):
     return admitted
 
 
-def _send(d, request, offset, monkeypatch):
+def _send(d, request, offset, monkeypatch, *, include_unused_layer=True):
     scheduler = d.executor.scheduler
     scheduler.requests = {request.request_id: request}
     scheduler.requests_needing_kv_transfer = {}
@@ -130,7 +130,9 @@ def _send(d, request, offset, monkeypatch):
         ar.req_states = SimpleNamespace(req_id_to_index={request.request_id: 0})
         ar.cache_config = SimpleNamespace(block_size=4, cache_dtype="auto")
         blocks = kv._tensor(offset + rank)
-        ar.kv_caches = [(blocks, blocks + 50), None]
+        ar.kv_caches = [(blocks, blocks + 50)]
+        if include_unused_layer:
+            ar.kv_caches.append(None)
         ar.add_requests(schedule)
         ar._handle_kv_transfer_pre(schedule)
         assert ar._kv_extracted_req_ids == [request.request_id], ar._kv_failed_req_ids
@@ -186,8 +188,8 @@ HY = "hunyuan_image_3_moe"
 
 
 def _overlay(tmp_path, width, provider):
-    # The stock RDMA pair requires an unsupported multi-rank callback
-    # topology. Select a different provider explicitly in this test only.
+    # The stock pair uses unqualified RDMA. Specify each test's
+    # transport explicitly and preserve the stage metadata.
     doc = yaml.safe_load((Path(bridge.__file__).resolve().parents[2] / "vllm_omni/deploy" / (HY + ".yaml")).read_text())
     doc.pop("platforms", None)
     doc["connectors"] = {"kv": {"name": provider}}

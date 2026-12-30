@@ -66,7 +66,7 @@ type SendReport = (Option<String>, HashMap<String, String>);
 struct Row {
     local: String,
     wire: String,
-    published: Vec<String>,
+    published: Vec<CachePublication>,
     attempted: bool,
     error: Option<String>,
     admission: Option<outbox::Token>,
@@ -221,6 +221,10 @@ impl Session {
         let mut packets = Vec::with_capacity(keys.len());
         for (key, rank) in keys {
             let shard = payload.for_target(self.cfg.topo, rank)?;
+            #[cfg(feature = "control-zmq")]
+            if let Some(pair) = self.endpoint()?.cache_pair() {
+                pair.validate(&shard.layers, &shard.metadata)?;
+            }
             let frame = if raw {
                 wire::encode_owned(shard)?
             } else {
@@ -237,7 +241,7 @@ impl Session {
         key: &str,
         frame: &Bound<'_, PyAny>,
         token: Option<&outbox::Token>,
-    ) -> PyResult<()> {
+    ) -> PyResult<CachePublication> {
         let (from, to) = self.cfg.edge()?;
         for attempt in 0..3 {
             self.check()?;
@@ -246,9 +250,9 @@ impl Session {
             }
             // An exception may follow publication. Retry only an explicit
             // negative receipt, which the provider guarantees is definite.
-            if self.endpoint()?.put_strict(py, &from, &to, key, frame)?.0 {
+            if let Some(publication) = self.endpoint()?.publish_cache(py, &from, &to, key, frame)? {
                 self.state.lock().unwrap().sent += 1;
-                return Ok(());
+                return Ok(publication);
             }
             if attempt < 2 {
                 py.detach(|| std::thread::sleep(Duration::from_millis(100 << attempt)))
@@ -270,12 +274,12 @@ impl Session {
                     .entry(row.wire.clone())
                     .or_insert_with(|| (!row.attempted).then(|| row.local.clone()));
             }
-            for key in &row.published {
-                // Only our own definite puts qualify. SHM cleanup checks
-                // inode identity under the claim lock. Object stores lack
-                // per-write deletion leases, so leave expiry to the SDK.
+            for publication in &row.published {
+                // Only our own definite puts qualify. SHM checks the inode,
+                // paired WRITE checks the exact offer and claim state.
+                // Object stores lack per-write deletion leases.
                 if let Some(ep) = self.endpoint.as_ref() {
-                    let _ = ep.get().cleanup(py, key);
+                    let _ = ep.get().retire_cache(py, publication);
                 }
             }
         }
@@ -352,24 +356,46 @@ impl Session {
             return Ok(Outcomes::default());
         }
         let published = (|| {
-            for row in &mut rows {
+            // Vote one prefix at a time on paired TP, so staging the next
+            // one never requires retaining a full scheduler batch of frames.
+            // Admission compared sets. Rank-local insertion order may differ.
+            let order = self.cfg.tp_pair.then(|| {
+                let mut order: Vec<_> = (0..rows.len()).collect();
+                order.sort_unstable_by(|&i, &j| rows[i].local.cmp(&rows[j].local));
+                order
+            });
+            for index in 0..rows.len() {
+                let row = &mut rows[order.as_ref().map_or(index, |ids| ids[index])];
                 if row.error.is_some() {
                     continue;
                 }
                 // Complete every device read before reporting a releasable
                 // block lease, even if a later layer is malformed.
-                let packets = match self.packets(row, finished, caches, block_size, cache_dtype) {
-                    Ok(packets) => packets,
-                    Err(error) => {
-                        complete_reads(caches)?;
-                        row.error = Some(error.to_string());
-                        continue;
-                    }
+                let packets = self.packets(row, finished, caches, block_size, cache_dtype);
+                let fenced = if let Err(error) = &packets {
+                    row.error = Some(error.to_string());
+                    complete_reads(caches)
+                } else {
+                    Ok(())
                 };
-                for (key, frame) in packets {
+                if self.cfg.tp_pair {
+                    let vote = report(std::slice::from_ref(row), fenced.as_ref().err());
+                    let (fatal, mut failures) = consensus(&self.groups.tp, py, vote)?;
+                    if let Some(reason) = fatal {
+                        return Err(failed(format!(
+                            "fatal KV sender validation failure: {reason}"
+                        )));
+                    }
+                    row.error = failures.remove(&row.local);
+                }
+                fenced?;
+                if row.error.is_some() {
+                    continue;
+                }
+                for (key, frame) in packets? {
                     row.attempted = true;
                     match self.publish(py, &key, &frame, row.admission.as_ref()) {
-                        Ok(()) => row.published.push(key),
+                        Ok(publication) => row.published.push(publication),
                         Err(e) => {
                             row.error = Some(e.to_string());
                             break;

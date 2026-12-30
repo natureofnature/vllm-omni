@@ -126,6 +126,7 @@ pub(super) struct Settings {
     pub prefetch: bool,
     pub ratio: f64,
     pub collector: bool,
+    pub tp_pair: bool,
     pub stage: Option<u32>,
     pub source: Option<u32>,
     pub target: Option<u32>,
@@ -148,6 +149,20 @@ impl Settings {
 
     pub fn fixed_endpoint(&self) -> bool {
         self.paired() || self.registered_read()
+    }
+    pub fn validate_groups(&self, groups: &Groups) -> PyResult<()> {
+        if self.tp_pair {
+            if groups.world.size != 2
+                || groups.world.rank != groups.tp.rank
+                || groups.cfg.size != 1
+                || groups.sp.size != 1
+            {
+                return Err(invalid("paired TP2 requires world=TP, rank matching and no CFG or sequence parallelism"));
+            }
+        } else if self.fixed_endpoint() && groups.world.size != 1 {
+            return Err(invalid("paired transfer requires one rank per stage"));
+        }
+        Ok(())
     }
 
     pub fn parse(
@@ -209,6 +224,7 @@ impl Settings {
         let mut role = None;
         let mut scope = None;
         let mut configured_sender = None;
+        let mut tp_pair = false;
         let mut on_device = false;
         if let Some(v) = cfg.get_item("connector_config")?.filter(|v| !v.is_none()) {
             let extra = v.cast::<PyDict>()?;
@@ -225,7 +241,21 @@ impl Settings {
             scope = extra
                 .get_item("wakeup_scope")?
                 .and_then(|s| s.extract::<String>().ok());
-            if connector.as_deref() == Some("MooncakeTransferEngineConnector")
+            tp_pair = extra.contains("paired_kv_layout")?;
+            if tp_pair {
+                if connector.as_deref() != Some("MooncakeTransferEngineConnector")
+                    || !matches!(topo.sizes(), (2, 2, 0..=1))
+                    || send == recv
+                    || source != Some(0)
+                    || target != Some(1)
+                    || local != Some(recv as u32)
+                    || collector
+                    || flag(cfg, "enable_kv_async_prefetch")?
+                    || extra.contains("_paired_kv_rank")?
+                {
+                    return Err(invalid("paired TP2 is restricted to one rank-matched cache transfer without prefetch"));
+                }
+            } else if connector.as_deref() == Some("MooncakeTransferEngineConnector")
                 && topo.sizes() != (1, 1, 0)
             {
                 return Err(invalid("paired transfer requires one rank per stage"));
@@ -268,6 +298,7 @@ impl Settings {
             ratio,
             prefetch,
             collector,
+            tp_pair,
             stage: local,
             source,
             target,

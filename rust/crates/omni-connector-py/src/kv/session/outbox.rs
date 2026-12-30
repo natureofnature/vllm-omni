@@ -8,7 +8,7 @@ use super::*;
 pub(super) struct Lease {
     owner: String,
     sending: bool,
-    keys: Vec<String>,
+    publications: Vec<CachePublication>,
     generation: Arc<()>,
 }
 
@@ -32,7 +32,7 @@ impl Session {
         let slot = s.outbox.entry(stream.to_string()).or_insert_with(|| Lease {
             owner: owner.to_owned(),
             sending: false,
-            keys: Vec::new(),
+            publications: Vec::new(),
             generation: Arc::new(()),
         });
         if slot.owner != owner {
@@ -57,7 +57,11 @@ impl Session {
         })
     }
 
-    pub(super) fn send_live(&self, token: &Token, keys: Option<&[String]>) -> bool {
+    pub(super) fn send_live(
+        &self,
+        token: &Token,
+        publications: Option<&[CachePublication]>,
+    ) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.closed {
             return false;
@@ -69,8 +73,8 @@ impl Session {
         else {
             return false;
         };
-        if let Some(keys) = keys {
-            row.keys = keys.to_vec();
+        if let Some(publications) = publications {
+            row.publications = publications.to_vec();
         }
         true
     }
@@ -93,7 +97,7 @@ impl Session {
                         break;
                     }
                     if let Some(token) = s.outbox.remove(&format!("{id}{suffix}")) {
-                        retired.extend(token.keys);
+                        retired.extend(token.publications);
                     }
                 }
             }
@@ -101,8 +105,8 @@ impl Session {
         let endpoint = self.endpoint()?;
         let mut count = 0;
         let mut error = None;
-        for key in retired {
-            match endpoint.cleanup(py, &key) {
+        for publication in retired {
+            match endpoint.retire_cache(py, &publication) {
                 Ok(done) => count += usize::from(done),
                 Err(e) => error = Some(e),
             }

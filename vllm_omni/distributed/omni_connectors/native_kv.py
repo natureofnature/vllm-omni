@@ -210,7 +210,19 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any, *, stage_config: 
             raise ValueError("Missing or unexpected native request KV endpoint")
         if edge.cache:
             binding["request_edge"] = edge
+    if (
+        connector is not None
+        and "paired_kv_layout" in connector
+        and not getattr(binding.get("request_edge"), "hunyuan_tp2", False)
+    ):
+        raise ValueError("Paired TP2 cache requires the verified Hunyuan request graph")
     groups = _groups() if connector is not None else {}
+    if connector and "paired_kv_layout" in connector and cfg.get("need_send_cache") and "world" not in groups:
+        # AR ranks are initialized by vLLM. A diffusion world group is
+        # usually absent here and cannot establish the sender's width.
+        from vllm.distributed.parallel_state import get_world_group
+
+        groups["world"] = get_world_group()
     endpoint = None
     if connector is not None and module.KVTransfer.needs_endpoint(cfg, groups):
         extra = {k: v for k, v in connector.items() if k != "type"}

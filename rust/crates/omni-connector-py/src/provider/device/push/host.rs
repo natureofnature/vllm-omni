@@ -265,7 +265,12 @@ pub(super) struct Host {
 
 impl Host {
     pub fn open(py: Python<'_>, cfg: Config) -> PyResult<Self> {
-        Self::start(py, cfg, None)
+        let guarded = cfg
+            .cache
+            .as_ref()
+            .map(|pair| pair.rights(&cfg))
+            .transpose()?;
+        Self::start(py, cfg, guarded)
     }
 
     pub fn start(

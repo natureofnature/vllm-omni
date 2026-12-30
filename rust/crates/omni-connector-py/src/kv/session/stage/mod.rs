@@ -88,7 +88,7 @@ fn check_pair(
     input: bool,
     output: bool,
 ) -> PyResult<()> {
-    if cfg.registered_read() && (input || output) {
+    if (cfg.registered_read() || cfg.tp_pair) && (input || output) {
         return Err(invalid("device READ cache cannot carry diffusion payloads"));
     }
     if !cfg.paired() || (!input && !output) {
@@ -116,7 +116,7 @@ pub(super) fn preflight_pair(
     let fields_present = |name: &str| -> PyResult<bool> {
         if let Some(outer) = outer {
             let present = !fields(outer, name)?.is_empty();
-            if present || !cfg.registered_read() {
+            if present || !(cfg.registered_read() || cfg.tp_pair) {
                 return Ok(present);
             }
         }
@@ -128,7 +128,7 @@ pub(super) fn preflight_pair(
     };
     let input = fields_present("stage_input_payload_keys")?;
     let output = fields_present("stage_output_payload_keys")?;
-    if cfg.registered_read()
+    if (cfg.registered_read() || cfg.tp_pair)
         && (input || output || fields_present("stage_input_optional_payload_keys")?)
     {
         return Err(invalid("device READ cache cannot carry diffusion payloads"));

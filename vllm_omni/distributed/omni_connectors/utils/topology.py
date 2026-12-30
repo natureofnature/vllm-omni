@@ -132,6 +132,7 @@ class ResolvedEdges:
     workers: tuple[tuple[int, int, bool], ...]
     logical: frozenset[tuple[str, str]]
     cache_only: bool = False
+    hunyuan_tp2: bool = False
 
     def checked_workers(
         self, connectors: Mapping[tuple[str, str], ConnectorSpec], *, complete: bool
@@ -146,7 +147,12 @@ class ResolvedEdges:
             if self.cache_only:
                 from .ordered import SHM
 
-                if spec.name not in {SHM, "NixlConnector"}:
+                if spec.name == "MooncakeTransferEngineConnector" and self.hunyuan_tp2:
+                    if spec.extra.get("protocol") != "tcp" or not spec.extra.get("paired_kv_layout"):
+                        raise ValueError(
+                            "Hunyuan KV provider requires the paired TCP profile. RDMA is unqualified in Rust"
+                        )
+                elif spec.name not in {SHM, "NixlConnector"}:
                     raise ValueError(f"Unsupported rust_full KV provider {spec.name!r} on a request route")
             if edge not in workers and spec.name != "SharedMemoryConnector":
                 raise ValueError(f"rust_full transport-free edge {edge} cannot use an explicit store or device")
@@ -238,7 +244,12 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
         validate_declarations({}, local_stages)
         if request := request_graph(local_stages):
             edge, _ = request
-            return ResolvedEdges(((0, 1, False),) if edge.cache else (), frozenset({("0", "1")}), cache_only=edge.cache)
+            return ResolvedEdges(
+                ((0, 1, False),) if edge.cache else (),
+                frozenset({("0", "1")}),
+                cache_only=edge.cache,
+                hunyuan_tp2=bool(getattr(edge, "hunyuan_tp2", False)),
+            )
         routes = diffusion_routes(local_stages)
         workers = tuple(
             (source, target, False)
@@ -259,6 +270,7 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
 
 def worker_transfer(transfer: OmniTransferConfig | None, local_stages: Sequence[Any]) -> OmniTransferConfig | None:
     """Recheck caller-built or mutated transfers before any hook can select a peer."""
+    edges = physical_edges(local_stages)
     if transfer is not None and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
         from .ordered import PAIRED, READ
 
@@ -266,9 +278,10 @@ def worker_transfer(transfer: OmniTransferConfig | None, local_stages: Sequence[
         # handshake. A diffusion handle cannot confer these rights.
         diffusion = {str(_get(stage, "stage_id")) for stage in local_stages if _get(stage, "stage_type") == "diffusion"}
         for (source, target), spec in transfer.connectors.items():
+            if edges is not None and edges.hunyuan_tp2 and spec.name in PAIRED:
+                continue
             if spec.name in PAIRED | READ and (str(source) in diffusion or str(target) in diffusion):
                 raise ValueError(f"Unsupported rust_full provider {spec.name!r} on a diffusion route")
-    edges = physical_edges(local_stages)
     if edges is None:
         return None
     connectors = edges.checked_workers(transfer.connectors if transfer is not None else {}, complete=True)

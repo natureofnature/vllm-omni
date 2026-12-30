@@ -49,8 +49,17 @@ pub(in crate::provider) trait Registered: Send + Sync {
     fn sender(&self) -> Option<(String, u16)> {
         None
     }
-    fn paired_config(&self) -> Option<&push::Config> {
+    fn pusher(&self) -> Option<&push::Push> {
         None
+    }
+    fn authorize_cache(
+        &self,
+        _py: Python<'_>,
+        _host: &str,
+        _port: u16,
+        _epoch: &str,
+    ) -> PyResult<()> {
+        Err(PyRuntimeError::new_err("endpoint is not a paired cache"))
     }
     fn read_config(&self) -> Option<&read::Config> {
         None

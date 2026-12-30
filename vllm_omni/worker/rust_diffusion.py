@@ -546,9 +546,15 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
         if edge is not None and edge.cache:
             from vllm_omni.worker.rust_request import verify_request
 
-            identity, contact = verify_request(edge, pools[index - 1], stages[index], cache_ranks, rows)
+            identity, contact = verify_request(
+                edge, pools[index - 1], stages[index - 1], stages[index], cache_ranks, rows
+            )
             if local["inbound_identity"] != identity:
                 raise RuntimeError("Native KV identity disagrees with diffusion owner")
+            if local["provider"] == "MooncakeTransferEngineConnector":
+                from vllm_omni.worker.rust_request import authorize_cache_pairs
+
+                await authorize_cache_pairs(pools[index - 1], pools[index], cache_ranks, rows)
         binding = DiffusionBinding(
             index,
             tuple(local["inputs"]),

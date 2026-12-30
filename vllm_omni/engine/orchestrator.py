@@ -1298,7 +1298,12 @@ class OrchestratorBase:
                 # Only the engine's startup verifier may authorize a peer.
                 # It talks directly to the pool before request admission.
                 if (
-                    method in ("authorize_omni_connector_peer", "authorize_ordered_stage_source")
+                    method
+                    in (
+                        "authorize_omni_connector_peer",
+                        "authorize_ordered_stage_source",
+                        "authorize_native_cache_pair",
+                    )
                     and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full"
                 ):
                     stage_ids.append(pool.stage_id)

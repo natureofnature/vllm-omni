@@ -4,6 +4,7 @@
 //! Receiver-initiated pulls over a sender-side WRITE engine. Only the
 //! SDK owner dispatches writes. The calling thread handles data staging.
 
+pub(in crate::provider) mod cache;
 mod config;
 mod engine;
 mod host;
@@ -39,6 +40,48 @@ impl Push {
         }))
     }
 
+    pub(in crate::provider) fn config(&self) -> &Config {
+        &self.host.service.cfg
+    }
+
+    pub(in crate::provider) fn withdraw(&self, offer: &Offer) -> bool {
+        self.host.service.transfers.withdraw(offer)
+    }
+
+    pub(in crate::provider) fn publish(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Offer>> {
+        self.host.check()?;
+        let service = &self.host.service;
+        let physical;
+        let key = if let Some(cache) = &service.cfg.cache {
+            if !self.ready(true) {
+                return Err(PyValueError::new_err("paired KV peer not authorized"));
+            }
+            physical = cache.wire(key)?;
+            &physical
+        } else {
+            key
+        };
+        if service.cfg.receiver.is_none() {
+            return Err(PyValueError::new_err("no trusted receiver configured"));
+        }
+        let Some((lease, raw)) = self.host.memory()?.stage(py, &service.transfers, data)? else {
+            return Ok(None);
+        };
+        match service
+            .transfers
+            .publish(key, raw, lease, Some(Instant::now() + service.cfg.ttl))
+        {
+            Ok(offer) => Ok(Some(offer)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     fn receipt<'py>(
         py: Python<'py>,
         offer: &Offer,
@@ -66,6 +109,14 @@ impl super::Registered for Push {
         metadata: Option<&Bound<'_, PyDict>>,
         options: super::ReadOptions<'_>,
     ) -> PyResult<crate::provider::Get> {
+        if let Some(cache) = &self.host.service.cfg.cache {
+            if !self.ready(false) || metadata.is_some() {
+                return Err(PyValueError::new_err(
+                    "paired KV requires the verified rank peer",
+                ));
+            }
+            return self.get_impl(py, key, &cache.wire(wire)?, None, options);
+        }
         self.get_impl(py, key, wire, metadata, options)
     }
     fn abandon(&self, key: &str) {
@@ -80,32 +131,19 @@ impl super::Registered for Push {
             .map(|peer| (peer.host.clone(), peer.port))
     }
 
-    fn paired_config(&self) -> Option<&Config> {
-        Some(&self.host.service.cfg)
+    fn pusher(&self) -> Option<&Self> {
+        Some(self)
     }
 
     fn put(&self, py: Python<'_>, key: &str, data: &Bound<'_, PyAny>) -> PyResult<Put> {
-        self.host.check()?;
-        let service = &self.host.service;
-        if service.cfg.receiver.is_none() {
-            return Err(PyValueError::new_err("no trusted receiver configured"));
-        }
-        let Some((lease, raw)) = self.host.memory()?.stage(py, &service.transfers, data)? else {
+        let Some(offer) = self.publish(py, key, data)? else {
             return Ok((false, 0, None));
         };
-        let result =
-            service
-                .transfers
-                .publish(key, raw, lease, Some(Instant::now() + service.cfg.ttl));
-        match result {
-            Ok(offer) => Ok((
-                true,
-                offer.size,
-                Some(Self::receipt(py, &offer, &service.cfg.bind)?.unbind()),
-            )),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok((false, 0, None)),
-            Err(e) => Err(e.into()),
-        }
+        Ok((
+            true,
+            offer.size,
+            Some(Self::receipt(py, &offer, &self.config().bind)?.unbind()),
+        ))
     }
 
     fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -116,11 +154,27 @@ impl super::Registered for Push {
         data.set_item("zmq_port", cfg.bind.port)?;
         data.set_item("rpc_port", self.host.memory()?.port)?;
         data.set_item("can_put", cfg.receiver.is_some())?;
+        if cfg.cache.is_some() {
+            data.set_item("incarnation", self.host.service.transfers.incarnation())?;
+        }
         Ok(data)
+    }
+
+    fn authorize_cache(&self, py: Python<'_>, host: &str, port: u16, epoch: &str) -> PyResult<()> {
+        let cfg = &self.host.service.cfg;
+        if cfg.cache.is_none() {
+            return Err(PyValueError::new_err("missing paired KV contact"));
+        }
+        self.authorize(py, cfg.receiver.is_some(), host, port, epoch)
     }
 
     fn cleanup(&self, key: &str, prefix: bool) -> PyResult<usize> {
         self.host.check()?;
+        if self.host.service.cfg.cache.is_some() {
+            return Err(PyValueError::new_err(
+                "paired KV cannot retire by key alone",
+            ));
+        }
         Ok(self.host.service.transfers.cleanup(key, prefix))
     }
 

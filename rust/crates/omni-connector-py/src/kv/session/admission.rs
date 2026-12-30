@@ -63,10 +63,10 @@ impl Binding {
             || cfg.role.as_deref() != Some(expected)
             || source_tp != edge.source_tp
             || target_tp != edge.target_tp
-            || !matches!(
+            || !(matches!(
                 endpoint.provider_name(),
                 "SharedMemoryConnector" | "NixlConnector"
-            )
+            ) || (cfg.tp_pair && edge.hunyuan_tp2() && cfg.paired()))
             || cfg.connector.as_deref() != Some(endpoint.provider_name())
         {
             return Err(mismatch());

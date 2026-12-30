@@ -7,7 +7,7 @@
 //! session mutex held. The only blocking lock waits detach from CPython.
 use super::*;
 use crate::policy::RequestEdge;
-use crate::provider::{NativeEndpoint, ReadLease};
+use crate::provider::{CachePublication, NativeEndpoint, ReadLease};
 use omni_connector_shm::transfer::monotonic;
 use pyo3::exceptions::PyRuntimeError;
 use std::collections::{HashMap, HashSet};
@@ -138,13 +138,16 @@ impl Session {
         }
     }
     fn check_read_address(&self, address: Option<&Address>) -> PyResult<()> {
-        if self.cfg.registered_read() {
+        if self.cfg.registered_read() || self.cfg.tp_pair {
             if let Some(address) = address {
                 let (host, port) = self
                     .endpoint()?
                     .paired_sender()
                     .ok_or_else(|| invalid("missing fixed device READ sender"))?;
-                if address.host != host || address.port != port {
+                let expected =
+                    omni_connector_runtime::kv::rank_port(address.port, self.cfg.topo.sizes().2)
+                        .map_err(invalid)?;
+                if address.host != host || expected != port {
                     return Err(invalid(
                         "device READ sender differs from the configured contact",
                     ));
@@ -164,7 +167,7 @@ impl Session {
                 .clone()
                 .or_else(|| self.cfg.configured_sender.clone()),
         };
-        if self.cfg.registered_read() {
+        if self.cfg.registered_read() || self.cfg.tp_pair {
             // A request may corroborate the configured peer. Only the
             // authenticated discovery protocol supplies its descriptor.
             self.check_read_address(address.as_ref())?;
@@ -220,8 +223,11 @@ impl KVTransfer {
         {
             return Err(invalid("KV connector and endpoint configuration disagree"));
         }
-        if cfg.fixed_endpoint() && groups.world.size != 1 {
-            return Err(invalid("paired transfer requires one rank per stage"));
+        cfg.validate_groups(&groups)?;
+        if cfg.tp_pair && !request_edge.as_ref().is_some_and(|edge| edge.hunyuan_tp2()) {
+            return Err(invalid(
+                "paired TP2 requires the verified Hunyuan request edge",
+            ));
         }
         if cfg.send || cfg.recv {
             if let Some(pp) = pp {
@@ -334,7 +340,70 @@ impl KVTransfer {
         if cfg.send && endpoint.provider_name() == "NixlConnector" {
             out.set_item("contact", endpoint.get_connection_info(py)?)?;
         }
+        #[cfg(feature = "control-zmq")]
+        if cfg.tp_pair {
+            let info = endpoint.get_connection_info(py)?;
+            let contact = PyDict::new(py);
+            for key in ["host", "zmq_port", "incarnation"] {
+                contact.set_item(key, required(&info, key)?)?;
+            }
+            out.set_item("contact", contact)?;
+        }
         Ok(Some(out))
+    }
+
+    #[cfg(feature = "control-zmq")]
+    #[staticmethod]
+    fn _cache_pair_declaration(
+        config: &Bound<'_, PyDict>,
+        stage: u32,
+        rank: u32,
+    ) -> PyResult<(String, String, u16)> {
+        let settings = Settings::parse(config, false, rank as usize, 2)?;
+        let role = if settings.send { "sender" } else { "receiver" };
+        if !settings.tp_pair
+            || settings.stage != Some(stage)
+            || settings.role.as_deref() != Some(role)
+        {
+            return Err(invalid(
+                "expected one resolved direction for a paired TP2 cache",
+            ));
+        }
+        stage::preflight_pair(&settings, config, None)?;
+        let extra = required(config, "connector_config")?.cast_into::<PyDict>()?;
+        NativeEndpoint::projected_cache_pair(&extra, stage, rank)
+    }
+
+    /// Install a per-rank peer after the controller has all four startup
+    /// receipts. No address is ever taken from a model request.
+    #[cfg(feature = "control-zmq")]
+    fn authorize_cache_pair(&self, py: Python<'_>, peers: &Bound<'_, PyList>) -> PyResult<usize> {
+        self.0.check()?;
+        let cfg = &self.0.cfg;
+        let binding = self
+            .0
+            .binding
+            .as_ref()
+            .filter(|_| cfg.tp_pair && peers.len() == 2)
+            .ok_or_else(|| invalid("missing verified TP2 cache cohort"))?;
+        let rank = cfg.topo.sizes().2;
+        let peer = peers.get_item(rank)?.cast_into::<PyDict>()?;
+        if settings::integer(&required(&peer, "rank")?)? as usize != rank
+            || settings::integer(&required(&peer, "stage")?)? != cfg.send as u32
+            || required(&peer, "identity")?.extract::<&str>()? != binding.identity
+            || required(&peer, "edge")?.extract::<&str>()? != binding.edge
+        {
+            return Err(invalid("paired cache cohort disagrees with local binding"));
+        }
+        let contact = required(&peer, "contact")?.cast_into::<PyDict>()?;
+        let endpoint = self.0.endpoint()?;
+        endpoint.authorize_cache(
+            py,
+            required(&contact, "host")?.extract()?,
+            required(&contact, "zmq_port")?.extract()?,
+            required(&contact, "incarnation")?.extract()?,
+        )?;
+        Ok(rank)
     }
 
     #[staticmethod]
@@ -391,7 +460,7 @@ impl KVTransfer {
         let pipeline = groups.get_item("pp")?.filter(|v| !v.is_none());
         let groups = Groups::read(groups)?;
         let settings = Settings::parse(config, false, groups.tp.rank, groups.tp.size)?;
-        if settings.registered_read() {
+        if settings.registered_read() || settings.tp_pair {
             if let Some(group) = pipeline {
                 if group.getattr("world_size")?.extract::<usize>()? != 1 {
                     return Err(invalid("device READ requires one pipeline rank"));
@@ -403,9 +472,7 @@ impl KVTransfer {
             .as_deref()
             .ok_or_else(|| invalid("missing KV transfer connector"))?;
         let (senders, receivers, rank) = settings.topo.sizes();
-        if settings.fixed_endpoint() && groups.world.size != 1 {
-            return Err(invalid("paired transfer requires one rank per stage"));
-        }
+        settings.validate_groups(&groups)?;
         if settings.fixed_endpoint() {
             stage::preflight_pair(&settings, config, stage_config)?;
         }

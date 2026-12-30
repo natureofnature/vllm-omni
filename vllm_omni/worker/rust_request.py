@@ -136,7 +136,8 @@ def _retire(worker: Any) -> None:
         manager.close()
 
 
-def _cache_report(edge: Any, spec: dict[str, Any], report: Any, stage: int, rank: int) -> str | None:
+def _cache_report(edge: Any, config: dict[str, Any], report: Any, stage: int, rank: int) -> str | None:
+    spec = config.get("connector_config") or {}
     if not edge.cache:
         if report is not None or spec:
             raise RuntimeError("Unexpected cache endpoint on a prompt-only edge")
@@ -165,6 +166,22 @@ def _cache_report(edge: Any, spec: dict[str, Any], report: Any, stage: int, rank
         if not isinstance(contact, dict) or set(contact) != {"host", "zmq_port"}:
             raise RuntimeError("Missing bound NIXL KV sender")
         expected["contact"] = contact
+    if expected["provider"] == "MooncakeTransferEngineConnector":
+        contact = report.get("contact")
+        projected, host, port = _extension().KVTransfer._cache_pair_declaration(config, stage, rank)
+        if (
+            not edge.hunyuan_tp2
+            or identity != projected
+            or not isinstance(contact, dict)
+            or set(contact) != {"host", "zmq_port", "incarnation"}
+            or contact["host"] != host
+            or type(contact["zmq_port"]) is not int
+            or contact["zmq_port"] != port
+            or not isinstance(contact["incarnation"], str)
+            or len(contact["incarnation"]) != 32
+        ):
+            raise RuntimeError("Paired cache owner disagrees with its declared profile")
+        expected["contact"] = contact
     if (
         not expected["scope"]
         or not isinstance(identity, str)
@@ -187,7 +204,7 @@ def check_request_ranks(edge: Any, config: Any, reports: Any) -> list[dict[str, 
         raise RuntimeError("Mismatched AR request edge")
     if not isinstance(reports, list) or len(reports) != edge.source_tp:
         raise RuntimeError("Incomplete AR request rank reports")
-    spec = (getattr(config.model_config, "omni_kv_config", None) or {}).get("connector_config") or {}
+    kv = getattr(config.model_config, "omni_kv_config", None) or {}
     pending = set(range(edge.source_tp))
     for row in reports:
         rank = row.get("rank") if isinstance(row, dict) else None
@@ -196,7 +213,7 @@ def check_request_ranks(edge: Any, config: Any, reports: Any) -> list[dict[str, 
         pending.remove(rank)
         if not same_topology(dict(_header(edge, rank, native), cache=row.get("cache")), row):
             raise RuntimeError(f"AR request owner disagrees with stage 0 rank {rank}")
-        _cache_report(edge, spec, row["cache"], 0, rank)
+        _cache_report(edge, kv, row["cache"], 0, rank)
     return sorted(reports, key=lambda row: row["rank"])
 
 
@@ -230,18 +247,56 @@ def bind_request_ranks(executor: Any, edge: Any) -> None:
         raise
 
 
+def authorize_rank(runner: Any, peers: list[dict[str, Any]]) -> int:
+    """Keep the startup challenge inside the verified native session."""
+    manager = getattr(runner, "kv_transfer_manager", None)
+    if type(manager) is not _extension().KVTransfer:
+        raise RuntimeError("Missing paired KV rank")
+    return manager.authorize_cache_pair(peers)
+
+
+async def authorize_cache_pairs(
+    source: Any, target: Any, senders: list[dict[str, Any]], receivers: list[dict[str, Any]]
+) -> None:
+    """Pin all four live ranks before publishing the request binding."""
+    rows = [row["cache"] for row in senders + receivers]
+    if (
+        len(rows) != 4
+        or len({row["contact"]["zmq_port"] for row in rows}) != 4
+        or len({row["contact"]["incarnation"] for row in rows}) != 4
+    ):
+        raise RuntimeError("Expected four distinct cache owners")
+    for pool, peers in ((source, receivers), (target, senders)):
+        reply = await pool.collective_rpc(
+            replica_id=0, method="authorize_native_cache_pair", args=([r["cache"] for r in peers],), timeout=30.0
+        )
+        expected: list[Any] = [0, 1] if pool is source else [{"cache_ranks": [0, 1]}]
+        if not same_topology(reply, expected):
+            raise RuntimeError("Incomplete paired cache activation")
+
+
 def verify_request(
-    edge: Any, source: Any, target: Any, senders: list[dict[str, Any]], receivers: list[dict[str, Any]]
+    edge: Any,
+    source: Any,
+    source_stage: Any,
+    target: Any,
+    senders: list[dict[str, Any]],
+    receivers: list[dict[str, Any]],
 ) -> tuple[str, tuple[str, int] | None]:
     """Reconcile the controller's transform and device scope with every live owner."""
     from vllm_omni.distributed.omni_connectors.utils.initialization import KV_RANK_PORT_STRIDE
 
-    spec = (target.connector_config.omni_kv_config or {}).get("connector_config") or {}
+    config = target.connector_config.omni_kv_config or {}
+    spec = config.get("connector_config") or {}
     identity = senders[0]["cache"]["identity"]
     for rank, row in enumerate(receivers):
-        if _cache_report(edge, spec, row.get("cache"), 1, rank) != identity:
+        if _cache_report(edge, config, row.get("cache"), 1, rank) != identity:
             raise RuntimeError("Request KV provider identities disagree")
-    for row in senders:
+    for rank, row in enumerate(senders):
+        if spec.get("type") == "MooncakeTransferEngineConnector":
+            # Recheck the controller's source declaration independently of the
+            # AR worker model config, before granting either direction.
+            _cache_report(edge, source_stage.connector_config.omni_kv_config or {}, row["cache"], 0, rank)
         if row["cache"]["identity"] != identity:
             raise RuntimeError("Request KV sender identities disagree")
     if spec.get("type") != "NixlConnector":

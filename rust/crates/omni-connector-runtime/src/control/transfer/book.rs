@@ -366,6 +366,23 @@ impl Transfers {
         Ok(offer)
     }
 
+    /// Withdraw only an unclaimed direct publication. The comparison and
+    /// removal share the lock with PULL admission, including replay. Once
+    /// claimed, only the normal transfer protocol can settle the operation.
+    pub fn withdraw(&self, offer: &Offer) -> bool {
+        let mut state = self.state();
+        if !state.published.get(&offer.key).is_some_and(|source| {
+            source.offer == *offer
+                && source.phase == Phase::Ready
+                && source.operation.is_none()
+                && source.ordered.is_none()
+        }) {
+            return false;
+        }
+        state.published.remove(&offer.key);
+        true
+    }
+
     pub fn cleanup(&self, key: &str, prefix: bool) -> usize {
         let mut state = self.state();
         if prefix {

@@ -30,6 +30,13 @@ use std::time::{Duration, Instant};
 pub(crate) type Put = (bool, usize, Option<Py<PyDict>>);
 pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 
+#[derive(Clone)]
+pub(crate) enum CachePublication {
+    Key(String),
+    #[cfg(feature = "control-zmq")]
+    Offer(omni_connector_runtime::control::transfer::Offer),
+}
+
 /// Name a frame on a validated ordered edge, including the handoff to
 /// non-worker consumers. SHM already namespaces keys by deployment.
 pub(crate) fn physical_key(
@@ -255,12 +262,64 @@ impl NativeEndpoint {
         &self.name
     }
 
+    #[cfg(feature = "control-zmq")]
+    pub(crate) fn cache_pair(&self) -> Option<&device::push::cache::Pair> {
+        self.registered
+            .as_ref()?
+            .pusher()?
+            .config()
+            .cache
+            .as_deref()
+    }
+
+    #[cfg(feature = "control-zmq")]
+    pub(crate) fn projected_cache_pair(
+        extra: &Bound<'_, PyDict>,
+        stage: u32,
+        rank: u32,
+    ) -> PyResult<(String, String, u16)> {
+        // Use the same resolver and typed config as endpoint startup.
+        // This never opens a listener or loads a vendor SDK.
+        let projected = resolve_native_spec(
+            "MooncakeTransferEngineConnector",
+            extra,
+            Some(stage),
+            None,
+            Some(0),
+            Some(1),
+            Some("kv_transfer"),
+            rank,
+            0,
+            true,
+        )?;
+        let cfg = device::push::Config::parse(&projected)?;
+        let pair = cfg
+            .cache
+            .ok_or_else(|| PyValueError::new_err("missing paired KV layout"))?;
+        Ok((pair.identity, cfg.bind.host, cfg.bind.port))
+    }
+
+    #[cfg(feature = "control-zmq")]
+    pub(crate) fn authorize_cache(
+        &self,
+        py: Python<'_>,
+        host: &str,
+        port: u16,
+        epoch: &str,
+    ) -> PyResult<()> {
+        let _lease = self.lease(py)?;
+        self.registered
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("missing paired cache endpoint"))?
+            .authorize_cache(py, host, port, epoch)
+    }
+
     pub(crate) fn validate_pair(&self, extra: &Bound<'_, PyDict>) -> PyResult<()> {
         #[cfg(feature = "control-zmq")]
         if let Some(endpoint) = &self.registered {
             let spec = Spec::parse(&self.name, extra)?;
             let matches = match &spec.kind {
-                Kind::Push(config) => Some(config) == endpoint.paired_config(),
+                Kind::Push(config) => Some(config) == endpoint.pusher().map(|push| push.config()),
                 Kind::Read(config) => Some(config.as_ref()) == endpoint.read_config(),
                 _ => false,
             };
@@ -349,10 +408,58 @@ impl NativeEndpoint {
         Ok(self.count_put(result))
     }
 
+    pub(crate) fn publish_cache(
+        &self,
+        py: Python<'_>,
+        from: &str,
+        to: &str,
+        key: &str,
+        data: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<CachePublication>> {
+        #[cfg(feature = "control-zmq")]
+        if let Some(push) = self
+            .registered
+            .as_ref()
+            .and_then(|endpoint| endpoint.pusher())
+        {
+            let _lease = self.lease(py)?;
+            let wire = Self::_make_key(key, from, to, self.separator);
+            let offer = push.publish(py, &wire, data)?;
+            if let Some(offer) = &offer {
+                self.record_put(offer.size);
+            }
+            return Ok(offer.map(CachePublication::Offer));
+        }
+        Ok(self
+            .put_strict(py, from, to, key, data)?
+            .0
+            .then(|| CachePublication::Key(key.to_owned())))
+    }
+
+    pub(crate) fn retire_cache(
+        &self,
+        py: Python<'_>,
+        publication: &CachePublication,
+    ) -> PyResult<bool> {
+        match publication {
+            CachePublication::Key(key) => self.cleanup(py, key),
+            #[cfg(feature = "control-zmq")]
+            CachePublication::Offer(offer) => {
+                let Some(_lease) = self.try_lease(py) else {
+                    return Ok(false);
+                };
+                Ok(self
+                    .registered
+                    .as_ref()
+                    .and_then(|endpoint| endpoint.pusher())
+                    .is_some_and(|push| push.withdraw(offer)))
+            }
+        }
+    }
+
     pub(crate) fn cleanup(&self, py: Python<'_>, request_id: &str) -> PyResult<bool> {
-        // Session rollback only holds a logical key. Name-only deletion
-        // cannot prove ownership of a paired generation. Leave it fenced
-        // until its generation expires or the endpoint stops.
+        // A logical key alone cannot prove ownership of a registered
+        // generation. Push cache transfers retain an exact offer instead.
         #[cfg(feature = "control-zmq")]
         if self.registered.is_some() {
             return Ok(false);
@@ -376,10 +483,14 @@ impl NativeEndpoint {
 
     fn count_put(&self, result: Put) -> Put {
         if result.0 {
-            self.puts.fetch_add(1, Relaxed);
-            self.sent.fetch_add(result.1 as u64, Relaxed);
+            self.record_put(result.1);
         }
         result
+    }
+
+    fn record_put(&self, size: usize) {
+        self.puts.fetch_add(1, Relaxed);
+        self.sent.fetch_add(size as u64, Relaxed);
     }
 
     pub(crate) fn get_object(

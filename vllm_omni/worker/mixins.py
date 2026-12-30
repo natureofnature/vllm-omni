@@ -76,6 +76,12 @@ class OmniWorkerMixin:
             connector._wire_mode == b"atomic-v1",
         )
 
+    def authorize_native_cache_pair(self, peers: list[dict[str, Any]]) -> int:
+        """Check the fixed callback for this rank before cache publication."""
+        from vllm_omni.worker.rust_request import authorize_rank
+
+        return authorize_rank(self.model_runner, peers)
+
     def authorize_omni_connector_peer(self, receipt: dict[str, Any]) -> bool:
         """Verify an upstream or callback address supplied during startup."""
         plane = getattr(self.model_runner, "_omni_data_plane", None)

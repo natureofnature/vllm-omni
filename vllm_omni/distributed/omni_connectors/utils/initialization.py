@@ -559,6 +559,10 @@ def _validate_ordered_claim(
         raise ValueError(f"Conflicting rust_full connector types for edge {edge}")
     if "runtime_links" in incoming.extra:
         raise ValueError("runtime_links is reserved for stage-local projection")
+    if incoming.name == "MooncakeTransferEngineConnector" and incoming.extra.get("protocol") == "rdma":
+        raise ValueError(
+            "Mooncake RDMA provider is not qualified in Rust. The native TCP profile requires explicit selection."
+        )
     native_connector_requested(incoming.extra)
     native = native_connector_module(incoming.name)
     opposite = existing.extra if existing is not None else None

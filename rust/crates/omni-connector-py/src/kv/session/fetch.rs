@@ -203,6 +203,10 @@ impl<'py> Reads<'_, 'py> {
                             if p.request != plan.ids[slot.id] {
                                 return Err(invalid("KV request ID mismatch"));
                             }
+                            #[cfg(feature = "control-zmq")]
+                            if let Some(pair) = endpoint.cache_pair() {
+                                pair.validate(&p.layers, &p.metadata)?;
+                            }
                             Ok(p)
                         });
                         match decoded {
