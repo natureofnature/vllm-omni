@@ -3,6 +3,7 @@
 
 from contextlib import ExitStack
 from copy import deepcopy
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,6 +59,13 @@ def test_model_transfer_loader_never_drops_native_configuration(
     )
     deploy = tmp_path / "deploy.yaml"
     deploy.write_text(yaml.safe_dump(config))
+    # The first valid Rust sender needs the native validator before the
+    # opposite declaration is parsed. A missing extension must never fall back.
+    if (backend, sender, receiver) == ("rust_full", "rust", "python") and find_spec("_omni_shm") is None:
+        with pytest.raises(ModuleNotFoundError) as exc:
+            load_omni_transfer_config_for_model("demo", str(deploy), deployment_scope="launch")
+        assert exc.value.name == "_omni_shm"
+        return
     with pytest.raises(ValueError, match="implementation"):
         load_omni_transfer_config_for_model("demo", str(deploy), deployment_scope="launch")
 
