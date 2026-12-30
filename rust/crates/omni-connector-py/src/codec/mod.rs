@@ -219,11 +219,15 @@ fn restore_key(py: Python<'_>, key: Output<'_>) -> PyResult<Py<PyAny>> {
             Ok(PyTuple::new(py, keys)?.into_any().unbind())
         }
         Value::Map(..) => Err(PyValueError::new_err("invalid MessagePack map key")),
-        scalar => restore::<false>(py, scalar),
+        scalar => restore::<false>(py, scalar, None),
     }
 }
 
-fn restore<const PLAIN: bool>(py: Python<'_>, value: Output<'_>) -> PyResult<Py<PyAny>> {
+fn restore<const PLAIN: bool>(
+    py: Python<'_>,
+    value: Output<'_>,
+    frame: Option<&Bound<'_, PyBytes>>,
+) -> PyResult<Py<PyAny>> {
     match value {
         Value::Nil => Ok(py.None()),
         Value::Bool(b) => b.into_py_any(py),
@@ -234,13 +238,13 @@ fn restore<const PLAIN: bool>(py: Python<'_>, value: Output<'_>) -> PyResult<Py<
         Value::List(items) => {
             let list = PyList::empty(py);
             for item in items {
-                list.append(restore::<PLAIN>(py, item)?)?;
+                list.append(restore::<PLAIN>(py, item, frame)?)?;
             }
             Ok(list.into_any().unbind())
         }
         Value::Map(entries, _) => {
             if !PLAIN {
-                if let Some(array) = arrays::restore(py, &entries)? {
+                if let Some(array) = arrays::restore(py, &entries, frame)? {
                     return Ok(array);
                 }
             }
@@ -255,7 +259,7 @@ fn restore<const PLAIN: bool>(py: Python<'_>, value: Output<'_>) -> PyResult<Py<
                 if dict.contains(&key)? {
                     return Err(PyValueError::new_err("duplicate MessagePack map key"));
                 }
-                dict.set_item(key, restore::<PLAIN>(py, v)?)?;
+                dict.set_item(key, restore::<PLAIN>(py, v, frame)?)?;
             }
             if PLAIN {
                 Ok(dict.into_any().unbind())
@@ -270,7 +274,23 @@ pub(crate) fn decode(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| wire::unpack(data))
         .map_err(PyValueError::new_err)?;
-    restore::<false>(py, value)
+    restore::<false>(py, value, None)
+}
+
+/// Keep the immutable caller buffer rooted while validating large worker
+/// outputs on a background thread. Its raw bytes never escape as views.
+pub(crate) fn decode_worker_frame(frame: &Bound<'_, PyBytes>) -> PyResult<Py<PyAny>> {
+    if !frame.is_exact_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "external worker input requires immutable bytes",
+        ));
+    }
+    let py = frame.py();
+    let bytes = frame.as_bytes();
+    let value = py
+        .detach(|| wire::unpack(bytes))
+        .map_err(PyValueError::new_err)?;
+    restore::<false>(py, value, Some(frame))
 }
 
 /// Control metadata must never invoke model object or tensor constructors.
@@ -279,7 +299,7 @@ pub(crate) fn decode_metadata(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyDict
     let value = py
         .detach(|| wire::unpack(data))
         .map_err(PyValueError::new_err)?;
-    Ok(restore::<true>(py, value)?
+    Ok(restore::<true>(py, value, None)?
         .into_bound(py)
         .cast_into::<PyDict>()?
         .unbind())

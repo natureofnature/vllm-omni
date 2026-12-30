@@ -221,7 +221,7 @@ pub(super) fn issue<'py>(
     stream: &str,
     (from, to, replica, sample): (u32, u32, u32, usize),
     origin: &Bound<'py, PyBytes>,
-    frame: Option<&Bound<'py, PyBytes>>,
+    frame: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyBytes>)> {
     let origin: Origin =
         serde_json::from_slice(origin.as_bytes()).map_err(|e| invalid(e.to_string()))?;
@@ -231,7 +231,15 @@ pub(super) fn issue<'py>(
     {
         return Err(invalid("conflicting native worker handoff"));
     }
-    let frame = frame.map(|v| receipt::marker(v)).transpose()?;
+    let frame = frame
+        .map(|v| {
+            if let Ok(prepared) = v.cast::<public::PreparedFrame>() {
+                Ok(prepared.get().digest.clone())
+            } else {
+                receipt::marker(v)
+            }
+        })
+        .transpose()?;
     let source = Source {
         request: id.into(),
         stream: stream.into(),

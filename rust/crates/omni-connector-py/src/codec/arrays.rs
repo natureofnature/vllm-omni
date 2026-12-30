@@ -185,6 +185,16 @@ pub(crate) fn tensor(
     shape: Vec<usize>,
     data: &[u8],
 ) -> PyResult<Py<PyAny>> {
+    restore_tensor(py, format, shape, data, None)
+}
+
+fn restore_tensor(
+    py: Python<'_>,
+    format: &str,
+    shape: Vec<usize>,
+    data: &[u8],
+    frame: Option<&Bound<'_, PyBytes>>,
+) -> PyResult<Py<PyAny>> {
     check_size(&shape, tensor_width(format)?, data)?;
     let torch = py.import("torch")?;
     let kwargs = PyDict::new(py);
@@ -195,7 +205,20 @@ pub(crate) fn tensor(
         // Copy into torch's own typed allocation. The result is writable,
         // aligned and independent of the frame and of the sending tensor.
         let storage = tensor_bytes(&torch, &out.call_method1("reshape", (-1,))?)?;
-        PyBuffer::<u8>::get(&storage)?.copy_from_slice(py, data)?;
+        if let Some(frame) = frame.filter(|_| data.len() >= 1024 * 1024) {
+            // NumPy's numeric copy releases the GIL. Use a read-only
+            // view of the original bytes, with no writable aliases.
+            let raw = frame.as_bytes();
+            let offset = (data.as_ptr() as usize)
+                .checked_sub(raw.as_ptr() as usize)
+                .filter(|&i| i <= raw.len() && data.len() <= raw.len() - i)
+                .ok_or_else(|| PyValueError::new_err("tensor is outside its worker frame"))?;
+            let np = py.import("numpy")?;
+            let src = np.call_method1("frombuffer", (frame, "uint8", data.len(), offset))?;
+            np.call_method1("copyto", (storage, src))?;
+        } else {
+            PyBuffer::<u8>::get(&storage)?.copy_from_slice(py, data)?;
+        }
     }
     Ok(out.unbind())
 }
@@ -257,6 +280,7 @@ fn ndarray(
 pub(super) fn restore(
     py: Python<'_>,
     fields: &[(Output<'_>, Output<'_>)],
+    frame: Option<&Bound<'_, PyBytes>>,
 ) -> PyResult<Option<Py<PyAny>>> {
     // The marker predicate is evaluated on the raw MessagePack values.
     // False markers are ordinary metadata. A second marker can still select
@@ -314,7 +338,7 @@ pub(super) fn restore(
             })
             .collect::<PyResult<Vec<_>>>()?;
     if kind == TENSOR {
-        tensor(py, format, shape, data).map(Some)
+        restore_tensor(py, format, shape, data, frame).map(Some)
     } else {
         ndarray(py, kind, format, shape, data).map(Some)
     }

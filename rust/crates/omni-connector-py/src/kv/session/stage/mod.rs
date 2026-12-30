@@ -354,9 +354,14 @@ impl StageTransfer {
         stream: &str,
         edge: (u32, u32, u32, usize),
         origin: &Bound<'py, PyBytes>,
-        frame: Option<&Bound<'py, PyBytes>>,
+        frame: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyDict>, Bound<'py, PyBytes>)> {
         worker::issue(prompt, request_id, stream, edge, origin, frame)
+    }
+
+    #[staticmethod]
+    fn _prepare_worker_frame(frame: &Bound<'_, PyBytes>) -> PyResult<public::PreparedFrame> {
+        public::prepare(frame)
     }
 
     #[staticmethod]
@@ -367,7 +372,7 @@ impl StageTransfer {
         stage: u32,
         inputs: Vec<String>,
         optional: Vec<String>,
-        frame: Option<&Bound<'py, PyBytes>>,
+        frame: Option<&Bound<'py, public::PreparedFrame>>,
         original: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<(Bound<'py, PyDict>, Option<Bound<'py, PyBytes>>)> {
         public::external(prompt, request, stage, inputs, optional, frame, original)

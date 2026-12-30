@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -60,6 +62,12 @@ def rank_coverage(worker: Any) -> dict[str, Any]:
     }
 
 
+def _prepare_frame(frame: bytes) -> Any:
+    from vllm_omni.worker.rust_full import _extension
+
+    return _extension().StageTransfer._prepare_worker_frame(frame)
+
+
 @dataclass(frozen=True)
 class DiffusionBinding:
     """Admission authority owned by a verified local pool, never by a prompt."""
@@ -75,7 +83,7 @@ class DiffusionBinding:
         prompt: Any,
         request: str,
         stream: WorkerStream,
-        frame: bytes | None = None,
+        prepared: Any = None,
     ) -> tuple[Any, DiffusionSubmitKwargs]:
         from vllm_omni.worker.rust_full import _extension
 
@@ -87,11 +95,11 @@ class DiffusionBinding:
             stream.wire,
             (self.stage - 1, self.stage, 0, 0),
             self.worker_origin,
-            frame,
+            prepared,
         )
         submit: DiffusionSubmitKwargs = {"stage_payload_receipt": receipt}
-        if frame is not None:
-            submit["payload_sender_info"] = frame
+        if prepared is not None:
+            submit["payload_sender_info"] = prepared.data
         return staged, submit
 
     def forward(
@@ -132,14 +140,7 @@ class DiffusionBinding:
             raise NativeKVHandoffError("lost native diffusion stage receipt")
         return prompt, {"stage_payload_receipt": receipt}
 
-    def admit_external(
-        self,
-        msg: NextStageInputMessage,
-        stream: WorkerStream,
-    ) -> tuple[Any, DiffusionSubmitKwargs]:
-        """A public run() can return only data. Mint a new admission after validation."""
-        from vllm_omni.worker.rust_full import _extension
-
+    def _external_frame(self, msg: NextStageInputMessage) -> bytes | None:
         submit = msg.submit_kwargs or {}
         worker = self.worker_origin is not None
         frame = submit.get("payload_sender_info")
@@ -147,9 +148,44 @@ class DiffusionBinding:
             msg.source_stage_id != self.stage - 1
             or set(submit) != ({"payload_sender_info"} if worker else set())
             or (worker and (type(frame) is not bytes or not frame))
+            or len(msg.requests) != 1
             or type(msg.requests[0]) is not dict
         ):
             raise ValueError("a native external diffusion handoff requires self-contained data")
+        return frame if isinstance(frame, bytes) else None
+
+    async def prepare_worker(self, msg: NextStageInputMessage) -> Any:
+        """The worker thread gets immutable bytes only, never a stream or deployment."""
+        frame = self._external_frame(msg)
+        if frame is None:
+            raise ValueError("missing external diffusion worker frame")
+        job = asyncio.get_running_loop().run_in_executor(None, _prepare_frame, frame)
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            # The executor cannot cancel a running decoder. Join its one
+            # invocation before releasing the admission or interpreter.
+            while not job.done():
+                with suppress(Exception, asyncio.CancelledError):
+                    await asyncio.shield(job)
+            with suppress(Exception, asyncio.CancelledError):
+                job.result()
+            raise
+        except (ValueError, TypeError, KeyError, RuntimeError, OverflowError) as exc:
+            raise ValueError(f"invalid external diffusion data: {exc}") from exc
+
+    def admit_external(
+        self,
+        msg: NextStageInputMessage,
+        stream: WorkerStream,
+        prepared: Any = None,
+    ) -> tuple[Any, DiffusionSubmitKwargs]:
+        """A public run() can return only data. Mint a new admission after validation."""
+        from vllm_omni.worker.rust_full import _extension
+
+        frame = self._external_frame(msg)
+        if frame is not (prepared.data if prepared is not None else None):
+            raise ValueError("external worker payload changed during preparation")
         try:
             staged, receipt = _extension().StageTransfer._external_input(
                 msg.requests[0],
@@ -157,11 +193,11 @@ class DiffusionBinding:
                 self.stage,
                 self.inputs,
                 self.optional,
-                frame,
+                prepared,
                 msg.prompt,
             )
-            if worker and isinstance(frame, bytes):
-                return self._worker_handoff(staged, msg.request_id, stream, frame)
+            if prepared is not None:
+                return self._worker_handoff(staged, msg.request_id, stream, prepared)
             if receipt is None:
                 if self.inputs:
                     raise ValueError("no diffusion inputs were returned")
@@ -343,6 +379,8 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
         source = senders.get(index - 1)
         origin = None
         if source is not None:
+            if not callable(getattr(native.StageTransfer, "_prepare_worker_frame", None)):
+                raise RuntimeError("Missing native diffusion worker frame validation")
             if local["inputs"] != ["encoder_output"] or local["optional"]:
                 raise ValueError("Worker conditioning input must be present and required")
             # Ordered NIXL peers verify the live contact and incarnation

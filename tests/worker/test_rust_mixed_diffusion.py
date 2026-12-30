@@ -361,7 +361,7 @@ async def test_wan_two_verified_edges_and_public_run(monkeypatch, native, name, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "problem", ["missing", "duplicate", "abi", "identity", "origin", "endpoint", "stage", "errors"]
+    "problem", ["missing", "duplicate", "abi", "identity", "origin", "endpoint", "stage", "errors", "validator"]
 )
 async def test_seal_fails_closed_without_enabling_ingress(monkeypatch, native, problem):
     with ExitStack() as stack:
@@ -387,7 +387,7 @@ async def test_seal_fails_closed_without_enabling_ingress(monkeypatch, native, p
                 rows[1]["deployment"]["endpoint"] = True
             elif problem == "errors":
                 rows[1]["stats"]["errors"] = 1
-            else:
+            elif problem == "stage":
                 rows[1]["stage"] = 0
             return result
 
@@ -397,8 +397,11 @@ async def test_seal_fails_closed_without_enabling_ingress(monkeypatch, native, p
             "duplicate": "duplicate diffusion rank",
             "identity": "provider identity",
             "origin": "Conflicting native source binding",
+            "validator": "Missing native diffusion worker frame validation",
         }.get(problem, "Invalid native diffusion stage")
-        with pytest.raises((RuntimeError, ValueError), match=expected):
+        with monkeypatch.context() as context, pytest.raises((RuntimeError, ValueError), match=expected):
+            if problem == "validator":
+                context.setattr(native.StageTransfer, "_prepare_worker_frame", None)
             await verify_rust_full_stages(pools, local_stages=deployed.stages)
         initial = pools[1]._native_diffusion_binding
         assert initial is None
@@ -631,3 +634,273 @@ async def test_controller_rejects_unverified_pair_even_with_matching_reports(nat
         with pytest.raises(ValueError, match="Unverified native diffusion provider"):
             await verify_rust_full_stages(pools, local_stages=deployed.stages)
         assert all(p._native_diffusion_binding is None for p in pools)
+
+
+def _worker_message(raw, request_id="r"):
+    from vllm import SamplingParams
+
+    from vllm_omni.engine.messages import NextStageInputMessage
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    return NextStageInputMessage(
+        request_id=request_id,
+        source_stage_id=0,
+        receiver_stage_id=1,
+        requests=[{}],
+        submit_kwargs={"payload_sender_info": raw},
+        prompt={},
+        stage_output=None,
+        sampling_params_list=[SamplingParams(max_tokens=8), OmniDiffusionSamplingParams()],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event", ["abort", "shutdown", "cancel", "shared", "binding", "frame", "prompt", "id", "successor"]
+)
+async def test_external_frame_admission_fences_inflight_validation(monkeypatch, native, event):
+    import asyncio
+
+    from tests.engine.test_rust_worker_stream import _add
+    from vllm_omni.engine.messages import AbortRequestMessage
+    from vllm_omni.engine.shared_request_queue import SharedRequestQueue
+    from vllm_omni.worker import rust_diffusion
+
+    with ExitStack() as stack:
+        deployed = _deploy(H3, monkeypatch, stack, native)
+        orch = deployed.orch
+        await verify_rust_full_stages(orch.stage_pools, local_stages=deployed.stages)
+        capture = _capture(deployed.clients[1])
+        raw = native.encode_payload({"encoder_output": sender._full_encoder_output(), "meta": {"finished": True}})
+        msg = _worker_message(raw)
+        entered, release = threading.Event(), threading.Event()
+        loop_thread = threading.get_ident()
+        prepare = rust_diffusion._prepare_frame
+        count = 0
+
+        def blocked(frame):
+            nonlocal count
+            assert type(frame) is bytes and frame is raw and threading.get_ident() != loop_thread
+            count += 1
+            entered.set()
+            assert release.wait(10)
+            if count == 1 and event == "successor":
+                raise ValueError("late unsuccessful decode")
+            return prepare(frame)
+
+        monkeypatch.setattr(rust_diffusion, "_prepare_frame", blocked)
+        if event == "shared":
+            orch._shared_requests = SharedRequestQueue(SimpleNamespace(state="READY"))
+            orch._shared_requests.active = "r"
+        task = asyncio.create_task(orch._handle_next_stage_input(msg))
+        successor = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert not orch.request_states
+            await orch._handle_next_stage_input(msg)
+            await orch._handle_add_request(_add())
+            assert [orch.output_async_queue.get_nowait().status_code for _ in range(2)] == [409, 409]
+            assert count == 1
+            capture.assert_not_awaited()
+            if event in {"abort", "successor"}:
+                await orch._handle_abort(AbortRequestMessage(request_ids=["r"]))
+                if event == "successor":
+                    successor = asyncio.create_task(orch._handle_next_stage_input(_worker_message(raw)))
+                    await asyncio.sleep(0)
+                    assert count == 1 and "r" in orch._preparing_worker_frames
+            elif event == "shutdown":
+                orch._shutdown_event.set()
+            elif event == "cancel":
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+            elif event == "binding":
+                orch.stage_pools[1]._native_diffusion_binding = None
+            elif event == "shared":
+                assert not orch._shared_requests._idle.is_set()
+                orch._shared_requests.finish(["r"], aborted=True)
+            elif event == "id":
+                msg.request_id = "other"
+            elif event == "frame":
+                msg.submit_kwargs["payload_sender_info"] = memoryview(raw).tobytes()
+            else:
+                msg.prompt = {"source_host": "forged"}
+        finally:
+            release.set()
+        if event == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await task
+        if successor:
+            await successor
+            assert count == 2 and set(orch.request_states) == {"r"}
+            capture.assert_awaited_once()
+        else:
+            assert not orch.request_states
+            capture.assert_not_awaited()
+        if event in {"prompt", "id", "frame", "binding"}:
+            error = orch.output_async_queue.get_nowait()
+            assert error.request_id == "r" and error.status_code == 400
+        if event == "shared":
+            assert orch._shared_requests._idle.is_set()
+        assert orch.output_async_queue.empty()
+        assert not orch._preparing_worker_frames
+
+
+@pytest.mark.parametrize("rows", [0, 256])
+def test_only_external_large_worker_tensors_copy_from_read_only_storage(native, monkeypatch, rows):
+    from hashlib import sha256
+
+    import numpy as np
+
+    from tests.model_executor.stage_input_processors.test_minimax_h3 import _encoder_output
+
+    payload = _encoder_output()
+    tensor = torch.randn((rows, 5120), dtype=torch.bfloat16)
+    payload["hidden_states"]["output"] = tensor
+    payload["meta"]["token_role_ids"] = torch.zeros(rows, dtype=torch.int64)
+    expected = tensor.view(torch.uint8).numpy().tobytes()
+    frame = {"meta": {"finished": True, "padding": ""}, "encoder_output": payload}
+    raw = native.encode_payload(frame)
+    if rows and raw.index(expected[:64]) % 2 == 0:
+        frame["meta"]["padding"] = "x"
+        raw = native.encode_payload(frame)
+    digest = sha256(raw).digest()
+    captured = []
+    copyto = np.copyto
+
+    def copy(dst, src):
+        assert src.base is raw and not src.flags.writeable
+        assert src.ctypes.data % 2 == 1
+        assert dst.flags.writeable and not np.shares_memory(dst, src)
+        copyto(dst, src)
+        captured.append(dst)
+
+    monkeypatch.setattr(np, "copyto", copy)
+    decoded = native.decode_payload(raw)
+    hidden = decoded["encoder_output"]["hidden_states"]["output"]
+    torch.testing.assert_close(hidden, tensor)
+    assert not captured
+    prepared = native.StageTransfer._prepare_worker_frame(raw)
+    assert prepared.data is raw
+    with pytest.raises(ValueError, match="missing required external stage field missing"):
+        native.StageTransfer._external_input({"missing": 1}, "r", 1, ["missing"], [], prepared)
+    native.StageTransfer._external_input({}, "r", 1, ["encoder_output", "missing"], ["missing"], prepared)
+    if rows:
+        (storage,) = captured
+        assert storage.tobytes() == expected
+        storage.fill(0)
+    else:
+        assert not captured
+    hidden.zero_()
+    assert sha256(raw).digest() == digest
+
+
+def test_validation_rejects_mutable_corrupt_and_nonterminal_frames(native):
+    class CustomBytes(bytes):
+        pass
+
+    payload = sender._full_encoder_output()
+    frame = {"encoder_output": payload, "meta": {"finished": True}}
+    prepare = native.StageTransfer._prepare_worker_frame
+    raw = native.encode_payload(frame)
+    for bad in (CustomBytes(raw), bytearray(raw), memoryview(raw)):
+        with pytest.raises(TypeError):
+            prepare(bad)
+    for broken in (raw[:-1], raw + b"\x00"):
+        with pytest.raises(ValueError):
+            prepare(broken)
+    with pytest.raises(ValueError, match="terminal full payload"):
+        prepare(native.encode_payload({**frame, "meta": {"finished": False}}))
+    payload["meta"]["token_role_ids"][0] = 2
+    with pytest.raises(RuntimeError, match="token_tags"):
+        prepare(native.encode_payload(frame))
+    payload["meta"]["token_role_ids"][0] = 1
+    payload["hidden_states"]["output"] = torch.zeros((4, 5119), dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="hidden_states"):
+        prepare(native.encode_payload(frame))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("abort", [True, False], ids=["abort", "invalid-frame"])
+async def test_shared_queue_drains_after_frame_validation_before_next_admission(native, monkeypatch, abort):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+
+    from vllm_omni.engine.messages import AbortRequestMessage
+    from vllm_omni.engine.shared_request_queue import SharedRequestQueue
+    from vllm_omni.worker import rust_diffusion
+
+    with ExitStack() as stack:
+        deployed = _deploy(H3, monkeypatch, stack, native)
+        orch = deployed.orch
+        await verify_rust_full_stages(orch.stage_pools, local_stages=deployed.stages)
+        capture = _capture(deployed.clients[1])
+        raw = native.encode_payload({"encoder_output": sender._full_encoder_output(), "meta": {"finished": True}})
+        prepare = rust_diffusion._prepare_frame
+        timeline = []
+        entered, release = threading.Event(), threading.Event()
+        submitted = asyncio.Event()
+        stop = orch._shutdown_event
+
+        def blocked(frame):
+            if not entered.is_set():
+                timeline.append("start A")
+                entered.set()
+                assert release.wait(10)
+                try:
+                    return prepare(frame)
+                finally:
+                    timeline.append("exit A")
+            timeline.append("start B")
+            return prepare(frame)
+
+        async def drain():
+            assert timeline == ["start A", "exit A"], timeline
+            timeline.append("drain")
+
+        async def submit(request, *args, **kwargs):
+            timeline.append("submit " + request)
+            submitted.set()
+
+        monkeypatch.setattr(rust_diffusion, "_prepare_frame", blocked)
+        capture.side_effect = submit
+        group = Mock(state="READY", drain_requests=AsyncMock(side_effect=drain))
+        orch.weight_sharing = group
+        gate = orch._shared_requests = SharedRequestQueue(group)
+        handler = asyncio.create_task(orch._request_handler())
+        worker = asyncio.create_task(gate.run(orch._dispatch_message, stop))
+        try:
+            await orch.request_async_queue.put(_worker_message(raw if abort else b"broken", "A"))
+            await orch.request_async_queue.put(_worker_message(raw, "B"))
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert gate.active == "A" and "B" in gate.pending
+            assert not orch.request_states and not gate._idle.is_set()
+            if abort:
+                await orch.request_async_queue.put(AbortRequestMessage(request_ids=["A"], rpc_id="cancel-A"))
+                assert (await asyncio.wait_for(orch.rpc_async_queue.get(), 3)).success
+                assert gate._finished.is_set() and "A" not in orch._preparing_worker_frames
+            assert timeline == ["start A"] and not gate._idle.is_set()
+            capture.assert_not_awaited()
+            group.drain_requests.assert_not_awaited()
+            release.set()
+            await asyncio.wait_for(submitted.wait(), 5)
+            if not abort:
+                error = orch.output_async_queue.get_nowait()
+                assert error.request_id == "A" and error.status_code == 400
+            assert orch.output_async_queue.empty()
+            assert set(orch.request_states) == {"B"} and gate.active == "B"
+            assert not orch._preparing_worker_frames
+            assert timeline == ["start A", "exit A", "drain", "start B", "submit B"], timeline
+            capture.assert_awaited_once()
+            group.drain_requests.assert_awaited_once()
+            assert not handler.done() and not worker.done()
+
+        finally:
+            release.set()
+            stop.set()
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
+            await asyncio.wait_for(worker, 5)

@@ -37,10 +37,13 @@ class SharedRequestQueue:
         self._idle = asyncio.Event()
         self._idle.set()
 
+    def accepting(self, request_id: str) -> bool:
+        return request_id == self.active and not self._finished.is_set()
+
     @asynccontextmanager
     async def submission(self, request_id: str) -> AsyncIterator[bool]:
         """Keep cancellation draining behind any already-started stage submit."""
-        if request_id != self.active or self._finished.is_set():
+        if not self.accepting(request_id):
             yield False
             return
         self._submissions += 1

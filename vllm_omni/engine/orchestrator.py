@@ -592,6 +592,8 @@ class OrchestratorBase:
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
         self.request_states: dict[str, OrchestratorRequestState] = {}
         self._native_worker_owners: dict[str, str] = {}
+        self._preparing_worker_frames: dict[str, object] = {}
+        self._worker_frame_lock = asyncio.Lock()
         self._init_metrics_state(
             stage_pools,
             running_counter,
@@ -1050,6 +1052,7 @@ class OrchestratorBase:
             owner = self._native_worker_owners.get(name, name)
             if (
                 owner not in self.request_states
+                and name not in self._preparing_worker_frames
                 and not self._cfg_tracker.is_companion(name)
                 and not (
                     before_enqueue
@@ -2607,6 +2610,8 @@ class OrchestratorBase:
             return []
 
         self._discard_shared_requests(request_ids)
+        for req_id in request_ids:
+            self._preparing_worker_frames.pop(req_id, None)
         cleanup_ids = list(dict.fromkeys(request_ids))
         batch = set(cleanup_ids)
         orphaned_parents: dict[str, str] = {}
@@ -4656,6 +4661,57 @@ class Orchestrator(OrchestratorBase):
             return True
         return False
 
+    async def _prepare_worker_frame(self, msg: NextStageInputMessage, binding: Any) -> Any:
+        # The handler awaits this submission in FIFO order. A shared
+        # queue can still dispatch aborts while the decoder has the GIL
+        # released. Reserve before yielding and never clear a successor.
+        req_id, stage = msg.request_id, msg.receiver_stage_id
+        ticket = object()
+        self._preparing_worker_frames[req_id] = ticket
+        shared = self._shared_requests
+        guard = shared.submission(req_id) if shared is not None else nullcontext(True)
+
+        def active() -> bool:
+            return (
+                self._preparing_worker_frames.get(req_id) is ticket
+                and not self._shutdown_event.is_set()
+                and (shared is None or shared.accepting(req_id))
+            )
+
+        try:
+            # Limit large temporary decodes to one per controller, even
+            # when a shared submission and a public handoff overlap.
+            async with guard as allowed, self._worker_frame_lock:
+                if not allowed or not active():
+                    return None
+                failure = None
+                try:
+                    prepared = await binding.prepare_worker(msg)
+                except ValueError as exc:
+                    failure = exc
+                if not active():
+                    return None
+                if failure is not None:
+                    raise failure
+                if (
+                    msg.request_id != req_id
+                    or msg.receiver_stage_id != stage
+                    or self.stage_pools[stage]._native_diffusion_binding is not binding
+                ):
+                    raise ValueError("native worker admission changed during preparation")
+                return prepared
+        finally:
+            if self._preparing_worker_frames.get(req_id) is ticket:
+                del self._preparing_worker_frames[req_id]
+
+    def _validate_stage_input(self, msg: NextStageInputMessage) -> None:
+        msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
+        if native_streams_enabled() and (
+            len(msg.requests) != 1
+            or any((getattr(p, "n", 1) or 1) != 1 for p in msg.sampling_params_list[msg.receiver_stage_id :])
+        ):
+            raise ValueError("native stage handoff requires one request and one receiver sample")
+
     async def _handle_next_stage_input(self, msg: NextStageInputMessage) -> None:
         """Submit a next stage input returned by an earlier request as a new request at its receiver stage."""
         req_id = msg.request_id
@@ -4666,17 +4722,18 @@ class Orchestrator(OrchestratorBase):
         submit_kwargs = msg.submit_kwargs
         native_streams: tuple[WorkerStream, ...] | None = None
         try:
-            msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
-            if native_streams_enabled() and (
-                len(msg.requests) != 1
-                or any((getattr(p, "n", 1) or 1) != 1 for p in msg.sampling_params_list[receiver_stage_id:])
-            ):
-                raise ValueError("native stage handoff requires one request and one receiver sample")
+            self._validate_stage_input(msg)
             if native_streams_enabled():
                 native_streams = admit_samples(req_id)
                 binding = getattr(self.stage_pools[receiver_stage_id], "_native_diffusion_binding", None)
                 if binding is not None:
-                    prompt, submit_kwargs = binding.admit_external(msg, native_streams[0])
+                    prepared = None
+                    if binding.worker_origin is not None:
+                        prepared = await self._prepare_worker_frame(msg, binding)
+                        if prepared is None:
+                            return
+                        self._validate_stage_input(msg)
+                    prompt, submit_kwargs = binding.admit_external(msg, native_streams[0], prepared)
                     stage_requests = [prompt]
         except ValueError as exc:
             await self._fail_request_client_error(req_id, receiver_stage_id, str(exc))
@@ -4813,7 +4870,11 @@ class Orchestrator(OrchestratorBase):
                 # Check only names that are already live. Generating n
                 # children here would allocate before validating the
                 # request topology and the per-sample KV limit.
-                for active in self._native_worker_owners.keys() | self.request_states.keys():
+                for active in (
+                    self._native_worker_owners.keys()
+                    | self.request_states.keys()
+                    | self._preparing_worker_frames.keys()
+                ):
                     if self._sample_name(active, request_id, n):
                         names = (*reserved, active)
                         break
