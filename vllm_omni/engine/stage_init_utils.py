@@ -747,7 +747,9 @@ def extract_stage_metadata(stage_config: Any) -> StageMetadata:
 
 def _resolve_prewarm_payload_hook(path: str | None) -> Callable | None:
     if path and os.environ.get("VLLM_OMNI_CONNECTOR_BACKEND") == "rust_full":
-        raise ValueError(f"Unsupported rust_full prewarm payload processor {path!r}")
+        from _omni_shm import PrewarmPolicy
+
+        return PrewarmPolicy(path)
     return _resolve_omni_metadata_hook(path)
 
 

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Model-owned stage metadata and CPU tensor snapshots for request handoff."""
 
+from collections.abc import Callable
+
 import torch
 
 # Speech boundaries are independent of dialogue turn boundaries.
@@ -38,6 +40,17 @@ def unpack_handoff_tensor(value: object) -> object:
     if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or tensor.device.type != "cpu":
         raise ValueError("MiniCPM-o packed handoff must contain a CPU float32 tensor")
     return tensor
+
+
+def resolve_handoff_decoder() -> Callable[[object], object]:
+    """Bind the receiver once per model, after platform bootstrap."""
+    from vllm_omni.engine.worker_stream import native_streams_enabled
+
+    if native_streams_enabled():
+        from _omni_shm import unpack_minicpm_handoff
+
+        return unpack_minicpm_handoff
+    return unpack_handoff_tensor
 
 
 def ends_with_own_row(payload: object, position: int, token_id: int) -> bool:

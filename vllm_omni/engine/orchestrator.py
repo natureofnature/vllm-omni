@@ -287,6 +287,12 @@ def _attach_async_chunk_prewarm_payload(
     payload_func = getattr(stage_client, "async_chunk_prewarm_payload_func", None)
     if not callable(payload_func):
         return None
+    if native_streams_enabled():
+        from _omni_shm import PrewarmPolicy
+
+        if type(payload_func) is not PrewarmPolicy:
+            raise ValueError("Unsupported rust_full prewarm payload processor")
+        return payload_func.attach(prompt, base_input, ASYNC_CHUNK_PREWARM_NS)
     try:
         payload = payload_func(prompt)
     except Exception:

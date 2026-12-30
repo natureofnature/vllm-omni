@@ -15,7 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import random
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -49,6 +49,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import stage_connector_
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
     TEXT_WITHOUT_AUDIO_KEY,
+    resolve_handoff_decoder,
     unpack_handoff_tensor,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
@@ -1311,6 +1312,7 @@ class _MiniCPMTTSProjector(nn.Module):
 class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     """Runner-owned MiniCPM-o 4.5 Talker that emits codec tokens only."""
 
+    _decode_handoff: Callable[[object], object] = staticmethod(unpack_handoff_tensor)
     requires_request_sample_eligibility = True
     # Codec ids of the turn-end stop rule (class attributes so tests can use a small vocabulary).
     silent_codec_ids: tuple[int, ...] = _SILENT_CODEC_IDS
@@ -1322,6 +1324,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
         config: MiniCPMOConfig = vllm_config.model_config.hf_config
         self.config = config
+        self._decode_handoff = resolve_handoff_decoder()
         self.vllm_config = vllm_config
         self._enforce_eager = vllm_config.model_config.enforce_eager
         self._native_backbone_graphs = None
@@ -1775,7 +1778,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 drain_kind = _DRAIN_NONE
             else:
                 token_ids, hidden_states = get_tts_handoff(info_dict)
-                hidden_states = unpack_handoff_tensor(hidden_states)
+                hidden_states = self._decode_handoff(hidden_states)
                 # Cross-process stage transport serializes CPU tensors as lists.
                 # Normalize both local tensor handoffs and transported payloads
                 # before validating/building the Talker condition.

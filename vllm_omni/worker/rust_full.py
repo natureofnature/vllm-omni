@@ -62,6 +62,10 @@ def _extension() -> Any:
         "StageRoute",
         "StagePolicy",
         "InputPolicy",
+        "PrewarmPolicy",
+        "prewarm_counts",
+        "pack_minicpm_handoff",
+        "unpack_minicpm_handoff",
         "check_topology",
         "describe_runtime_links",
         "policy_hooks",
@@ -864,8 +868,6 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         if len(pool.live_replica_ids()) != 1:
             raise ValueError("rust_full requires a dedicated local worker per stage")
         client = pool.stage_client
-        if getattr(client, "async_chunk_prewarm_payload_func", None) is not None:
-            raise ValueError("Unsupported rust_full prewarm payload processor")
         processor = client.custom_process_input_func
         if processor is not None and type(processor) is not NativeInputProcessor:
             raise ValueError("rust_full requires a native stage input processor")
@@ -874,7 +876,14 @@ async def verify_rust_full_stages(pools: list[Any], *, local_stages: Sequence[An
         inputs.append(processor.path if processor is not None else None)
         requires_multimodal_data.append(bool(getattr(client, "requires_multimodal_data", False)))
         sources.append(list(client.engine_input_source or ()))
-        routes.append(_stage_route(native, pool.stage_vllm_config.model_config, graph))
+        route = _stage_route(native, pool.stage_vllm_config.model_config, graph)
+        prewarm = getattr(client, "async_chunk_prewarm_payload_func", None)
+        if not (
+            (prewarm is None and route.prewarm is None)
+            or (type(prewarm) is native.PrewarmPolicy and prewarm.processor == route.prewarm)
+        ):
+            raise ValueError("Unsupported rust_full prewarm payload processor")
+        routes.append(route)
     native.check_topology(routes, sources, inputs, requires_multimodal_data=requires_multimodal_data)
     descriptions = []
     live_providers = []

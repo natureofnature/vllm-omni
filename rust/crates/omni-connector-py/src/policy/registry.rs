@@ -373,7 +373,31 @@ const fn diffusion_prompt(
     }
 }
 
+const MINI_TTS: Role = ("tts", "ar");
+static MINI_INPUT: Input = Input::new(
+    "vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni.tts2code2wav_token_only",
+    minicpm::input,
+);
+
+const fn mini_codec(mode: Mode, path: &'static str, input: Option<&'static Input>) -> Edge {
+    Edge {
+        from: MINI_TTS,
+        to: CODE2WAV,
+        mode,
+        carrier: Carrier::Worker(Builder {
+            path,
+            construct: minicpm::construct,
+            input,
+        }),
+        can_start: false,
+        can_end: true,
+    }
+}
+
 static EDGES: &[Edge] = &[
+    mini_codec(Mode::Full, minicpm::FULL, Some(&MINI_INPUT)),
+    mini_codec(Mode::Stream, minicpm::STREAM, None),
+    mini_codec(Mode::Stream, minicpm::UNIT, None),
     engine_bridge((ASR, JOY), (Mode::Full, Mode::Full), &ASR_TO_JOY, Context::Model, true, true),
     engine_bridge((ASR, JOY), (Mode::Stream, Mode::Stream), &ASR_TO_JOY, Context::Model, true, true),
     engine_bridge((JOY, TTS), (Mode::Full, Mode::Full), &JOY_TO_TTS, Context::Model, false, true),
@@ -776,7 +800,7 @@ static EDGES: &[Edge] = &[
 
 #[pyfunction]
 pub(super) fn policy_hooks() -> HashMap<&'static str, &'static str> {
-    let mut hooks = HashMap::new();
+    let mut hooks = HashMap::from([(minicpm::PREWARM, "async_chunk_prewarm_payload_func")]);
     for edge in EDGES {
         if let Some(builder) = edge.worker() {
             hooks.insert(
@@ -867,14 +891,20 @@ pub(super) fn resolve(
             if stage != u32::MAX
                 && edge.mode.streaming() == streaming
                 && matches(edge.from)
-                && ((stage == 0 && edge.can_start)
-                    || (stage != 0
-                        && EDGES.iter().any(|prior| {
-                            prior.target_mode() == edge.mode
-                                && prior.to == edge.from
-                                && (!matches!(prior.carrier, Carrier::Engine { distance: 2, .. })
-                                    || stage == 2)
-                        })))
+                && (if edge.from == MINI_TTS {
+                    stage == 1
+                } else {
+                    (stage == 0 && edge.can_start)
+                        || (stage != 0
+                            && EDGES.iter().any(|prior| {
+                                prior.target_mode() == edge.mode
+                                    && prior.to == edge.from
+                                    && (!matches!(
+                                        prior.carrier,
+                                        Carrier::Engine { distance: 2, .. }
+                                    ) || stage == 2)
+                            }))
+                })
             {
                 return Ok(edge.worker());
             }
@@ -1161,6 +1191,12 @@ impl StageRoute {
                 .worker
                 .and_then(|builder| builder.input)
                 .is_some_and(|input| std::ptr::eq(input, &H3_ENCODER))
+    }
+
+    #[getter]
+    fn prewarm(&self) -> Option<&'static str> {
+        let incoming = self.projection.as_ref()?.incoming?;
+        (incoming.edge.from == MINI_TTS && incoming.edge.to == CODE2WAV).then_some(minicpm::PREWARM)
     }
 
     #[getter]

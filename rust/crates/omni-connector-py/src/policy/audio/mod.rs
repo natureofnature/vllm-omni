@@ -70,7 +70,7 @@ fn token_prefix<'a>(step: &Step<'a, '_>) -> PyResult<std::borrow::Cow<'a, [i64]>
     }
 }
 
-fn placeholder(py: Python<'_>, length: usize) -> PyResult<Bound<'_, PyDict>> {
+pub(super) fn placeholder(py: Python<'_>, length: usize) -> PyResult<Bound<'_, PyDict>> {
     let item = PyDict::new(py);
     item.set_item(
         "prompt_token_ids",
