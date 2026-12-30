@@ -550,6 +550,23 @@ async def test_release_racing_definite_success_inside_put_rolls_back_on_every_ra
             return result
 
         monkeypatch.setattr(target, "register_memory", hold)
+        retiring, resume = threading.Event(), threading.Event()
+        deregister = target.deregister_memory
+
+        def hold_deregister(descs):
+            retiring.set()
+            assert resume.wait(5)
+            return deregister(descs)
+
+        monkeypatch.setattr(target, "deregister_memory", hold_deregister)
+
+        def outstanding(tx):
+            state = tx.connector.health()
+            # This test has no reader. Cleanup removes publication and
+            # claim state immediately, even if SDK deregistration stalls.
+            assert state["pending_requests"] == state["claims"] == 0
+            assert state["quarantined"] == 0 and not state["sender_fault"]
+            return state["held_entries"], state["held_bytes"]
 
         def send(rank, tx):
             tx.register_cache_stream("r", stream)
@@ -560,19 +577,31 @@ async def test_release_racing_definite_success_inside_put_rolls_back_on_every_ra
         work = asyncio.create_task(asyncio.to_thread(kv._parallel, d.senders, send))
         try:
             assert await asyncio.to_thread(entered.wait, 3)
-            assert target.registered
+            (submitted,) = target.registered
+            size = sum(length for _, length, _ in submitted)
+            assert size > 0
             if width > 1:
                 await asyncio.to_thread(mixed.device._wait, lambda: d.senders[0].stats()["sent"] == 1)
             assert d.senders[-1].stats()["sent"] == 0
             await _abort(d)
+            release.set()
+            outcomes = await work
+            for tx, (sent, failures) in zip(d.senders, outcomes, strict=True):
+                assert not sent and set(failures) == {"r"}
+                assert tx.stats()["cache_leases"] == 0 and tx.stats()["sent"] == 1
+                outstanding(tx)
+            assert await asyncio.to_thread(retiring.wait, 3)
+            assert target.registered == [submitted]
+            assert outstanding(d.senders[-1]) == (1, size)
         finally:
             release.set()
-        outcomes = await work
-        for tx, (sent, failures) in zip(d.senders, outcomes, strict=True):
-            assert not sent and set(failures) == {"r"}
-            assert tx.stats()["cache_leases"] == 0 and tx.stats()["sent"] == 1
-            assert tx.connector.health()["held_entries"] == 0
-        mixed.device._wait(lambda: all(not agent.registered for agent in d.sdk.agents))
+            resume.set()
+
+        def released():
+            charges = [outstanding(tx) for tx in d.senders]
+            return all(charge == (0, 0) for charge in charges) and all(not agent.registered for agent in d.sdk.agents)
+
+        await asyncio.to_thread(mixed.device._wait, released)
 
 
 def test_real_kernel_warmup_before_cache_registration(native, monkeypatch):
