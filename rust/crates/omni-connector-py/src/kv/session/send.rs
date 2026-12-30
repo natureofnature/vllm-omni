@@ -281,7 +281,13 @@ impl Session {
             }
             // An exception may follow publication. Retry only an explicit
             // negative receipt, which the provider guarantees is definite.
-            if let Some(publication) = self.endpoint()?.publish_cache(py, &from, &to, key, frame)? {
+            // check_stream validated the fixed-width parent UUID and any CFG
+            // suffix. Standalone sessions have no bound parent registration.
+            let parent = token.map_or(key, |t| &t.stream[..32]);
+            if let Some(publication) = self
+                .endpoint()?
+                .publish_cache(py, &from, &to, key, parent, frame)?
+            {
                 self.state.lock().unwrap().sent += 1;
                 return Ok(publication);
             }
@@ -293,6 +299,7 @@ impl Session {
     }
 
     fn retire(&self, py: Python<'_>, rows: &[Row], failures: Option<&HashMap<String, String>>) {
+        let mut rollback = Vec::new();
         for row in rows {
             if failures.is_some_and(|failed| !failed.contains_key(&row.local)) {
                 continue;
@@ -305,13 +312,13 @@ impl Session {
                     .entry(row.wire.clone())
                     .or_insert_with(|| (!row.attempted).then(|| row.local.clone()));
             }
-            for publication in &row.published {
-                // Only our own definite puts qualify. SHM checks the inode,
-                // paired WRITE checks the exact offer and claim state.
-                // Object stores lack per-write deletion leases.
-                if let Some(ep) = self.endpoint.as_ref() {
-                    let _ = ep.get().retire_cache(py, publication);
-                }
+            rollback.extend(row.published.iter());
+        }
+        if !rollback.is_empty() {
+            // Only definite puts qualify. A delayed success may no longer
+            // have an outbox entry; its exact SHM receipt still owns cleanup.
+            if let Some(ep) = &self.endpoint {
+                let _ = ep.get().retire_cache(py, &rollback, None);
             }
         }
     }

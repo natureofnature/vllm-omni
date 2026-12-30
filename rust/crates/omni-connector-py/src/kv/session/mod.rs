@@ -851,6 +851,11 @@ impl KVTransfer {
             ]
         };
         let dict = PyDict::new(py);
+        if self.0.cfg.send {
+            if let Some(endpoint) = &self.0.endpoint {
+                endpoint.get().cache_metrics(py, &dict)?;
+            }
+        }
         if self.0.store_link().is_some() {
             let stats = self.0.state.lock().unwrap().store.stats();
             for (k, v) in stats {

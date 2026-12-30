@@ -193,6 +193,10 @@ impl Marker {
         })
     }
 
+    pub(super) fn hide(&self) {
+        let _ = fs::remove_file(&self.path);
+    }
+
     pub fn visible(&self, stage: u32) -> io::Result<bool> {
         Self::scan(
             self.path.parent().unwrap(),
@@ -295,7 +299,7 @@ impl Marker {
 
 impl Drop for Marker {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        self.hide();
         // Peers that already published a marker or FIFO prevent rmdir.
         let _ = fs::remove_dir(self.path.parent().unwrap());
         let _ = fs::remove_dir(&self.wake);
@@ -392,11 +396,17 @@ fn unlink_fifo(path: &Path, owner: &fs::Metadata) {
     }
 }
 
-impl Drop for Receiver {
-    fn drop(&mut self) {
+impl Receiver {
+    pub(super) fn hide(&self) {
         if let Ok(owner) = self.fifo.metadata() {
             unlink_fifo(&self.path, &owner);
         }
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.hide();
     }
 }
 

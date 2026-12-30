@@ -3,7 +3,9 @@
 
 //! Linux shared-memory operations compatible with the scoped Python connector.
 
+mod cache;
 mod scope;
+pub use cache::{CacheStats, CacheTicket};
 pub mod transfer;
 
 use indexmap::IndexMap;
@@ -14,6 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use transfer::{Deadline, Error};
@@ -35,7 +38,14 @@ fn digest(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
 
-type PublicationRecord = (u64, Option<(String, u64)>);
+struct PublicationRecord {
+    ino: u64,
+    owner: Option<(String, u64)>,
+    // A KV publication can outlive the logical cache lease. Never identify
+    // it by key or inode alone: both can be reused before a delayed release.
+    serial: Option<u64>,
+    retiring: Option<String>,
+}
 
 #[derive(Default)]
 struct Pending {
@@ -43,14 +53,35 @@ struct Pending {
     // A missing path may mean the peer already read it. Keep this fence
     // for the entire endpoint lifetime, including after cleanup or reaping.
     uncertain: HashSet<String>,
-    closed: bool,
     cursor: usize,
+    cache_serial: u64,
+    cache_cursor: usize,
+    cache: CacheStats,
+    cache_closing: bool,
 }
 
 impl Pending {
-    fn record(&mut self, key: &str, ino: u64, owner: Option<(&str, u64)>) {
-        let generation = owner.map(|(stream, id)| (stream.to_owned(), id));
-        self.keys.insert(key.to_owned(), (ino, generation));
+    fn record(&mut self, key: &str, ino: u64, owner: Option<(&str, u64)>, serial: Option<u64>) {
+        let owner = owner.map(|(stream, id)| (stream.to_owned(), id));
+        let prior = self.keys.insert(
+            key.to_owned(),
+            PublicationRecord {
+                ino,
+                owner,
+                serial,
+                retiring: None,
+            },
+        );
+        if prior.is_some_and(|r| r.retiring.is_some()) {
+            self.cache.retiring -= 1;
+        }
+    }
+
+    fn forget(&mut self, index: usize) {
+        let (_, record) = self.keys.swap_remove_index(index).unwrap();
+        if record.retiring.is_some() {
+            self.cache.retiring -= 1;
+        }
     }
 }
 
@@ -73,6 +104,7 @@ pub struct ShmBackend {
     legacy: bool,
     locked: bool,
     pending: Mutex<Pending>,
+    closed: AtomicBool,
     _scope: Option<ChunkScope>,
 }
 
@@ -155,6 +187,7 @@ impl ShmBackend {
             legacy: scope.is_none() && !atomic,
             locked: !atomic,
             pending: Mutex::default(),
+            closed: AtomicBool::new(false),
             _scope: guard,
         })
     }
@@ -236,6 +269,16 @@ impl ShmBackend {
         begin: Option<&dyn Fn() -> Result<(), Error>>,
         committed: impl FnOnce(),
     ) -> Result<(), Error> {
+        self.publish_frame(frame, begin, committed, None)
+    }
+
+    fn publish_frame(
+        &self,
+        frame: Publication<'_>,
+        begin: Option<&dyn Fn() -> Result<(), Error>>,
+        committed: impl FnOnce(),
+        cache: Option<&mut CacheTicket>,
+    ) -> Result<(), Error> {
         let Publication {
             stage,
             key,
@@ -246,7 +289,7 @@ impl ShmBackend {
         transfer::check_deadline(end)?;
         self.reap_consumed(4);
         let mut pending = self.pending.lock().unwrap();
-        if pending.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Err(Error::Permanent(io::Error::other("closed SHM connector")));
         }
         if pending.uncertain.contains(key) {
@@ -265,13 +308,35 @@ impl ShmBackend {
                 "missing or incompatible SHM peer",
             )));
         }
+        // A reader may still hold the unlinked lock file. Even a failed
+        // same-key put could create a second lock protecting the live bytes.
+        // Fence all puts on this KV record, even before the first retirement.
+        if self.locked && pending.keys.get(key).is_some_and(|r| r.serial.is_some()) {
+            match fs::symlink_metadata(PathBuf::from(ROOT).join(self.name(key))) {
+                Ok(_) => return Err(io::Error::from_raw_os_error(libc::EEXIST).into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        // Allocate once, before linkat. Ambiguous publication calls the
+        // inode hook and returns Unknown; a definite failure never calls it.
+        let serial = if let Some(ticket) = cache {
+            pending.cache_serial = pending
+                .cache_serial
+                .checked_add(1)
+                .ok_or_else(|| Error::Permanent(io::Error::other("SHM cache serial exhausted")))?;
+            ticket.serial = pending.cache_serial;
+            Some(ticket.serial)
+        } else {
+            None
+        };
         let ino =
             transfer::publish_named(&self.name(key), bytes, end, self.legacy, begin, |ino| {
                 pending.uncertain.insert(key.to_owned());
-                pending.record(key, ino, owner);
+                pending.record(key, ino, owner, serial);
             })?;
         committed();
-        pending.record(key, ino, owner);
+        pending.record(key, ino, owner, serial);
         drop(pending);
         if let (Some(dir), Some(stage)) = (&self.wake_directory, stage) {
             scope::wake(dir, stage);
@@ -309,7 +374,8 @@ impl ShmBackend {
     /// A publisher holds this lock from its final admission check through
     /// link and bookkeeping. No later link is possible after this returns.
     pub fn stop_publications(&self) {
-        self.pending.lock().unwrap().closed = true;
+        let _fence = self.pending.lock().unwrap();
+        self.closed.store(true, Ordering::Release);
     }
 
     /// Wake a blocked receive loop when the owner shuts down.
@@ -329,18 +395,36 @@ impl ShmBackend {
             .is_some_and(|r| r.wait(generation, timeout))
     }
 
+    fn cleanup_record(&self, key: &str, record: &PublicationRecord) -> io::Result<bool> {
+        let name = self.name(key);
+        let removed = transfer::cleanup(&name, record.ino, self.legacy)?;
+        // A missing lock also returns false. A reader may still hold its
+        // unlinked inode, so retain the exact KV publication for later.
+        if !removed && self.locked && record.serial.is_some() {
+            match fs::symlink_metadata(PathBuf::from(ROOT).join(name)) {
+                Ok(info) if info.ino() == record.ino => {
+                    return Err(io::Error::other("KV segment exists without owning lock"));
+                }
+                Ok(_) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+        Ok(removed)
+    }
+
     pub fn cleanup(&self, key: &str) -> io::Result<bool> {
         let mut pending = self.pending.lock().unwrap();
-        let Some(&(ino, _)) = pending.keys.get(key) else {
+        let Some((index, _, record)) = pending.keys.get_full(key) else {
             return Ok(false);
         };
-        let removed = match transfer::cleanup(&self.name(key), ino, self.legacy) {
+        let removed = match self.cleanup_record(key, record) {
             // A claimant still owns the lock. It may yet abandon the
             // receive, so the same inode must remain eligible for cleanup.
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             result => result?,
         };
-        pending.keys.swap_remove(key);
+        pending.forget(index);
         Ok(removed)
     }
 
@@ -376,13 +460,12 @@ impl ShmBackend {
         let mut cleared = 0;
         let mut failure = None;
         let mut index = 0;
-        while let Some((key, (ino, owner))) = pending.keys.get_index(index) {
-            let ino = *ino;
-            if matches(key, owner.as_ref()) {
-                match transfer::cleanup(&self.name(key), ino, self.legacy) {
+        while let Some((key, record)) = pending.keys.get_index(index) {
+            if matches(key, record.owner.as_ref()) {
+                match self.cleanup_record(key, record) {
                     Ok(removed) => {
                         cleared += usize::from(removed);
-                        pending.keys.swap_remove_index(index);
+                        pending.forget(index);
                     }
                     Err(error) => {
                         if !skip_busy || error.kind() != io::ErrorKind::WouldBlock {
@@ -404,14 +487,14 @@ impl ShmBackend {
         let total = pending.keys.len();
         for _ in 0..max_keys.min(total) {
             let index = pending.cursor % pending.keys.len();
-            let (key, &(ino, _)) = pending.keys.get_index(index).unwrap();
+            let (key, record) = pending.keys.get_index(index).unwrap();
             let path = PathBuf::from(ROOT).join(self.name(key));
             let consumed = match fs::symlink_metadata(path) {
-                Ok(info) => info.ino() != ino,
+                Ok(info) => info.ino() != record.ino,
                 Err(e) => e.kind() == io::ErrorKind::NotFound,
             };
             if consumed {
-                pending.keys.swap_remove_index(index);
+                pending.forget(index);
                 pending.cursor = index;
             } else {
                 pending.cursor = index + 1;
@@ -424,10 +507,10 @@ impl ShmBackend {
 impl Drop for ShmBackend {
     fn drop(&mut self) {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        for (key, &(ino, _)) in &pending.keys {
+        for (key, record) in &pending.keys {
             // A busy claim may still expire. Exclusive scope retirement
             // reclaims anything left after the last peer exits.
-            let _ = transfer::cleanup(&self.name(key), ino, self.legacy);
+            let _ = transfer::cleanup(&self.name(key), record.ino, self.legacy);
         }
     }
 }

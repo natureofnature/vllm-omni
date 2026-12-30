@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 pub(crate) use spec::{is_device_read, resolve_native_spec};
 use spec::{Kind, Spec};
 use std::sync::{
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -33,6 +33,7 @@ pub(crate) type Get = Option<(Py<PyAny>, usize)>;
 
 #[derive(Clone)]
 pub(crate) enum CachePublication {
+    Shm(omni_connector_shm::CacheTicket),
     Key(String),
     Retained,
     #[cfg(feature = "control-zmq")]
@@ -132,12 +133,13 @@ fn retire(py: Python<'_>, provider: Provider) -> PyResult<()> {
 
 /// In the common case the endpoint still holds an owner reference. When
 /// close races the last operation, retire filesystem resources off the GIL.
-struct Lease<'py> {
+struct Lease<'endpoint, 'py> {
+    endpoint: &'endpoint NativeEndpoint,
     py: Python<'py>,
     provider: Option<Arc<Provider>>,
 }
 
-impl std::ops::Deref for Lease<'_> {
+impl std::ops::Deref for Lease<'_, '_> {
     type Target = Provider;
 
     fn deref(&self) -> &Self::Target {
@@ -145,12 +147,19 @@ impl std::ops::Deref for Lease<'_> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl Drop for Lease<'_, '_> {
     fn drop(&mut self) {
         if let Some(provider) = Arc::into_inner(self.provider.take().unwrap()) {
             // Drop cannot raise. A failed SDK thread start leaves the
             // client fenced for a caller's next explicit drain or close.
             let _ = retire(self.py, provider);
+        } else if self.endpoint.cache_writer.load(Relaxed)
+            && self.endpoint.owner.lock().unwrap().is_none()
+        {
+            // The 100 ms close budget may already have expired. Dropping
+            // the last operation lease must make progress without a caller.
+            let closing = &self.endpoint.closing;
+            self.py.detach(|| closing.lock().unwrap().step(true));
         }
     }
 }
@@ -164,7 +173,8 @@ pub(crate) struct NativeEndpoint {
     stage_id: i64,
     config: Py<PyDict>,
     owner: Mutex<Option<Arc<Provider>>>,
-    closing: Mutex<()>,
+    closing: Mutex<shm::Closing>,
+    cache_writer: AtomicBool,
     store_workers: Option<Arc<store::Workers>>,
     #[cfg(feature = "control-zmq")]
     nixl: Option<Arc<device::nixl::Nixl>>,
@@ -227,22 +237,24 @@ impl NativeEndpoint {
                 _ => None,
             },
             owner: Mutex::new(Some(Arc::new(provider))),
-            closing: Mutex::new(()),
+            closing: Mutex::default(),
+            cache_writer: AtomicBool::new(false),
             puts: AtomicU64::default(),
             gets: AtomicU64::default(),
             sent: AtomicU64::default(),
         })
     }
 
-    fn try_lease<'py>(&self, py: Python<'py>) -> Option<Lease<'py>> {
+    fn try_lease<'py>(&self, py: Python<'py>) -> Option<Lease<'_, 'py>> {
         let provider = self.owner.lock().unwrap().clone()?;
         Some(Lease {
+            endpoint: self,
             py,
             provider: Some(provider),
         })
     }
 
-    fn lease<'py>(&self, py: Python<'py>) -> PyResult<Lease<'py>> {
+    fn lease<'py>(&self, py: Python<'py>) -> PyResult<Lease<'_, 'py>> {
         self.try_lease(py)
             .ok_or_else(|| PyRuntimeError::new_err("native connector is closed"))
     }
@@ -450,8 +462,22 @@ impl NativeEndpoint {
         from: &str,
         to: &str,
         key: &str,
+        parent: &str,
         data: &Bound<'_, PyAny>,
     ) -> PyResult<Option<CachePublication>> {
+        if self.name == "SharedMemoryConnector" {
+            let bytes = codec::encode(py, data)?;
+            self.cache_writer.store(true, Relaxed);
+            let lease = self.lease(py)?;
+            let Provider::Shm(backend) = &*lease else {
+                unreachable!()
+            };
+            let receipt = shm::publish_cache(py, backend, to, key, &bytes, parent)?;
+            if receipt.is_some() {
+                self.record_put(bytes.len());
+            }
+            return Ok(receipt.map(CachePublication::Shm));
+        }
         #[cfg(feature = "control-zmq")]
         if let Some(push) = self
             .registered
@@ -475,9 +501,43 @@ impl NativeEndpoint {
     pub(crate) fn retire_cache(
         &self,
         py: Python<'_>,
-        publication: &CachePublication,
-    ) -> PyResult<bool> {
+        publications: &[&CachePublication],
+        parents: Option<&[String]>,
+    ) -> PyResult<usize> {
+        if self.name == "SharedMemoryConnector" {
+            // After owner.take(), closing keeps every pending KV packet
+            // until the last publisher settles. No lease can be resurrected.
+            let Some(lease) = self.try_lease(py) else {
+                return Ok(0);
+            };
+            let Provider::Shm(backend) = &*lease else {
+                unreachable!()
+            };
+            let tickets = publications
+                .iter()
+                .map(|p| {
+                    let CachePublication::Shm(ticket) = p else {
+                        unreachable!()
+                    };
+                    ticket
+                })
+                .collect::<Vec<_>>();
+            return Ok(py.detach(|| backend.retire_cache(&tickets, parents))?);
+        }
+        let mut count = 0;
+        let mut error = None;
+        for publication in publications {
+            match self.retire_one(py, publication) {
+                Ok(done) => count += usize::from(done),
+                Err(e) => error = Some(e),
+            }
+        }
+        error.map_or(Ok(count), Err)
+    }
+
+    fn retire_one(&self, py: Python<'_>, publication: &CachePublication) -> PyResult<bool> {
         match publication {
+            CachePublication::Shm(_) => unreachable!(),
             CachePublication::Key(key) => self.cleanup(py, key),
             CachePublication::Retained => Ok(false),
             #[cfg(feature = "control-zmq")]
@@ -877,6 +937,9 @@ impl NativeEndpoint {
         } else if let Some(workers) = &self.store_workers {
             metrics.set_item("drained", workers.drain(py, Duration::ZERO)?)?;
         }
+        if self.cache_writer.load(Relaxed) {
+            self.cache_metrics(py, &metrics)?;
+        }
         Ok(metrics)
     }
 
@@ -884,8 +947,15 @@ impl NativeEndpoint {
         let start = Instant::now();
         let provider = py.detach(|| {
             // Concurrent closers must all observe the publication fence.
-            let _closing = self.closing.lock().unwrap();
+            let mut closing = self.closing.lock().unwrap();
             let provider = self.owner.lock().unwrap().take();
+            if self.cache_writer.load(Relaxed) {
+                if let Some(Provider::Shm(backend)) = provider.as_deref() {
+                    backend.fence_cache();
+                    closing.retiring = provider;
+                }
+                return None;
+            }
             if let Some(provider) = &provider {
                 match &**provider {
                     Provider::Shm(backend) => {
@@ -903,6 +973,12 @@ impl NativeEndpoint {
         });
         if let Some(provider) = provider.and_then(Arc::into_inner) {
             retire(py, provider)?;
+        }
+        if self.cache_writer.load(Relaxed) {
+            self.drain_cache(
+                py,
+                Duration::from_millis(100).saturating_sub(start.elapsed()),
+            );
         }
         #[cfg(feature = "control-zmq")]
         if let Some(endpoint) = &self.nixl {
@@ -936,6 +1012,9 @@ impl NativeEndpoint {
             .map_err(|_| PyValueError::new_err("invalid drain timeout"))?;
         if self.owner.lock().unwrap().is_some() {
             return Ok(false);
+        }
+        if self.cache_writer.load(Relaxed) {
+            return Ok(self.drain_cache(py, limit.saturating_sub(start.elapsed())));
         }
         #[cfg(feature = "control-zmq")]
         if let Some(endpoint) = &self.nixl {

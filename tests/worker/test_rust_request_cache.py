@@ -73,6 +73,18 @@ async def test_resolved_request_cache_owners(native, monkeypatch, name):
         assert all(m.request_report()["identity"] == binding.cache_identity for m in d.senders + d.receivers)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_id", [0, 1])
+async def test_cache_binding_rejects_an_extra_live_replica(native, monkeypatch, stage_id):
+    with ExitStack() as stack:
+        d = _deploy("bagel", monkeypatch, stack, native)
+        pools = d.orch.stage_pools
+        monkeypatch.setattr(pools[stage_id], "live_replica_ids", lambda: [0, 1])
+        with pytest.raises(ValueError, match=f"Expected one local replica for diffusion graph stage {stage_id}"):
+            await verify_rust_full_stages(pools, local_stages=d.stages)
+        assert not d.senders[0].stats()["sent"] and not d.receivers[0].stats()["claimed"]
+
+
 async def _admit(d, *, samples=1, cfg=False):
     from uuid import uuid4
 

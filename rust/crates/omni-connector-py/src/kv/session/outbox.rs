@@ -84,13 +84,18 @@ impl Session {
 
     pub(super) fn release(&self, py: Python<'_>, ids: Vec<String>) -> PyResult<usize> {
         let Some(binding) = self.binding.as_ref().filter(|_| self.cfg.send) else {
+            if self.cfg.send {
+                if let Some(ep) = &self.endpoint {
+                    ep.get().retire_cache(py, &[], Some(&[]))?;
+                }
+            }
             return Ok(0);
         };
         let mut retired = Vec::new();
         let mut wake = Vec::new();
         {
             let mut s = self.state.lock().unwrap();
-            for id in ids {
+            for id in &ids {
                 // CFG branches retire from the scheduler before the parent
                 // consumes them. Only the parent closes the entire group.
                 if id.len() != 32 {
@@ -114,15 +119,7 @@ impl Session {
         for waiter in wake {
             waiter.notify();
         }
-        let endpoint = self.endpoint()?;
-        let mut count = 0;
-        let mut error = None;
-        for publication in retired {
-            match endpoint.retire_cache(py, &publication) {
-                Ok(done) => count += usize::from(done),
-                Err(e) => error = Some(e),
-            }
-        }
-        error.map_or(Ok(count), Err)
+        self.endpoint()?
+            .retire_cache(py, &retired.iter().collect::<Vec<_>>(), Some(&ids))
     }
 }

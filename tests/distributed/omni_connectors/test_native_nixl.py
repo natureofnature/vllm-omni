@@ -356,6 +356,64 @@ def test_lost_ack_retries_only_done_and_bad_reply_is_terminal(sdk, corrupt):
     assert tx.drain(timeout=2) and rx.drain(timeout=2)
 
 
+def test_last_registered_reader_retains_capacity_through_deregistration(sdk, monkeypatch):
+    with (
+        _pair(max_pending_transfers=1) as (tx, b),
+        _relay(tx.get_connection_info()["zmq_port"], lost_ack=True) as relay,
+        contextlib.closing(_open(role="receiver", sender_host=HOST, sender_zmq_port=relay.port)) as a,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        owner, reader_b, reader_a = sdk.agents
+        retiring, resume = threading.Event(), threading.Event()
+        deregister = owner.deregister_memory
+
+        def blocked(desc):
+            retiring.set()
+            assert resume.wait(5)
+            deregister(desc)
+
+        monkeypatch.setattr(owner, "deregister_memory", blocked)
+        payload = torch.arange(8)
+        ok, size, receipt = tx.put("0", "1", "k", payload)
+        assert ok and size == payload.nbytes
+        (registered,) = owner.registered
+        reader_a.gate.clear()
+        reader_b.gate.clear()
+        try:
+            first = pool.submit(a.get, "0", "1", "k")
+            second = pool.submit(b.get, "0", "1", "k", receipt)
+            assert reader_a.started.wait(3) and reader_b.started.wait(3)
+            assert tx.health()["claims"] == 2
+            reader_a.gate.set()
+            assert torch.equal(first.result(timeout=3)[0], payload)
+            _wait(lambda: len(relay.acks) >= 2 and a.health()["pending_reads"] == 0)
+            assert len(relay.claims) == 1 and relay.acks[0] == relay.acks[1]
+            assert relay.acks[0]["generation"] == receipt["generation"]
+            assert not tx.cleanup("k")
+            assert tx.health()["claims"] == 1 and owner.registered == [registered]
+            assert not retiring.is_set() and not reader_b.released
+            with pytest.raises(RuntimeError, match="capacity"):
+                tx.put("0", "1", "next", payload)
+            assert a.get("0", "1", "next") is None
+            reader_b.gate.set()
+            assert torch.equal(second.result(timeout=3)[0], payload)
+            assert retiring.wait(3)
+            stats = tx.health()
+            assert stats["pending_requests"] == stats["claims"] == 0
+            assert stats["held_entries"] == 1 and stats["held_bytes"] == size
+            assert owner.registered == [registered]
+        finally:
+            reader_a.gate.set()
+            reader_b.gate.set()
+            resume.set()
+        _wait(lambda: tx.health()["held_entries"] == 0)
+        assert owner.calls == ["deregister"] and not owner.registered
+        assert not tx.health()["sender_fault"] and not tx.health()["quarantined"]
+        assert tx.put("0", "1", "next", payload)[0]
+        assert torch.equal(a.get("0", "1", "next")[0], payload)
+    assert a.drain(timeout=2)
+
+
 def test_buffer_normalization_snapshots_aliases_and_struct(sdk):
     class Nested(msgspec.Struct):
         x: tuple[torch.Tensor, torch.Tensor]

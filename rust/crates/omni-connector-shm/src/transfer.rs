@@ -240,7 +240,7 @@ impl<'a> Segment<'a> {
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_AFTER_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static FAIL_AFTER_LINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Atomically expose a fully initialized payload or endpoint marker.
@@ -429,6 +429,7 @@ mod tests {
                     assert!(
                         matches!(put(&key), Err(Error::Unknown(e)) if e.raw_os_error() == Some(libc::EIO))
                     );
+                    assert!(tx.pending.lock().unwrap().keys[&key].serial.is_none());
                     match action {
                         "claim" => {
                             assert_eq!(rx.claim(&key, None, None).unwrap(), b"message");

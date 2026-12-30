@@ -440,6 +440,39 @@ def test_end_to_end_split_or_merge_real_shm(stage, tp):
         torch.testing.assert_close(req.past_key_values.key_cache[0], whole.chunk(tp[1], dim=1)[rank])
 
 
+@pytest.mark.parametrize("tp", [(1, 2), (2, 1)])
+@pytest.mark.parametrize("atomic", [False, True])
+def test_shm_kv_head_order_survives_source_reuse(stage, tp, atomic):
+    senders = [stage(0, atomic=atomic, tp=tp, groups=dict(tp=g)) for g in _groups(tp[0])]
+    receivers = [stage(1, atomic=atomic, tp=tp, groups=dict(tp=g)) for g in _groups(tp[1])]
+
+    def send(rank, tx):
+        # Each vector identifies its layer, K/V, physical token and global head.
+        heads = 8 // tp[0]
+        pages = torch.empty(2, 4, 2, 3, heads, 4, dtype=torch.bfloat16)
+        pages[..., 0] = torch.arange(2).view(2, 1, 1, 1, 1)
+        pages[..., 1] = torch.arange(2).view(2, 1, 1)
+        pages[..., 2] = torch.arange(12).view(4, 1, 3, 1)
+        pages[..., 3] = torch.arange(heads) + heads * rank
+        layers = [(pages[0, :, 0], pages[0, :, 1]), pages[1]]
+        done = {"r": dict(seq_len=7, block_ids=[3, 0, 2])}
+        assert tx.handle_finished_requests_kv_transfer(done, layers, 3, "auto") == ["r"]
+        pages.fill_(-1)
+
+    _parallel(senders, send)
+    requests = [_req() for _ in receivers]
+    _distributed(receivers, requests)
+    for rank, (rx, req) in enumerate(zip(receivers, requests, strict=True)):
+        heads = range(8) if tp == (2, 1) else range(4 * rank, 4 * rank + 4)
+        cache = req.past_key_values
+        for kind, layers in enumerate((cache.key_cache, cache.value_cache)):
+            assert len(layers) == 2
+            for i, layer in enumerate(layers):
+                expected = [[[i, kind, t, h] for h in heads] for t in (9, 10, 11, 0, 1, 2, 6)]
+                torch.testing.assert_close(layer, torch.tensor(expected, dtype=torch.bfloat16), rtol=0, atol=0)
+        assert rx.stats()["claimed"] == rx.stats()["decoded"] == tp[0]
+
+
 @pytest.mark.parametrize("corruption", [None, 1, 2])
 def test_cfg_uses_branch_packets_and_failure_reaches_every_rank(stage, corruption):
     tp = (2, 1)
