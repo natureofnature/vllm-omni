@@ -561,7 +561,18 @@ def _validate_ordered_claim(
         raise ValueError("runtime_links is reserved for stage-local projection")
     if incoming.name == "MooncakeTransferEngineConnector" and incoming.extra.get("protocol") == "rdma":
         raise ValueError(
-            "Mooncake RDMA provider is not qualified in Rust. The native TCP profile requires explicit selection."
+            "Mooncake RDMA provider is not qualified in Rust. For a separate local Hunyuan TP2 CPU TCP experiment, "
+            "select rust/examples/hunyuan_image_3_moe_mooncake_tp2.yaml explicitly. This profile excludes TP4 and RDMA."
+        )
+    if (
+        incoming.name == "MoriTransferEngineConnector"
+        and incoming.extra.get("backend_type") == "xgmi"
+        and incoming.extra.get("host") == "auto"
+    ):
+        raise ValueError(
+            "Rust MoRI XGMI rejects host=auto. The supervised three-stage experiment requires explicit loopback "
+            "contacts, distinct per-edge credentials and pinned libraries. See "
+            "rust/examples/qwen3_omni_moe_mori_xgmi.yaml. ROCm hardware remains unverified."
         )
     native_connector_requested(incoming.extra)
     native = native_connector_module(incoming.name)
