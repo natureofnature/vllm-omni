@@ -152,10 +152,11 @@ fn sender(owner: &Arc<Shared>, links: &Links) {
                     "provider returned without recording publication",
                 ))
             });
-            let capacity_wait = matches!(
-                &error,
-                Error::Retryable(cause) if cause.kind() == io::ErrorKind::WouldBlock
-            );
+            let capacity_wait = backend.busy_is_capacity()
+                && matches!(
+                    &error,
+                    Error::Retryable(cause) if cause.kind() == io::ErrorKind::WouldBlock
+                );
             let evidence = match error {
                 Error::Retryable(_) | Error::Miss => Publication::RetryableUnpublished,
                 Error::Unknown(_) | Error::Consumed(_) => Publication::Unknown,

@@ -173,9 +173,15 @@ impl SendPermit {
 }
 
 pub trait Transport: Send + Sync + 'static {
-    /// Opt in only when publication must be dispatched to a separate host.
+    /// Defer the I/O grant until the provider has its local capacity or key lock.
     fn deferred_start(&self) -> bool {
         false
+    }
+
+    /// A deferred SDK host with no capacity has not attempted publication.
+    /// In contrast, a contended SHM key consumes a retry.
+    fn busy_is_capacity(&self) -> bool {
+        true
     }
 
     /// Record publication exactly once when a peer can discover the bytes.
@@ -229,14 +235,38 @@ impl From<ShmBackend> for Links {
 }
 
 impl Transport for ShmBackend {
+    fn deferred_start(&self) -> bool {
+        self.uses_key_lock()
+    }
+    fn busy_is_capacity(&self) -> bool {
+        false
+    }
     fn publish(
         &self,
         request: &Request,
         to_stage: u32,
         payload: &SendBytes,
-        _permit: Option<Arc<SendPermit>>,
+        permit: Option<Arc<SendPermit>>,
         committed: &mut dyn FnMut(),
     ) -> Result<(), Error> {
+        if self.uses_key_lock() {
+            let Some(permit) = permit else {
+                return Err(Error::Permanent(io::Error::other(
+                    "missing SHM send permit",
+                )));
+            };
+            return self.publish_with_permit(
+                omni_connector_shm::Publication {
+                    stage: Some(to_stage),
+                    key: &request.key,
+                    bytes: payload.as_ref(),
+                    end: Some(request.deadline),
+                    owner: Some((&request.stream, request.op.0)),
+                },
+                Some(&|| permit.begin()),
+                committed,
+            );
+        }
         self.publish_recorded(
             to_stage,
             &request.key,
@@ -268,3 +298,6 @@ impl Transport for ShmBackend {
         self.interrupt_wait();
     }
 }
+
+#[cfg(test)]
+mod locked;

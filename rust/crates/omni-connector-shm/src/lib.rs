@@ -54,6 +54,15 @@ impl Pending {
     }
 }
 
+/// One write and the generation that owns its cleanup.
+pub struct Publication<'a> {
+    pub stage: Option<u32>,
+    pub key: &'a str,
+    pub bytes: &'a [u8],
+    pub end: Deadline,
+    pub owner: Option<(&'a str, u64)>,
+}
+
 /// Physical resources for one connector. A single instance may be shared by
 /// both progress loops. Logical request ordering belongs to the runtime.
 pub struct ShmBackend {
@@ -62,6 +71,7 @@ pub struct ShmBackend {
     receiver: Option<Receiver>,
     marker: Option<Marker>,
     legacy: bool,
+    locked: bool,
     pending: Mutex<Pending>,
     _scope: Option<ChunkScope>,
 }
@@ -143,6 +153,7 @@ impl ShmBackend {
             wake_directory,
             receiver,
             legacy: scope.is_none() && !atomic,
+            locked: !atomic,
             pending: Mutex::default(),
             _scope: guard,
         })
@@ -200,6 +211,38 @@ impl ShmBackend {
         owner: Option<(&str, u64)>,
         committed: impl FnOnce(),
     ) -> Result<(), Error> {
+        self.publish_with_permit(
+            Publication {
+                stage,
+                key,
+                bytes,
+                end,
+                owner,
+            },
+            None,
+            committed,
+        )
+    }
+
+    pub fn uses_key_lock(&self) -> bool {
+        self.locked
+    }
+
+    /// The lock file alone carries no payload. A refused permit releases it
+    /// without opening a data file or changing a prior publication.
+    pub fn publish_with_permit(
+        &self,
+        frame: Publication<'_>,
+        begin: Option<&dyn Fn() -> Result<(), Error>>,
+        committed: impl FnOnce(),
+    ) -> Result<(), Error> {
+        let Publication {
+            stage,
+            key,
+            bytes,
+            end,
+            owner,
+        } = frame;
         transfer::check_deadline(end)?;
         self.reap_consumed(4);
         let mut pending = self.pending.lock().unwrap();
@@ -207,9 +250,14 @@ impl ShmBackend {
             return Err(Error::Permanent(io::Error::other("closed SHM connector")));
         }
         if pending.uncertain.contains(key) {
-            return Err(Error::Unknown(io::Error::other(format!(
-                "uncertain SHM key {key:?} cannot be reused"
-            ))));
+            // The earlier operation is still ambiguous. A new ordered
+            // attempt refused here has definitely not written anything.
+            let error = io::Error::other(format!("uncertain SHM key {key:?} cannot be reused"));
+            return Err(if begin.is_some() {
+                Error::Permanent(error)
+            } else {
+                Error::Unknown(error)
+            });
         }
         if !stage.map_or(Ok(true), |id| self.visible(id))? {
             return Err(Error::Permanent(io::Error::new(
@@ -217,10 +265,11 @@ impl ShmBackend {
                 "missing or incompatible SHM peer",
             )));
         }
-        let ino = transfer::publish_named(&self.name(key), bytes, end, self.legacy, |ino| {
-            pending.uncertain.insert(key.to_owned());
-            pending.record(key, ino, owner);
-        })?;
+        let ino =
+            transfer::publish_named(&self.name(key), bytes, end, self.legacy, begin, |ino| {
+                pending.uncertain.insert(key.to_owned());
+                pending.record(key, ino, owner);
+            })?;
         committed();
         pending.record(key, ino, owner);
         drop(pending);

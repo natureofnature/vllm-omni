@@ -176,12 +176,22 @@ impl<'a> Segment<'a> {
         &self,
         bytes: &[u8],
         deadline: Deadline,
+        begin: Option<&dyn Fn() -> Result<(), Error>>,
         uncertain: impl FnOnce(u64),
     ) -> Result<u64, Error> {
-        let _guard = self.acquire(true)?;
+        let guard = self.acquire(true)?.expect("locked SHM path");
+        if begin.is_some() {
+            let locked = guard.metadata()?;
+            let current = fs::symlink_metadata(self.lock.as_ref().expect("locked SHM path"))?;
+            if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock).into());
+            }
+        }
         // Keep the POSIX final name invisible until all bytes have
         // been written, even if the writer is killed inside write_all.
-        self.publish_atomic(bytes, deadline, uncertain)
+        begin
+            .map_or(Ok(()), |start| start())
+            .and_then(|()| self.publish_atomic(bytes, deadline, uncertain))
             .inspect_err(|_| {
                 if matches!(self.path.try_exists(), Ok(false)) {
                     self.remove_lock();
@@ -273,7 +283,7 @@ pub(crate) fn validate_legacy_key(key: &str) -> io::Result<()> {
 /// Returns the published inode for exact cleanup. A successful return commits
 /// even if the peer has already claimed the file.
 pub fn publish(name: &str, bytes: &[u8], deadline: Deadline) -> Result<u64, Error> {
-    publish_named(name, bytes, deadline, false, |_| {})
+    publish_named(name, bytes, deadline, false, None, |_| {})
 }
 
 pub(crate) fn publish_named(
@@ -281,6 +291,7 @@ pub(crate) fn publish_named(
     bytes: &[u8],
     deadline: Deadline,
     legacy: bool,
+    begin: Option<&dyn Fn() -> Result<(), Error>>,
     uncertain: impl FnOnce(u64),
 ) -> Result<u64, Error> {
     check_deadline(deadline)?;
@@ -289,8 +300,11 @@ pub(crate) fn publish_named(
     }
     let segment = Segment::for_endpoint(name, legacy)?;
     if segment.lock.is_some() {
-        segment.publish_locked(bytes, deadline, uncertain)
+        segment.publish_locked(bytes, deadline, begin, uncertain)
     } else {
+        if let Some(start) = begin {
+            start()?;
+        }
         segment.publish_atomic(bytes, deadline, uncertain)
     }
 }
@@ -442,13 +456,13 @@ mod tests {
         let segment = Segment::parse(&name).unwrap();
         let lock = segment.lock.as_ref().unwrap();
         assert!(matches!(
-            segment.publish_locked(b"x", Some(Duration::ZERO), |_| {}),
+            segment.publish_locked(b"x", Some(Duration::ZERO), None, |_| {}),
             Err(Error::Expired)
         ));
         assert!(!lock.exists());
-        let ino = segment.publish_locked(b"x", None, |_| {}).unwrap();
+        let ino = segment.publish_locked(b"x", None, None, |_| {}).unwrap();
         assert!(matches!(
-            segment.publish_locked(b"x", Some(Duration::ZERO), |_| {}),
+            segment.publish_locked(b"x", Some(Duration::ZERO), None, |_| {}),
             Err(Error::Expired)
         ));
         assert!(lock.exists());
