@@ -99,6 +99,24 @@ Each phase ends with the same three-stage worker RPC outside the timed
 interval. A bounded wait lets terminal acknowledgements settle. The
 next phase clock and all requests must begin after that barrier.
 
+The full campaign records the resolved controller graph before warmup.
+The module hashes cover the orchestrator and stage client. Each launch
+uses a fresh controller process. After worker quiescence at startup and
+each phase boundary, the driver reads the local ABI 2 counters. PID and
+the extension digest cached at first observation label each sample. A
+records an absent extension explicitly when none is loaded.
+
+All loaded controllers must start at zero. A and D must stay at zero.
+Streaming E must size both placeholders once per request, including
+warmup. In full-payload E, the Thinker token hook and Talker default
+handoff must each record exactly one attempt, one success and zero
+errors per request. Worker reports check publications and receives
+independently. D must start at zero transport admissions and record
+one per direction per request in full mode, at least one in streaming
+mode. These checks also apply to smoke runs and descriptive full-payload
+runs. Earlier full-campaign records without this evidence are diagnostic
+only. The legacy protocol is unchanged.
+
 ```bash
 python "$bin/summarize_qwen3_omni.py" --campaign full "$CAMPAIGN" --order-seed 42 > "$CAMPAIGN/report.json"
 ```

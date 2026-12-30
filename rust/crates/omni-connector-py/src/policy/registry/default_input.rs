@@ -4,19 +4,19 @@
 //! Token envelope for a full-payload worker edge with no custom input hook.
 //! The actual codec data travels over the independently verified worker link.
 
-use super::{StageRoute, QWEN3_CODEC_FULL};
+use super::{InputCounts, StageRoute, QWEN3_CODEC_FULL};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
-static FORWARDED: AtomicU64 = AtomicU64::new(0);
+pub(super) static OUTCOMES: InputCounts = InputCounts::new();
 
 /// Process-local successes by the upstream builder, separate from named input hooks.
 #[pyfunction]
 pub(in crate::policy) fn default_input_counts() -> HashMap<&'static str, u64> {
-    HashMap::from([(QWEN3_CODEC_FULL, FORWARDED.load(Relaxed))])
+    HashMap::from([(QWEN3_CODEC_FULL, OUTCOMES.succeeded.load(Relaxed))])
 }
 
 fn admitted(source: Option<&StageRoute>, target: &StageRoute, media: bool) -> bool {
@@ -60,6 +60,19 @@ pub(in crate::policy) fn default_engine_inputs<'py>(
     requires_multimodal_data: bool,
     source: Option<&StageRoute>,
 ) -> PyResult<Bound<'py, PyList>> {
+    OUTCOMES.count();
+    let result = forward(target, outputs, prompt, requires_multimodal_data, source);
+    OUTCOMES.record(result.is_ok());
+    result
+}
+
+fn forward<'py>(
+    target: &StageRoute,
+    outputs: &Bound<'py, PyList>,
+    prompt: &Bound<'py, PyAny>,
+    requires_multimodal_data: bool,
+    source: Option<&StageRoute>,
+) -> PyResult<Bound<'py, PyList>> {
     if !admitted(source, target, requires_multimodal_data) {
         return Err(PyValueError::new_err(
             "unregistered rust_full default input edge",
@@ -92,6 +105,5 @@ pub(in crate::policy) fn default_engine_inputs<'py>(
         input.set_item("multi_modal_data", data)?;
         result.append(input)?;
     }
-    FORWARDED.fetch_add(1, Relaxed);
     Ok(result)
 }

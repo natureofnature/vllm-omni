@@ -13,8 +13,10 @@ import os
 import platform
 import random
 import subprocess
+import sys
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -194,7 +196,7 @@ def metadata(args, scope, deployment_sha256):
         deployment_sha256=deployment_sha256,
         extension_sha256=ext,
         question=QUESTION,
-        **(campaign.provenance(root, ext) if args.campaign == "full" else {}),
+        **(campaign.provenance(root, ext, controller=True) if args.campaign == "full" else {}),
     )
 
 
@@ -300,7 +302,23 @@ async def verify(engine, args, scope, log):
         "stop_token_ids",
         "output_kind",
     )
-    log("verified", reports=reports, sampling=[{k: getattr(p, k, None) for k in fields} for p in params])
+    verified = dict(reports=reports, sampling=[{k: getattr(p, k, None) for k in fields} for p in params])
+    if campaign.need_coverage(vars(args)):
+        verified["controller_plan"] = [
+            dict(
+                stage=stage.stage_id,
+                model_stage=stage.model_stage,
+                sources=stage.input_sources,
+                async_chunk=stage.connector_config.async_chunk,
+                input=stage.custom_process_input_func,
+                builder=stage.custom_process_next_stage_input_func,
+                expand=stage.prompt_expand_func,
+                prewarm=stage.async_chunk_prewarm_payload_func,
+            )
+            for stage in engine.stage_configs
+        ]
+        campaign.check_controller_plan(verified, not args.full_payload)
+    log("verified", **verified)
 
 
 def sample_rate(value):
@@ -313,6 +331,43 @@ def sample_rate(value):
 
 def p99(data):
     return float(np.percentile(data, 99)) if data else None
+
+
+@lru_cache(maxsize=1)
+def _controller_hash(file):
+    return campaign.sha(Path(file))
+
+
+def controller_snapshot():
+    """Read this process after worker quiescence. Never import a control's extension."""
+    native = sys.modules.get("_omni_shm")
+    record = dict(pid=os.getpid(), loaded=native is not None)
+    if native is None:
+        return record
+    if getattr(native, "CONTROLLER_COUNTER_ABI", None) != 2:
+        raise ValueError("controller counter ABI 2 required")
+    named = native.input_policy_counts()
+    token = named[campaign.TOKEN_INPUT]
+    outcomes = native.worker_input_counts(campaign.processor(0, False), campaign.TOKEN_INPUT)
+    default = native.worker_input_counts(campaign.processor(1, False), None)
+    prewarm = native.prewarm_prompt_counts()
+    record.update(
+        abi=native.CONTROLLER_COUNTER_ABI,
+        extension_sha256=_controller_hash(native.__file__),
+        counts=dict(
+            full_0_1_attempts=outcomes["attempts"],
+            full_0_1_succeeded=outcomes["succeeded"],
+            full_0_1_errors=outcomes["errors"],
+            full_1_2_attempts=default["attempts"],
+            full_1_2_succeeded=default["succeeded"],
+            full_1_2_errors=default["errors"],
+            prewarm_0_1=prewarm["target_1"],
+            prewarm_1_2=prewarm["target_2"],
+            unattributed=prewarm["unattributed"],
+            other_inputs=sum(named.values()) - token,
+        ),
+    )
+    return record
 
 
 async def attest(engine, args, start, phase, previous, log):
@@ -339,13 +394,35 @@ async def attest(engine, args, start, phase, previous, log):
             raise RuntimeError("Expected coverage for a single rank on all three stages")
         reports = [stage[0] for stage in raw]
         issues = campaign.coverage_errors(
-            vars(args), start["scope"], start["extension_sha256"], reports, previous, getattr(args, phase, 0)
+            vars(args),
+            start["scope"],
+            start["extension_sha256"],
+            reports,
+            previous["reports"] if previous is not None else None,
+            getattr(args, phase, 0),
         )
         if not issues or now() >= deadline:
-            log("coverage", phase=phase, reports=reports, polls=polls, issues=issues)
+            controller = None
+            if not issues:
+                try:
+                    controller = controller_snapshot()
+                except (AttributeError, KeyError, TypeError, ValueError, OSError) as error:
+                    issues.append(f"unavailable controller coverage: {error}")
+                else:
+                    issues.extend(
+                        campaign.controller_errors(
+                            vars(args),
+                            start,
+                            controller,
+                            previous["controller"] if previous is not None else None,
+                            getattr(args, phase, 0),
+                        )
+                    )
+            sample = dict(reports=reports, controller=controller)
+            log("coverage", phase=phase, polls=polls, issues=issues, **sample)
             if issues:
                 raise RuntimeError(f"Failed {phase} coverage: {issues}")
-            return reports
+            return sample
         await asyncio.sleep(0.05)
 
 
@@ -359,6 +436,7 @@ async def benchmark(args, log):
     deploy, fingerprint = deployment(args, scope)
     start_record = metadata(args, scope, fingerprint)
     if args.campaign == "full":
+        start_record["controller_pid"] = os.getpid()
         start_record["record_type"] = "full_payload" if args.full_payload else "streaming"
         if args.backend in ("rust", "rust_full") and not args.smoke and not campaign.valid_build(start_record):
             raise ValueError("Missing or mismatched native release manifest; run qwen3_campaign.py --record-build")

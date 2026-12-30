@@ -275,12 +275,12 @@ def build_engine_core_request_from_tokens(
     )
 
 
-def _prewarm_prompt_length(prompt_token_ids: list[int]) -> int:
+def _prewarm_prompt_length(prompt_token_ids: list[int], *, target: int | None = None) -> int:
     """Size the placeholder before a stage-specific override is applied."""
     if native_streams_enabled():
         from _omni_shm import prewarm_prompt_length
 
-        return prewarm_prompt_length(prompt_token_ids)
+        return prewarm_prompt_length(prompt_token_ids, target=target)
     from vllm_omni.distributed.omni_connectors.adapter import compute_talker_prompt_ids_length
 
     try:
@@ -4702,7 +4702,7 @@ class OrchestratorBase:
                     operation="async-chunk prewarm",
                 )
             else:
-                next_prompt_len = _prewarm_prompt_length(prompt_token_ids)
+                next_prompt_len = _prewarm_prompt_length(prompt_token_ids, target=next_stage_id)
                 # A stage may size its own prewarmed placeholder prompt via
                 # hf_overrides.async_chunk_prewarm_prompt_len (e.g. a talker
                 # whose engine positions must cover a speaker-prompt prefill;

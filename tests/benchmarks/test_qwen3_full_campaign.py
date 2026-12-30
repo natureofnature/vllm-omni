@@ -25,6 +25,48 @@ pytestmark = [pytest.mark.core_model, pytest.mark.benchmark, pytest.mark.cpu]
 SHA = "a" * 64
 
 
+def _controller_plan(streaming):
+    return [
+        dict(
+            stage=i,
+            model_stage=name,
+            sources=[i - 1] if i else [],
+            async_chunk=streaming,
+            input=full.TOKEN_INPUT if i == 1 and not streaming else None,
+            builder=full.processor(i, streaming),
+            expand=None,
+            prewarm=None,
+        )
+        for i, name in enumerate(("thinker", "talker", "code2wav"))
+    ]
+
+
+def _controller(backend, full_payload, count):
+    if backend == "python":
+        return dict(pid=17, loaded=False)
+    active = count if backend == "rust_full" else 0
+    tokens = active if full_payload else 0
+    sizing = active - tokens
+    return dict(
+        pid=17,
+        loaded=True,
+        abi=2,
+        extension_sha256=SHA,
+        counts=dict(
+            full_0_1_attempts=tokens,
+            full_0_1_succeeded=tokens,
+            full_0_1_errors=0,
+            full_1_2_attempts=tokens,
+            full_1_2_succeeded=tokens,
+            full_1_2_errors=0,
+            prewarm_0_1=sizing,
+            prewarm_1_2=sizing,
+            unattributed=0,
+            other_inputs=0,
+        ),
+    )
+
+
 def _coverage(args, scope, count):
     reports = []
     for stage in range(3):
@@ -120,7 +162,7 @@ def _records(
         c8=0 if smoke else 8 if proof or full_payload else 24,
         inject_ms=1000 * delay,
     )
-    modules = dict.fromkeys(full.MODULES, SHA)
+    modules = dict.fromkeys(full.CONTROLLER_MODULES, SHA)
     modules.update(full.CONTROL)
     manifest = dict(
         revision=args["revision"],
@@ -135,6 +177,7 @@ def _records(
     records = [
         dict(
             kind="start",
+            controller_pid=17,
             t=start,
             args=args,
             scope=scope,
@@ -165,7 +208,8 @@ def _records(
             kind="verified",
             t=start + 1,
             reports=[[[i, backend, scope, mode == "atomic"]] for i in range(3)],
-            sampling=[{"seed": 42, "output_kind": "RequestOutputKind.DELTA"} for _ in range(3)],
+            sampling=[{"seed": 42, "output_kind": "RequestOutputKind.DELTA", "n": 1} for _ in range(3)],
+            controller_plan=_controller_plan(not full_payload),
         ),
     ]
     cumulative = 0
@@ -179,6 +223,7 @@ def _records(
                     polls=1,
                     t=records[-1]["t"] + 0.1,
                     reports=_coverage(args, scope, cumulative),
+                    controller=_controller(backend, full_payload, cumulative),
                     issues=[],
                 )
             )
@@ -459,12 +504,19 @@ def test_tripwire_requires_both_untimed_controls(tmp_path, arm):
     assert _load(tmp_path, 1, rows)["issues"]
 
 
-def test_actual_rpc_waits_for_quiescence_off_clock():
+def test_actual_rpc_waits_for_quiescence_off_clock(monkeypatch):
     records = _records(1, "rust_full")
     args = SimpleNamespace(**records[0]["args"])
-    prior = records[2]["reports"]
-    current = next(r["reports"] for r in records if r["kind"] == "coverage" and r["phase"] == "warmup")
-    calls = []
+    prior = records[2]
+    ready = next(r for r in records if r["kind"] == "coverage" and r["phase"] == "warmup")
+    current = ready["reports"]
+    calls: list[str] = []
+
+    def observe():
+        assert len(calls) == 2
+        return ready["controller"]
+
+    monkeypatch.setattr(driver, "controller_snapshot", observe)
 
     async def rpc(name, timeout, stage_ids):
         assert name == "get_omni_connector_coverage" and timeout > 0 and stage_ids == [0, 1, 2]
@@ -480,7 +532,7 @@ def test_actual_rpc_waits_for_quiescence_off_clock():
             SimpleNamespace(collective_rpc=rpc), args, records[0], "warmup", prior, lambda *a, **k: logs.append(k)
         )
     )
-    assert observed == current and logs[0]["polls"] == 2
+    assert observed == dict(reports=current, controller=ready["controller"]) and logs[0]["polls"] == 2
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -535,7 +587,7 @@ def test_removing_all_d_transport_evidence_from_one_release_launch(launches, tmp
 
 
 @pytest.mark.parametrize("change", ["discard", "stale", "removed", "partial", "legacy"])
-def test_transport_admissions_and_legacy_d_archives(tmp_path, change):
+def test_all_full_campaign_launches_require_transport_admissions(tmp_path, change):
     rows = _records(1, "rust", block=1, position=2, smoke=change == "legacy")
     snapshots = [row["reports"] for row in rows if row["kind"] == "coverage"]
     assert not _load(tmp_path, "clean", rows)["issues"]
@@ -550,10 +602,7 @@ def test_transport_admissions_and_legacy_d_archives(tmp_path, change):
             for report in reports:
                 del report["transport"]
     issues = _load(tmp_path, change, rows)["issues"]
-    if change == "legacy":
-        assert not issues
-    else:
-        assert "transport" in str(issues)
+    assert "transport" in str(issues)
 
 
 @pytest.mark.parametrize("label", ["main", "proof"])
@@ -649,7 +698,7 @@ def _build_archive(root, monkeypatch):
     (root / "REV").write_text("b" * 40)
     (root / "TREE").write_text("c" * 40)
     for name in (
-        *["vllm_omni/" + f for f in full.MODULES],
+        *["vllm_omni/" + f for f in full.CONTROLLER_MODULES],
         "benchmarks/distributed/omni_connectors/worker_tripwires.py",
         "rust/Cargo.toml",
         "rust/Cargo.lock",
@@ -679,7 +728,8 @@ def _build_archive(root, monkeypatch):
 
 
 @pytest.mark.parametrize("arm", ["python", "rust", "rust_full"])
-def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm):
+@pytest.mark.parametrize("full_payload", [False, True])
+def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm, full_payload):
     """Real CLI, sampling verification, request loop, JSONL and analyzer on CPU."""
     import torch
     from vllm.sampling_params import RequestOutputKind
@@ -688,7 +738,11 @@ def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm)
 
     installed = _build_archive(tmp_path, monkeypatch)
     monkeypatch.setattr(vllm_omni, "__file__", str(tmp_path / "vllm_omni/__init__.py"))
-    monkeypatch.setitem(sys.modules, "_omni_shm", SimpleNamespace(__file__=str(installed)))
+    extension = SimpleNamespace(__file__=str(installed), CONTROLLER_COUNTER_ABI=2)
+    if arm == "python":
+        monkeypatch.delitem(sys.modules, "_omni_shm", raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, "_omni_shm", extension)
     monkeypatch.setattr(driver.importlib.metadata, "version", lambda name: "0.36.0")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     scope = "1234" * 8
@@ -696,7 +750,9 @@ def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm)
     monkeypatch.setattr(driver, "deployment", lambda *args: ("config", SHA))
     proof = arm != "rust"
     options = ["--tripwires", "--c1", "1", "--c8", "8"] if proof else []
-    profile = _records(1, arm, "proof" if proof else "main")[0]["args"]
+    if full_payload:
+        options.append("--full-payload")
+    profile = _records(1, arm, "proof" if proof else "main", full_payload=full_payload)[0]["args"]
     output = tmp_path / "run"
     argv = [
         "benchmark",
@@ -724,7 +780,29 @@ def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm)
         completed = 0
 
         def __init__(self, **kwargs):
-            pass
+            self.stage_configs = [
+                SimpleNamespace(
+                    stage_id=row["stage"],
+                    model_stage=row["model_stage"],
+                    input_sources=row["sources"],
+                    connector_config=SimpleNamespace(async_chunk=row["async_chunk"]),
+                    custom_process_input_func=row["input"],
+                    custom_process_next_stage_input_func=row["builder"],
+                    prompt_expand_func=None,
+                    async_chunk_prewarm_payload_func=None,
+                )
+                for row in _controller_plan(not full_payload)
+            ]
+
+            def tokens():
+                return self.completed if arm == "rust_full" and full_payload else 0
+
+            def sizing():
+                return self.completed if arm == "rust_full" and not full_payload else 0
+
+            extension.prewarm_prompt_counts = lambda: dict(target_1=sizing(), target_2=sizing(), unattributed=0)
+            extension.input_policy_counts = lambda: {full.TOKEN_INPUT: tokens()}
+            extension.worker_input_counts = lambda builder, hook: dict(attempts=tokens(), succeeded=tokens(), errors=0)
 
         async def collective_rpc(self, name, **kwargs):
             if name == "get_omni_connector_runtime":
@@ -737,10 +815,10 @@ def test_driver_generated_proof_or_control_roundtrip(tmp_path, monkeypatch, arm)
             return [[report] for report in reports]
 
         def resolve_sampling_params_list(self, *args, **kwargs):
-            return [SimpleNamespace(seed=42, output_kind=RequestOutputKind.DELTA) for _ in range(3)]
+            return [SimpleNamespace(seed=42, output_kind=RequestOutputKind.DELTA, n=1) for _ in range(3)]
 
         async def generate(self, **kwargs):
-            for _ in range(4):
+            for _ in range(1 if full_payload else 4):
                 await asyncio.sleep(0)
                 out = SimpleNamespace(multimodal_output={"audio": torch.ones(8)})
                 yield SimpleNamespace(final_output_type="audio", outputs=[out])
@@ -1000,3 +1078,245 @@ def test_native_stream_framing_adds_at_most_one_marker_per_request(tmp_path):
         counts["emitted"] -= 1
         counts["buffered"] += 1
     assert "policy emissions" in str(_load(tmp_path, "extra_marker", rows)["issues"])
+
+
+@pytest.mark.parametrize("phase", ["warmup", "c1", "c8"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "prewarm_0_1",
+        "prewarm_1_2",
+        "unattributed",
+        "other_inputs",
+        "full_0_1_attempts",
+        "full_0_1_succeeded",
+        "full_0_1_errors",
+        "full_1_2_attempts",
+        "full_1_2_succeeded",
+        "full_1_2_errors",
+        "missing",
+        "pid",
+        "abi",
+        "digest",
+        "unloaded",
+    ],
+)
+def test_controller_evidence_is_required_at_each_barrier(tmp_path, phase, fault):
+    rows = _records(1, "rust_full", full_payload=fault.startswith("full_"))
+    row = next(r for r in rows if r.get("phase") == phase and r["kind"] == "coverage")
+    sample = row["controller"]
+    if fault == "missing":
+        del sample["counts"]["unattributed"]
+    elif fault == "pid":
+        sample["pid"] += 1
+    elif fault == "abi":
+        sample["abi"] = True
+    elif fault == "digest":
+        sample["extension_sha256"] = "0" * 64
+    elif fault == "unloaded":
+        row["controller"] = {"pid": sample["pid"], "loaded": False}
+    else:
+        sample["counts"][fault] += 1
+    assert "controller" in str(_load(tmp_path, fault, rows)["issues"])
+
+
+@pytest.mark.parametrize("fault", ["missing_null", "hook", "builder", "companion", "n", "absent"])
+def test_controller_bound_to_resolved_qwen_graph(tmp_path, fault):
+    rows = _records(1, "rust_full", full_payload=True)
+    stages = rows[1]["controller_plan"]
+    if fault == "missing_null":
+        del stages[2]["input"]
+    if fault == "hook":
+        stages[1]["input"] = None
+    if fault == "builder":
+        stages[1]["builder"] = full.processor(1, True)
+    if fault == "companion":
+        stages[0]["expand"] = "cfg"
+    if fault == "n":
+        rows[1]["sampling"][0]["n"] = 2
+    if fault == "absent":
+        for row in rows:
+            row.pop("controller", None)
+    assert "controller" in str(_load(tmp_path, fault, rows)["issues"])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_controller_controls_have_no_native_handoff_progress(tmp_path, backend):
+    rows = _records(1, backend)
+    for row in rows:
+        if row["kind"] == "coverage":
+            row["controller"] = _controller("rust", False, 0)
+    assert not _load(tmp_path, "ok", rows)["issues"]
+    rows[-2]["controller"]["counts"]["prewarm_0_1"] += 1
+    assert "controller" in str(_load(tmp_path, "bad", rows)["issues"])
+
+
+def test_unloaded_controller_never_imports_extension(monkeypatch):
+    monkeypatch.delitem(sys.modules, "_omni_shm", raising=False)
+    assert driver.controller_snapshot() == {"pid": os.getpid(), "loaded": False}
+    assert "_omni_shm" not in sys.modules
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_failed_live_controller_gate_retains_worker_evidence(monkeypatch, missing):
+    rows = _records(1, "rust_full")
+    previous = rows[2]
+    current = next(r for r in rows if r["kind"] == "coverage" and r["phase"] == "warmup")
+    calls = []
+
+    async def rpc(*args, **kwargs):
+        calls.append(1)
+        return [[report] for report in current["reports"]]
+
+    def observe():
+        if missing:
+            raise KeyError(full.TOKEN_INPUT)
+        return previous["controller"]
+
+    monkeypatch.setattr(driver, "controller_snapshot", observe)
+    logs = []
+    with pytest.raises(RuntimeError, match="controller"):
+        asyncio.run(
+            driver.attest(
+                SimpleNamespace(collective_rpc=rpc),
+                SimpleNamespace(**rows[0]["args"]),
+                rows[0],
+                "warmup",
+                previous,
+                lambda kind, **row: logs.append(row),
+            )
+        )
+    assert calls == [1] and logs[0]["issues"]
+    assert logs[0]["reports"] == current["reports"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("backend", ["python", "rust", "rust_full"])
+async def test_real_resolved_controller_handoff_deltas(monkeypatch, streaming, backend):
+    from contextlib import ExitStack
+
+    from vllm.sampling_params import RequestOutputKind
+
+    from tests.worker import test_rust_default_input as handoff
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+
+    extension = pytest.importorskip("_omni_shm")
+    monkeypatch.setenv("VLLM_OMNI_CONNECTOR_BACKEND", backend)
+    args = _records(1, backend, full_payload=not streaming)[0]["args"]
+    with ExitStack() as stack:
+        if backend == "rust_full":
+            stages, _, planes, orch, clients = handoff._open(stack, True, streaming=streaming)
+            await handoff.verify_rust_full_stages(orch.stage_pools, local_stages=stages)
+            runtimes = [p.coverage()["runtime"] for p in planes]
+        else:
+            # Resolve the Python and transport-only controller hooks on
+            # their actual configurations. No model workers run in this test.
+            stages, transfer = handoff.topology._stages("qwen3_omni_moe", streaming)
+            configs = handoff.topology._project(stages, transfer)
+            for config in configs:
+                config.model_config.max_model_len = 4096
+            orch, clients = handoff.admissions._stages("llm", "llm", "llm")
+            orch.async_chunk = streaming
+            orch.stage_pools = handoff.admissions._build_stage_pools([[c] for c in clients], stage_vllm_configs=configs)
+            for i, (client, stage) in enumerate(zip(clients, stages, strict=True)):
+                metadata = handoff.topology.init.extract_stage_metadata_from_omni_stage_config(stage)
+                orch.stage_metadata[i] = metadata
+                for name in (
+                    "engine_input_source",
+                    "custom_process_input_func",
+                    "requires_multimodal_data",
+                    "model_stage",
+                    "async_chunk_prewarm_payload_func",
+                ):
+                    setattr(client, name, getattr(metadata, name))
+            runtimes = [(i, backend, "control", True) for i in range(3)]
+
+        async def runtime(method, **kwargs):
+            assert method == "get_omni_connector_runtime"
+            return [[row] for row in runtimes]
+
+        class Controller(SimpleNamespace):
+            stage_configs = AsyncOmni.stage_configs
+
+        engine = Controller(
+            engine=SimpleNamespace(stage_configs=stages),
+            collective_rpc=runtime,
+            resolve_sampling_params_list=lambda *a, **kw: [
+                SimpleNamespace(seed=42, output_kind=RequestOutputKind.DELTA, n=1) for _ in stages
+            ],
+        )
+        verified = []
+        scope = runtimes[0][2]
+        await driver.verify(engine, SimpleNamespace(**args), scope, lambda kind, **data: verified.append(data))
+        assert verified[0]["controller_plan"] == _controller_plan(streaming)
+        before = driver.controller_snapshot()
+        state = await handoff._admit(orch)
+        if not streaming:
+            first = handoff._source("r", [41])
+            first.prompt_token_ids = [151644, 872, 11, 151644, 77091]
+            first.outputs[0].cumulative_token_ids = [41]
+            await orch._forward_to_next_stage("r", 0, first, state, src_replica_id=0)
+            await orch._forward_to_next_stage("r", 1, handoff._source("r", [55]), state, src_replica_id=0)
+        assert [len(client.add_request_calls) for client in clients] == [1, 1, 1]
+        current = driver.controller_snapshot()
+        start = {"controller_pid": os.getpid(), "extension_sha256": full.sha(Path(extension.__file__))}
+        assert not full.controller_errors(args, start, current, before, 1)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust", "rust_full"])
+def test_controller_cannot_carry_in_calls_before_startup(tmp_path, backend):
+    rows = _records(1, backend)
+    for row in rows:
+        if row["kind"] == "coverage":
+            if backend == "python":
+                row["controller"] = _controller("rust", False, 0)
+            row["controller"]["counts"]["prewarm_0_1"] += 5
+    assert "nonzero controller startup" in str(_load(tmp_path, "carry", rows)["issues"])
+
+
+@pytest.mark.parametrize("fault", ["orchestrator", "client", "retry", "snapshot_type"])
+def test_full_source_and_call_proof(tmp_path, fault):
+    rows = _records(1, "rust_full", full_payload=True)
+    if fault in {"orchestrator", "client"}:
+        module = "orchestrator" if fault == "orchestrator" else "stage_engine_core_client"
+        del rows[0]["module_sha256"][f"engine/{module}.py"]
+    elif fault == "snapshot_type":
+        rows[-2]["reports"][1]["snapshot_abi"] = True
+    else:
+        for row in rows:
+            if row["kind"] == "coverage" and row["phase"] != "startup":
+                counts = row["controller"]["counts"]
+                counts["full_1_2_errors"] += 1
+                counts["full_1_2_attempts"] += 1
+    assert _load(tmp_path, fault, rows)["issues"]
+
+
+@pytest.mark.parametrize("mode", ["atomic", "locked"])
+@pytest.mark.parametrize("fault", ["duplicate", "missing", "startup"])
+def test_d_requires_zero_origin_and_one_each_direction_in_full(tmp_path, mode, fault):
+    rows = _records(1, "rust", full_payload=True, mode=mode)
+    assert not _load(tmp_path, "clean", rows)["issues"]
+    barriers = [row["reports"] for row in rows if row["kind"] == "coverage"]
+    for reports in barriers:
+        if fault == "missing":
+            for report in reports:
+                del report["transport"]
+        elif fault == "startup":
+            reports[0]["transport"]["accepted"] += 1
+        else:
+            extra = reports[0]["transport"]["accepted"]
+            for stage in (1, 2):
+                reports[stage]["transport"]["accepted"] += extra
+    assert "transport" in str(_load(tmp_path, fault, rows)["issues"])
+    args = rows[0]["args"]
+    scope = rows[0]["scope"]
+    if fault == "startup":
+        assert full.coverage_errors(args, scope, SHA, barriers[0], None, 0)
+    else:
+        assert full.coverage_errors(args, scope, SHA, barriers[1], barriers[0], args["warmup"])
+        if fault == "duplicate":
+            # Streaming can legitimately produce multiple packets per edge.
+            assert not full.coverage_errors(
+                dict(args, full_payload=False), scope, SHA, barriers[1], barriers[0], args["warmup"]
+            )

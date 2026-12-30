@@ -37,7 +37,9 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(registry::check_topology, module)?)?;
     module.add_function(wrap_pyfunction!(registry::policy_hooks, module)?)?;
     module.add_function(wrap_pyfunction!(connector_hook_inventory, module)?)?;
+    module.add("CONTROLLER_COUNTER_ABI", 2)?;
     module.add_function(wrap_pyfunction!(registry::input_policy_counts, module)?)?;
+    module.add_function(wrap_pyfunction!(registry::worker_input_counts, module)?)?;
     module.add_function(wrap_pyfunction!(
         registry::default_input::default_input_counts,
         module
@@ -456,7 +458,7 @@ impl InputPolicy {
                 inner.policy.single_result(),
             )
         };
-        hook.count();
+        hook.outcomes.count();
         let result = match context {
             Some(registry::Context::Stateless)
                 if streaming || requires_multimodal_data || new_prompt_len_snapshot.is_some() =>
@@ -470,12 +472,18 @@ impl InputPolicy {
             ),
             // Stateful worker adapters retain their own offsets. Stateless
             // workers can also consume the complete call, including media.
-            None if invocation.is_none() => slf.try_borrow_mut()?.policy.transform(
-                source_outputs,
-                prompt,
-                streaming,
-                new_prompt_len_snapshot,
-            ),
+            None if invocation.is_none() => {
+                slf.try_borrow_mut()
+                    .map_err(PyErr::from)
+                    .and_then(|mut inner| {
+                        inner.policy.transform(
+                            source_outputs,
+                            prompt,
+                            streaming,
+                            new_prompt_len_snapshot,
+                        )
+                    })
+            }
             _ => invocation
                 .unwrap_or_else(|| (hook.construct)())
                 .invoke(bridge::context::Call {
@@ -505,9 +513,7 @@ impl InputPolicy {
                 )),
             }
         });
-        if context.is_some() {
-            hook.record(result.is_ok());
-        }
+        hook.outcomes.record(result.is_ok());
         result
     }
 }

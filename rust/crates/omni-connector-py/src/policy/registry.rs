@@ -20,9 +20,7 @@ type Factory = fn(&str, Config<'_, '_>) -> PyResult<Box<dyn StagePolicy>>;
 pub(super) struct Input {
     pub(super) path: &'static str,
     pub(super) construct: fn() -> Box<dyn InputTransform>,
-    calls: AtomicU64,
-    succeeded: AtomicU64,
-    errors: AtomicU64,
+    pub(super) outcomes: InputCounts,
 }
 
 impl Input {
@@ -30,6 +28,20 @@ impl Input {
         Self {
             path,
             construct,
+            outcomes: InputCounts::new(),
+        }
+    }
+}
+
+pub(super) struct InputCounts {
+    calls: AtomicU64,
+    succeeded: AtomicU64,
+    errors: AtomicU64,
+}
+
+impl InputCounts {
+    const fn new() -> Self {
+        Self {
             calls: AtomicU64::new(0),
             succeeded: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -47,6 +59,14 @@ impl Input {
             &self.errors
         };
         counter.fetch_add(1, Relaxed);
+    }
+
+    fn counts(&self) -> HashMap<&'static str, u64> {
+        HashMap::from([
+            ("attempts", self.calls.load(Relaxed)),
+            ("succeeded", self.succeeded.load(Relaxed)),
+            ("errors", self.errors.load(Relaxed)),
+        ])
     }
 }
 
@@ -1045,7 +1065,7 @@ pub(super) fn input_policy_counts() -> HashMap<&'static str, u64> {
     EDGES
         .iter()
         .filter_map(Edge::input)
-        .map(|input| (input.path, input.calls.load(Relaxed)))
+        .map(|input| (input.path, input.outcomes.calls.load(Relaxed)))
         .collect()
 }
 
@@ -1056,17 +1076,38 @@ pub(super) fn engine_edge_counts() -> HashMap<&'static str, HashMap<&'static str
     EDGES
         .iter()
         .filter_map(|edge| match &edge.carrier {
-            Carrier::Engine { input, .. } => Some((
-                input.path,
-                HashMap::from([
-                    ("attempts", input.calls.load(Relaxed)),
-                    ("succeeded", input.succeeded.load(Relaxed)),
-                    ("errors", input.errors.load(Relaxed)),
-                ]),
-            )),
+            Carrier::Engine { input, .. } => Some((input.path, input.outcomes.counts())),
             Carrier::Worker(_) => None,
         })
         .collect()
+}
+
+/// Only attribute a controller input to a worker builder when the registry
+/// proves that this input cannot also be called by another builder.
+#[pyfunction]
+#[pyo3(signature=(builder,path))]
+pub(super) fn worker_input_counts(
+    builder: &str,
+    path: Option<&str>,
+) -> PyResult<HashMap<&'static str, u64>> {
+    let Some(path) = path else {
+        if builder != QWEN3_CODEC_FULL {
+            return Err(PyValueError::new_err("unregistered default input builder"));
+        }
+        return Ok(default_input::OUTCOMES.counts());
+    };
+    let (hook, context) = input(path)?;
+    if context.is_some()
+        || EDGES
+            .iter()
+            .filter(|edge| edge.input().is_some_and(|i| i.path == path))
+            .any(|edge| edge.worker().is_none_or(|worker| worker.path != builder))
+    {
+        return Err(PyValueError::new_err(
+            "input hook is not exclusive to this worker builder",
+        ));
+    }
+    Ok(hook.outcomes.counts())
 }
 
 pub(super) fn input(path: &str) -> PyResult<(&'static Input, Option<Context>)> {

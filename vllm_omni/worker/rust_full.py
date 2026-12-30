@@ -68,6 +68,8 @@ def _extension() -> Any:
         "PromptPlanner",
         "prewarm_prompt_length",
         "prewarm_counts",
+        "prewarm_prompt_counts",
+        "worker_input_counts",
         "pack_minicpm_handoff",
         "unpack_minicpm_handoff",
         "check_topology",
@@ -94,6 +96,8 @@ def _extension() -> Any:
         raise RuntimeError(f"Incompatible rust_full extension (snapshot ABI 1 required, missing={missing})")
     if getattr(native, "POLICY_API_VERSION", None) != 1:
         raise RuntimeError("Incompatible rust_full extension (policy ABI 1 required)")
+    if getattr(native, "CONTROLLER_COUNTER_ABI", None) != 2:
+        raise RuntimeError("Incompatible rust_full extension (controller ABI 2 required)")
     if not hasattr(native.StageRoute, "duplex_language"):
         raise RuntimeError("Incompatible rust_full extension (duplex language admission required)")
     if not hasattr(native.StageRoute, "source_tp"):

@@ -4,6 +4,21 @@
 //! Token-only orchestrator prompts and the equivalent DFlash metadata.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+// Count successful placeholder sizing, independently of worker publication.
+// The two Qwen3-Omni downstream stage IDs are stable. Keep all other calls
+// unattributed, including the legacy one-argument binding.
+static PREWARM: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[pyfunction]
+pub(super) fn prewarm_prompt_counts() -> HashMap<&'static str, u64> {
+    HashMap::from([
+        ("unattributed", PREWARM[0].load(Relaxed)),
+        ("target_1", PREWARM[1].load(Relaxed)),
+        ("target_2", PREWARM[2].load(Relaxed)),
+    ])
+}
 
 const IM_START: i64 = 151644;
 const USER: i64 = 872;
@@ -35,17 +50,28 @@ pub(crate) fn prompt_len(prompt: &[i64], output_len: usize) -> PyResult<usize> {
 /// the orchestrator's fallback for malformed prompts such as a final
 /// im_start without a role. No input here belongs to a live token cursor.
 #[pyfunction]
-pub(super) fn prewarm_prompt_length(prompt: &Bound<'_, PyAny>) -> PyResult<usize> {
+#[pyo3(signature=(prompt,*,target=None))]
+pub(super) fn prewarm_prompt_length(
+    prompt: &Bound<'_, PyAny>,
+    target: Option<&Bound<'_, PyAny>>,
+) -> PyResult<usize> {
     let size = prompt
         .extract::<Vec<i64>>()
         .and_then(|ids| prompt_len(&ids, 0));
-    match size {
-        Ok(value) => Ok(value.max(1)),
+    let length = match size {
+        Ok(value) => value.max(1),
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyIndexError>(prompt.py()) => {
-            Ok(prompt.len()?.max(1))
+            prompt.len()?.max(1)
         }
-        Err(error) => Err(error),
-    }
+        Err(error) => return Err(error),
+    };
+    let slot = target
+        .filter(|id| id.is_exact_instance_of::<PyInt>())
+        .and_then(|id| id.extract::<usize>().ok())
+        .filter(|id| matches!(id, 1 | 2))
+        .unwrap_or(0);
+    PREWARM[slot].fetch_add(1, Relaxed);
+    Ok(length)
 }
 
 #[derive(Default)]

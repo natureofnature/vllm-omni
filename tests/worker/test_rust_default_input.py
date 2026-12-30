@@ -25,13 +25,17 @@ PATH = "vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2w
 process = client.StageEngineCoreClientBase.process_engine_inputs
 
 
+BUILDER = PATH.replace("talker2code2wav", "thinker2talker")
+TOKEN_ONLY = BUILDER.replace("full_payload", "token_only")
+
+
 def _source(name, tokens):
     return SimpleNamespace(
         request_id=name, outputs=[SimpleNamespace(token_ids=tokens), SimpleNamespace(token_ids=[91])], finished=True
     )
 
 
-def _open(stack, atomic, key="qwen3_omni_moe"):
+def _open(stack, atomic, key="qwen3_omni_moe", *, streaming=False):
     from transformers import Qwen3OmniMoeConfig
 
     profile = topology.resolve_pipeline_config(key, Qwen3OmniMoeConfig(enable_audio_output=True))
@@ -39,7 +43,7 @@ def _open(stack, atomic, key="qwen3_omni_moe"):
     deploy = topology.DEPLOY / profile.default_deploy_config_name
     config = topology.VllmOmniConfig.from_pipeline_config(
         profile,
-        cli_overrides={"skip_tokenizer_init": True, "async_chunk": False},
+        cli_overrides={"skip_tokenizer_init": True, "async_chunk": streaming},
         user_deploy_config=topology.cfg.load_deploy_config(deploy),
     )
     local = [config.stage_by_id(s.stage_id) for s in profile.stages]
@@ -51,6 +55,7 @@ def _open(stack, atomic, key="qwen3_omni_moe"):
         cfg.model_config.max_model_len = 4096
     planes, pools = topology._open(local, configs, stack)
     orch, clients = admissions._stages("llm", "llm", "llm")
+    orch.async_chunk = streaming
     orch.stage_pools = admissions._build_stage_pools([[c] for c in clients], stage_vllm_configs=configs)
     for i, (peer, src) in enumerate(zip(clients, pools, strict=True)):
         metadata = src.stage_client
@@ -373,3 +378,88 @@ def test_projected_target_includes_source_identity_for_direct_use(native):
         {"prompt_token_ids": [12], "multi_modal_data": None}
     ]
     assert native.default_input_counts()[PATH] == before + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_resolved_controller_counts_only_the_active_handoffs(native, streaming):
+    with ExitStack() as stack:
+        local, _, _, orch, clients = _open(stack, False, streaming=streaming)
+        await verify_rust_full_stages(orch.stage_pools, local_stages=local)
+        assert native.CONTROLLER_COUNTER_ABI == 2
+        assert TOKEN_ONLY not in native.engine_edge_counts()
+
+        def counters():
+            return {
+                "calls": native.input_policy_counts()[TOKEN_ONLY],
+                "default": native.default_input_counts()[PATH],
+                **native.worker_input_counts(BUILDER, TOKEN_ONLY),
+                **native.prewarm_prompt_counts(),
+            }
+
+        before = counters()
+        state = await _admit(orch)
+        if not streaming:
+            first = _source("r", [41])
+            first.prompt_token_ids = [151644, 872, 11, 151644, 77091]
+            first.outputs[0].cumulative_token_ids = [41]
+            await orch._forward_to_next_stage("r", 0, first, state, src_replica_id=0)
+            await orch._forward_to_next_stage("r", 1, _source("r", [55]), state, src_replica_id=0)
+        assert [len(c.add_request_calls) for c in clients] == [1, 1, 1]
+        used = int(not streaming)
+        assert {name: value - before[name] for name, value in counters().items()} == {
+            "calls": used,
+            "attempts": used,
+            "succeeded": used,
+            "errors": 0,
+            "default": used,
+            "target_1": int(streaming),
+            "target_2": int(streaming),
+            "unattributed": 0,
+        }
+
+
+def test_controller_diagnostics_reject_misattribution_and_failed_sizing(native):
+    engine = native.engine_edge_counts()
+    with pytest.raises(ValueError, match="not exclusive"):
+        native.worker_input_counts(PATH, TOKEN_ONLY)
+    with pytest.raises(ValueError, match="not exclusive"):
+        native.worker_input_counts(BUILDER, next(iter(engine)))
+    before = native.worker_input_counts(BUILDER, TOKEN_ONLY)
+    with pytest.raises(IndexError):
+        native.InputPolicy(TOKEN_ONLY).transform([SimpleNamespace(outputs=[])])
+    after = native.worker_input_counts(BUILDER, TOKEN_ONLY)
+    assert {name: value - before[name] for name, value in after.items()} == {"attempts": 1, "succeeded": 0, "errors": 1}
+    assert engine == native.engine_edge_counts()
+
+    sizes = native.prewarm_prompt_counts()
+    for target in (None, 0, -1, 3, True, "1", 10**40):
+        assert native.prewarm_prompt_length([3], target=target) == 1
+    assert native.prewarm_prompt_length([]) == 1
+    with pytest.raises(TypeError):
+        native.prewarm_prompt_length([None], target=1)
+    assert native.prewarm_prompt_counts() == dict(sizes, unattributed=sizes["unattributed"] + 8)
+
+
+def test_default_input_outcomes_include_failed_handoffs(native):
+    local, transfer = topology._stages("qwen3_omni_moe", False)
+    _, source, target = topology._project(local, transfer)
+    with pytest.raises(ValueError, match="unregistered default"):
+        native.worker_input_counts(BUILDER, None)
+
+    before = native.worker_input_counts(PATH, None)
+    rejected = _source("r", [1])
+    rejected.outputs.clear()
+    with pytest.raises(IndexError):
+        process(_metadata(), target, [rejected], {}, source_vllm_config=source)
+    process(_metadata(), target, [_source("r", [2])], {}, source_vllm_config=source)
+    after = native.worker_input_counts(PATH, None)
+    assert {name: value - before[name] for name, value in after.items()} == {"attempts": 2, "succeeded": 1, "errors": 1}
+
+
+def test_outdated_controller_abi_rejected_before_admission(native, monkeypatch):
+    from vllm_omni.worker import rust_full
+
+    monkeypatch.setattr(native, "CONTROLLER_COUNTER_ABI", 1)
+    with pytest.raises(RuntimeError, match="controller ABI 2"):
+        rust_full._extension()

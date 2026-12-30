@@ -56,6 +56,7 @@ CONTROL = {
     "worker/mixins.py": "2f53c59f12f11420998e1b9491c91176287273517bf8c987654699af3b1b4218",
 }
 MODULES = (*CONTROL, "worker/rust_full.py")
+CONTROLLER_MODULES = (*MODULES, "engine/orchestrator.py", "engine/stage_engine_core_client.py")
 M5_RUST = "b9508c1f968f46d5ad240ce63c28a6e5dfcde24cabf66d4cc0e8a7b46dbf0291"
 
 
@@ -121,12 +122,13 @@ def record_build(root, artifact):
     return sha(path)
 
 
-def provenance(root, extension):
+def provenance(root, extension, *, controller=False):
+    modules = CONTROLLER_MODULES if controller else MODULES
     boot = Path("/proc/sys/kernel/random/boot_id").read_bytes()
     data = dict(
         host_boot_sha256=hashlib.sha256(platform.node().encode() + boot).hexdigest(),
         protocol_sha256=sha(Path(__file__)),
-        module_sha256={name: sha(root / "vllm_omni" / name) for name in MODULES},
+        module_sha256={name: sha(root / "vllm_omni" / name) for name in modules},
         tripwire_sha256=sha(root / "benchmarks/distributed/omni_connectors/worker_tripwires.py"),
         rust_sha256=rust_digest(root),
         lock_sha256=sha(root / "rust" / "Cargo.lock"),
@@ -181,6 +183,93 @@ def processor(stage, streaming):
     edge = ("thinker2talker", "talker2code2wav")[stage]
     suffix = "async_chunk" if streaming else "full_payload"
     return f"vllm_omni.model_executor.stage_input_processors.qwen3_omni.{edge}_{suffix}"
+
+
+TOKEN_INPUT = "vllm_omni.model_executor.stage_input_processors.qwen3_omni.thinker2talker_token_only"
+
+
+def check_controller_plan(verified, streaming):
+    """Pin the two request handoffs independently of the worker telemetry."""
+    expected = [
+        dict(
+            stage=i,
+            model_stage=name,
+            sources=[i - 1] if i else [],
+            async_chunk=streaming,
+            input=TOKEN_INPUT if i == 1 and not streaming else None,
+            builder=processor(i, streaming),
+            expand=None,
+            prewarm=None,
+        )
+        for i, name in enumerate(("thinker", "talker", "code2wav"))
+    ]
+    # Missing is distinct from a declared null hook. Also reject bool/int aliases.
+    if json.dumps(verified["controller_plan"], sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("unexpected Qwen3-Omni controller handoffs")
+    if any(type(p["n"]) is not int or p["n"] != 1 for p in verified["sampling"]):
+        raise ValueError("controller coverage requires one sample per request")
+
+
+def controller_errors(args, start, current, previous, requests):
+    """Require successful controller work on both edges in this phase.
+
+    Streaming counters only prove placeholder sizing. coverage_errors()
+    independently requires native builds, publications, reads and decodes.
+    """
+    try:
+        backend = args["backend"]
+        active = backend == "rust_full"
+        if type(start["controller_pid"]) is not int or start["controller_pid"] <= 0:
+            raise ValueError("invalid controller PID")
+        if (
+            not isinstance(current, dict)
+            or type(current["pid"]) is not int
+            or current["pid"] != start["controller_pid"]
+        ):
+            raise ValueError("controller process changed")
+        if type(current["loaded"]) is not bool:
+            raise ValueError("invalid controller module state")
+        if previous is not None and current["loaded"] is not previous["loaded"]:
+            raise ValueError("controller module state changed")
+        if not current["loaded"]:
+            if backend != "python" or set(current) != {"pid", "loaded"}:
+                raise ValueError("missing or inconsistent controller extension")
+            return []
+        sha256 = current["extension_sha256"]
+        if _counter(current, "abi") != 2 or not digest(sha256):
+            raise ValueError("invalid controller counter ABI or extension")
+        if (backend != "python" and sha256 != start["extension_sha256"]) or (
+            previous is not None and sha256 != previous["extension_sha256"]
+        ):
+            raise ValueError("controller extension changed")
+        full = active and args["full_payload"]
+        count = requests if full else 0
+        stream = requests if active and not full else 0
+        expected = {
+            "full_0_1_attempts": count,
+            "full_0_1_succeeded": count,
+            "full_0_1_errors": 0,
+            "full_1_2_attempts": count,
+            "full_1_2_succeeded": count,
+            "full_1_2_errors": 0,
+            "prewarm_0_1": stream,
+            "prewarm_1_2": stream,
+            "unattributed": 0,
+            "other_inputs": 0,
+        }
+        counters = current["counts"]
+        if not isinstance(counters, dict) or set(counters) != set(expected):
+            raise ValueError("missing or unknown controller counters")
+        for name, value in expected.items():
+            observed = _counter(counters, name)
+            if previous is None:
+                if observed:
+                    raise ValueError(f"nonzero controller startup counter {name}")
+            elif observed - _counter(previous["counts"], name) != value:
+                raise ValueError(f"unexpected controller delta {name}, expected {value}")
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"invalid controller coverage: {exc}"]
+    return []
 
 
 def need_coverage(args):
@@ -299,7 +388,7 @@ def _validate_workers(args, reports, scope, extension):
     if not isinstance(reports, list) or len(reports) != 3 or any(not isinstance(r, dict) for r in reports):
         raise ValueError("expected one worker report from each stage")
     native = args["backend"] == "rust_full"
-    transport = args["backend"] == "rust" and (args["release"] or any("transport" in r for r in reports))
+    transport = args["backend"] == "rust"
     # The campaign includes the untimed probes that qualify a release.
     # All stages must account for errors even when no packets were sent.
     if native and any(report.get("policy_abi") != 1 or "execution" not in report for report in reports):
@@ -331,7 +420,7 @@ def _validate_workers(args, reports, scope, extension):
             raise ValueError(f"stage {stage} native extension mismatch")
         streaming = not args["full_payload"]
         if (
-            report["snapshot_abi"] != 1
+            _counter(report, "snapshot_abi") != 1
             or report["async_chunk"] is not streaming
             or report["processor"] != processor(stage, streaming)
             or report["sink_bound"] is not True
@@ -350,20 +439,23 @@ def coverage_errors(args, scope, extension, reports, previous, requests):
     """Check each complete phase, including the handoff between producer and receiver."""
     try:
         _validate_workers(args, reports, scope, extension)
-        if previous is None:
-            return []
-        _validate_workers(args, previous, scope, extension)
+        if previous is not None:
+            _validate_workers(args, previous, scope, extension)
         if args["backend"] == "rust":
-            # Only diagnostic launches may lack D counters throughout.
-            # Each accepted operation covers one direction.
-            if ("transport" in reports[0]) != ("transport" in previous[0]):
-                raise ValueError("inconsistent D transport evidence")
-            if "transport" in reports[0]:
-                for stage, directions in enumerate((1, 2, 1)):
-                    current = reports[stage]["transport"]["accepted"]
-                    prior = previous[stage]["transport"]["accepted"]
-                    if current - prior < directions * requests:
-                        raise ValueError(f"stage {stage} insufficient D transport admissions")
+            # Each full payload is exactly one admission at either end.
+            # Streaming packet counts vary with the generated output.
+            for stage, directions in enumerate((1, 2, 1)):
+                current = reports[stage]["transport"]["accepted"]
+                if previous is None:
+                    if current:
+                        raise ValueError(f"stage {stage} nonzero D transport startup count")
+                    continue
+                accepted = current - previous[stage]["transport"]["accepted"]
+                expected = directions * requests
+                if accepted < expected or (args["full_payload"] and accepted != expected):
+                    raise ValueError(f"stage {stage} unexpected D transport admissions: {accepted}")
+            return []
+        if previous is None:
             return []
         if not args["tripwires"] and args["backend"] != "rust_full":
             return []
@@ -552,7 +644,7 @@ def _full_records(args, records, requests, summaries, verified):
                 "tripwire_sha256",
             )
         )
-        or set(modules) != set(MODULES)
+        or set(modules) != set(CONTROLLER_MODULES)
         or not all(map(digest, modules.values()))
         or (native and not digest(start["extension_sha256"]))
         or (not native and start["extension_sha256"] is not None)
@@ -567,6 +659,7 @@ def _full_records(args, records, requests, summaries, verified):
         or any(p["seed"] != args["seed"] or p["output_kind"] not in (1, "RequestOutputKind.DELTA") for p in sampling)
     ):
         yield "missing three seeded DELTA stages"
+    check_controller_plan(verified, not args["full_payload"])
     cov = need_coverage(args)
     boundaries = {r["phase"]: r["t"] for r in records if r["kind"] == "coverage"}
     boundary = boundaries["startup"]
@@ -610,6 +703,7 @@ def _full_records(args, records, requests, summaries, verified):
     if [(r["kind"], r.get("phase")) for r in records] != expected:
         yield "phase or coverage order mismatch"
     previous = None
+    earlier_controller = None
     for row in (r for r in records if r["kind"] == "coverage"):
         phase, reports = row["phase"], row["reports"]
         if row["issues"] or row["polls"] < 1:
@@ -618,7 +712,10 @@ def _full_records(args, records, requests, summaries, verified):
             args, start["scope"], start["extension_sha256"], reports, previous, args.get(phase, 0)
         ):
             yield f"{phase} {issue}"
+        for issue in controller_errors(args, start, row["controller"], earlier_controller, args.get(phase, 0)):
+            yield f"{phase} {issue}"
         previous = reports
+        earlier_controller = row["controller"]
 
 
 def validate(*args):
