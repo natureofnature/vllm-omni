@@ -178,3 +178,33 @@ The record detects inconsistent edits. It grants no storage access and
 provides no authentication against callers who control the complete message.
 Prompt text and sampling options remain independent of the image record.
 Downstream sampling overrides for the bound prior tensors are rejected.
+
+## Request handoffs with a KV prefix
+
+For a local two-stage AR to diffusion request the controller verifies the
+resolved model graph, every source and target rank, the provider identity
+and the deployment scope before accepting requests. Bagel and Bagel Think
+use a shared-memory prefix for the parent and any classifier-free guidance
+branches. Alpamayo2 Edge and Super receive one NIXL prefix per sample.
+The Hunyuan image graph supports an explicit shared-memory or NIXL deployment.
+Its stock paired RDMA profile needs a different transport contract and
+fails at startup. The controller never substitutes a provider.
+
+The scheduler sends each physical worker ID together with the UUID assigned
+when that sample entered the source. Branch IDs retain their roles.
+Rust derives rank keys from the graph, provider, worker and UUID.
+A prompt or model-supplied `global_request_id` cannot choose a storage key.
+Only a verified internal handoff carries the corresponding receipt and
+NIXL contact to the receiver. Direct diffusion entry and public yield and
+resume across this cache boundary are unsupported. Direct KV managers
+created outside a request graph retain their existing API.
+
+All receiver ranks must agree on the exact admission before a destructive
+read. When prefetch is enabled the model thread performs this check before
+launching the background read. The forward validates the same generation
+before applying any data. The controller batches final release requests
+by worker UUID after the parent terminates, including on abort. A branch
+finishing earlier keeps its keys until the parent no longer needs them.
+A stale release cannot remove a different admission of the same logical ID.
+A publication still in flight at release rolls back any definite late
+success. Cleanup after controller shutdown is best effort.

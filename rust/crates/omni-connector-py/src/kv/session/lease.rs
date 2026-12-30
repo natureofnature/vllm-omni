@@ -8,7 +8,7 @@ use super::*;
 
 pub(super) struct Flight<'a> {
     session: &'a Session,
-    pub request: &'a str,
+    pub request: String,
     lease: Arc<ReadLease>,
     aliases: Vec<String>,
     settled: bool,
@@ -32,7 +32,10 @@ impl State {
 }
 
 impl Session {
-    pub(super) fn begin<'a>(&'a self, request: &'a str) -> PyResult<Flight<'a>> {
+    pub(super) fn begin(&self, request: &str) -> PyResult<Flight<'_>> {
+        self.begin_owned(request, None)
+    }
+    pub(super) fn begin_owned(&self, request: &str, owner: Option<&str>) -> PyResult<Flight<'_>> {
         let mut s = self.state.lock().unwrap();
         s.settle_revocations();
         if s.closed {
@@ -58,9 +61,13 @@ impl Session {
             p.retired = false;
         }
         s.foreground.insert(request.to_owned(), lease.clone());
+        if let Some(owner) = owner {
+            s.receive_owners
+                .insert(request.to_owned(), owner.to_owned());
+        }
         Ok(Flight {
             session: self,
-            request,
+            request: request.to_owned(),
             lease,
             aliases: Vec::new(),
             settled: false,
@@ -73,6 +80,19 @@ impl Session {
             let mut s = self.state.lock().unwrap();
             s.settle_revocations();
             s.stage.abort(ids);
+            let admitted: HashSet<String>;
+            let ids = if self.binding.is_some() && self.cfg.recv {
+                admitted = s
+                    .receive_owners
+                    .iter()
+                    .filter(|(_, owner)| ids.contains(owner.as_str()))
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                s.receive_owners.retain(|key, _| !admitted.contains(key));
+                &admitted
+            } else {
+                ids
+            };
             s.failed_sends
                 .retain(|_, local| local.as_ref().is_none_or(|id| !ids.contains(id)));
             for id in ids {
@@ -160,12 +180,12 @@ impl Flight<'_> {
             || self.lease.revoked()
             || !s
                 .foreground
-                .get(self.request)
+                .get(&self.request)
                 .is_some_and(|l| Arc::ptr_eq(l, &self.lease))
         {
             return Err(failed("native KV receive cancelled or session closed"));
         }
-        if s.poisoned.contains(self.request) {
+        if s.poisoned.contains(&self.request) {
             return Err(failed("KV payload already claimed or terminally invalid"));
         }
         Ok(())
@@ -182,13 +202,15 @@ impl Drop for Flight<'_> {
             s.aliases.remove(id);
         }
         if s.foreground
-            .remove(self.request)
+            .remove(&self.request)
             .is_some_and(|l| Arc::ptr_eq(&l, &self.lease))
             && !self.lease.revoked()
             && !self.settled
             && !s.closed
         {
             s.poisoned.insert(self.request.to_owned());
+        } else {
+            s.receive_owners.remove(&self.request);
         }
         self.session.changed.notify_all();
     }

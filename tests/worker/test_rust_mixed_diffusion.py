@@ -47,7 +47,7 @@ def _ipc(value):
 
 
 class _DiffusionRanks:
-    def __init__(self, stage, monkeypatch, stack):
+    def __init__(self, stage, monkeypatch, stack, *, request_graph=None):
         self.monkeypatch = monkeypatch
         self.workers = []
         self.groups = stages._groups(stage.parallel_config.world_size)
@@ -65,16 +65,19 @@ class _DiffusionRanks:
                 stage_input_optional_payload_keys=pipeline.stage_input_optional_payload_keys,
                 stage_output_payload_keys=pipeline.stage_output_payload_keys,
                 omni_kv_config=stage.connector_config.omni_kv_config,
-                cfg_kv_collect_func=None,
+                cfg_kv_collect_func=stage.cfg_kv_collect_func if request_graph else None,
                 kv_transfer_config=None,
             )
+            if request_graph is not None:
+                cfg._native_request_graph = request_graph
             model = object.__new__(stages.DiffusionModelRunner)
             model.pipeline = None
             model.od_config = cfg
             model.device = torch.device("cpu")
             model._local_rank = rank
             with monkeypatch.context() as mp:
-                mp.setattr(stages.native_kv, "_groups", lambda group=group: dict(world=group, sp=group))
+                groups = dict(world=group, tp=group) if request_graph else dict(world=group, sp=group)
+                mp.setattr(stages.native_kv, "_groups", lambda groups=groups: groups)
                 manager = stages.OmniKVTransferManager.from_od_config(cfg)
                 stack.callback(manager.close)
                 model.kv_transfer_manager = manager

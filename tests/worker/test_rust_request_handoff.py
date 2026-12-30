@@ -41,8 +41,8 @@ two_request_ar_runner = steps.two_request_ar_runner
 PROMPTS = ("auk", "glm_image", "mammoth_moda2", "ming_flash_omni_image", "ming_image")
 
 
-def _pipeline(name):
-    path = str(Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy" / f"{name}.yaml")
+def _pipeline(name, *, path=None):
+    path = path or str(Path(__file__).resolve().parents[2] / "vllm_omni" / "deploy" / f"{name}.yaml")
     cfg = VllmOmniConfig.from_pipeline_config(
         resolve_pipeline_config(name), deploy_config_path=path, cli_overrides={"async_chunk": False}
     )
@@ -62,7 +62,7 @@ def _resolved(name):
     return stages, specs
 
 
-def _source(stage, spec, monkeypatch):
+def _source(stage, spec, monkeypatch, *, groups=None):
     width = stage.parallel_config.tensor_parallel_size
     config = {"name": "SharedMemoryConnector", "extra": {**spec["extra"], "stage_id": 0}}
     attach_worker_graph(spec, config)
@@ -114,6 +114,8 @@ def _source(stage, spec, monkeypatch):
             group = SimpleNamespace(world_size=width, ranks=list(range(width)), rank=rank, rank_in_group=rank)
             with monkeypatch.context() as mp:
                 mp.setattr("vllm.distributed.get_tp_group", lambda group=group: group)
+                if groups is not None:
+                    mp.setattr(mixed.stages.native_kv, "_groups", lambda rank=rank: dict(tp=groups[rank]))
                 result.append(method(worker))
         return result
 
@@ -123,18 +125,23 @@ def _source(stage, spec, monkeypatch):
     scheduler._init_omni_io_scheduling_state()
     assert scheduler.input_coordinator is None and scheduler._native_data_plane is False
     assert mixed.sender._bind_native_data_plane_ready_sink(executor, scheduler) is False
+    executor.scheduler = scheduler
     return cfg, workers, executor
 
 
-def _deploy(name, monkeypatch, stack):
-    local, specs = _resolved(name)
+def _deploy(name, monkeypatch, stack, *, cache=None):
+    local, specs = _resolved(name) if cache is None else cache
     orch, clients = mixed._stages("llm", "diffusion")
     for idx, stage in enumerate(local):
         meta = extract_stage_metadata_from_omni_stage_config(stage)
         orch.stage_metadata[idx] = meta
         for field in ("model_stage", "custom_process_input_func", "engine_input_source", "requires_multimodal_data"):
             setattr(clients[idx], field, getattr(meta, field))
-    cfg, workers, executor = _source(local[0], specs[0], monkeypatch)
+    groups = mixed.stages._groups(local[0].parallel_config.tensor_parallel_size) if cache else None
+    cfg, workers, executor = _source(local[0], specs[0], monkeypatch, groups=groups)
+    if cache:
+        for worker in workers:
+            stack.callback(worker.model_runner.kv_transfer_manager.close)
     orch.stage_pools[0]._stage_vllm_config = cfg
 
     async def reports(*, method, timeout, args, kwargs):
@@ -142,7 +149,7 @@ def _deploy(name, monkeypatch, stack):
         return mixed._ipc(executor.collective_rpc(OmniWorkerMixin.get_omni_connector_coverage, timeout=timeout))
 
     clients[0].collective_rpc_async = reports
-    ranks = mixed._DiffusionRanks(local[1], monkeypatch, stack)
+    ranks = mixed._DiffusionRanks(local[1], monkeypatch, stack, request_graph=specs[1][TOPOLOGY] if cache else None)
     for worker in ranks.workers:
         worker.od_config._native_request_graph = specs[1][TOPOLOGY]
         worker.od_config.max_num_seqs = local[1].scheduler_config.max_num_seqs
@@ -288,7 +295,17 @@ def _process_configs(monkeypatch, name, tmp_path, *, target_width=None):
     monkeypatch.setattr(stage_init_utils.current_omni_platform, "get_device_count", lambda: 8)
     plans = runtime._build_logical_stage_init_plans(transfer, [1, 1], {})
     src, tgt = (p.replicas[0] for p in plans)
-    od = stage_init_utils.build_diffusion_config(runtime._model, tgt.stage_cfg, tgt.metadata)
+
+    # Local launch installs the concrete receive endpoint after plan creation.
+    # Exercise those exact arguments, stopping at process creation.
+    def launch(*, model, stage_config, metadata, **kwargs):
+        return stage_init_utils.build_diffusion_config(model, stage_config, metadata), None
+
+    runtime._num_stages = len(stages)
+    runtime._spawn_device_lock = None
+    monkeypatch.setattr(stage_runtime, "launch_diffusion_stage_replica", launch)
+    monkeypatch.setattr(runtime, "_resolve_replica_physical_devices", lambda *_: None)
+    od = runtime._initialize_local_diffusion_replica(tgt, stage_init_timeout=30)
     return src, tgt, od
 
 

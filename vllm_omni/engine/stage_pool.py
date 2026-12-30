@@ -381,6 +381,7 @@ class StagePool:
         # Run requests' stage payloads that came back on the stage output instead of a connector.
         self._stage_payloads: dict[str, bytes] = {}
         self._native_diffusion_binding: DiffusionBinding | None = None
+        self._native_request_cache = False
         # Tracks which requests should apply watermarking
         self._request_watermarking: dict[str, bool] = {}
 
@@ -1792,7 +1793,9 @@ class StagePool:
                 payload_sender_info = getattr(request, "payload_sender_info", None)
                 if payload_sender_info is not None:
                     submit_kwargs.setdefault("payload_sender_info", payload_sender_info)
-            elif binding.inputs and not submit_kwargs.get("stage_payload_receipt"):
+            elif (binding.inputs or binding.cache_identity is not None) and not submit_kwargs.get(
+                "stage_payload_receipt"
+            ):
                 raise NativeKVHandoffError("missing admission for verified native diffusion stage")
             # A reset is executed on the current holder so its worker releases KV and grants.
             session_id = session_id_of(params)
@@ -2380,7 +2383,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not self._has_native_mrv2_data_plane:
+        if not request_ids or not (self._has_native_mrv2_data_plane or self._native_request_cache):
             return
         try:
             loop = asyncio.get_running_loop()

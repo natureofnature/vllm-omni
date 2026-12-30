@@ -6,8 +6,6 @@
 use super::*;
 use pyo3::types::{PyBool, PyInt, PyString};
 
-const BAGEL: &str = "vllm_omni.model_executor.stage_input_processors.bagel.collect_cfg_kv_caches";
-
 pub(super) fn bagel(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
     let Some(value) = value else { return Ok(false) };
     let name = if value.is_instance_of::<PyString>() {
@@ -19,7 +17,7 @@ pub(super) fn bagel(value: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
             value.getattr("__name__")?.extract::<String>()?
         )
     };
-    if name != BAGEL {
+    if name != crate::kv::BAGEL_COLLECTOR {
         return Err(invalid(format!("unsupported native KV collector {name}")));
     }
     Ok(true)
@@ -58,7 +56,7 @@ fn stage(cfg: &Bound<'_, PyDict>, name: &str) -> PyResult<Option<u32>> {
         .transpose()
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Address {
     pub host: String,
     pub port: u16,
@@ -133,6 +131,7 @@ pub(super) struct Settings {
     pub target: Option<u32>,
     pub connector: Option<String>,
     pub role: Option<String>,
+    pub scope: Option<String>,
     pub configured_sender: Option<Address>,
 }
 
@@ -208,6 +207,7 @@ impl Settings {
         };
         let mut connector = None;
         let mut role = None;
+        let mut scope = None;
         let mut configured_sender = None;
         let mut on_device = false;
         if let Some(v) = cfg.get_item("connector_config")?.filter(|v| !v.is_none()) {
@@ -222,6 +222,9 @@ impl Settings {
                     "device READ requires one cache direction and one rank per stage",
                 ));
             }
+            scope = extra
+                .get_item("wakeup_scope")?
+                .and_then(|s| s.extract::<String>().ok());
             if connector.as_deref() == Some("MooncakeTransferEngineConnector")
                 && topo.sizes() != (1, 1, 0)
             {
@@ -270,6 +273,7 @@ impl Settings {
             target,
             connector,
             role,
+            scope,
             configured_sender,
         })
     }

@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Admission and ownership checks for engine-only AR prompt edges."""
+"""Admission and ownership checks for AR prompts and optional KV prefixes."""
 
 from __future__ import annotations
 
 import sys
 from typing import Any
 
+from vllm.logger import init_logger
+
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import get_omni_replica_id
 from vllm_omni.distributed.omni_connectors.utils.topology import same_topology, worker_graph
 from vllm_omni.worker.rust_full import _digest, _extension, enabled
 from vllm_omni.worker.rust_sender import local_tp_rank
+
+logger = init_logger(__name__)
 
 
 def request_edge(config: Any) -> Any:
@@ -45,10 +49,10 @@ def request_edge(config: Any) -> Any:
         or getattr(config, "kv_transfer_config", None) is not None
         or spec.get("name") is not None
         or not same_topology(spec.get("extra"), {"role": "none", "stage_id": 0})
-        or kv.get("need_send_cache", False) is not False
+        or kv.get("need_send_cache", False) is not edge.cache
         or kv.get("need_recv_cache", False) is not False
-        or kv.get("per_sample_kv", False) is not False
-        or kv.get("connector_config") is not None
+        or kv.get("per_sample_kv", False) is not edge.per_sample
+        or (kv.get("connector_config") is not None) != edge.cache
     ):
         raise ValueError("AR worker does not match its native request edge")
     return edge
@@ -71,6 +75,8 @@ def _header(edge: Any, rank: int, native: Any) -> dict[str, Any]:
         "endpoint": None,
         "snapshot": "rust",
         "image_priors": edge.image_priors,
+        "provider_abi": native.RUNTIME_PROVIDER_API_VERSION,
+        "cache_abi": native.KV_TRANSFER_API_VERSION,
     }
 
 
@@ -81,27 +87,32 @@ def request_coverage(runner: Any) -> dict[str, Any]:
     edge = runner._native_request_edge
     config = runner.vllm_config
     rank, width = local_tp_rank(config.parallel_config)
+    manager = getattr(runner, "kv_transfer_manager", None)
     if (
         not enabled()
         or not isinstance(runner, OmniARModelRunner)
         or type(edge) is not native.RequestEdge
+        or (edge.cache and type(manager) is not native.KVTransfer)
+        or (not edge.cache and manager is not None)
         or runner._omni_data_plane is not None
         or _snapshot_backend(runner) is not native
         or width != edge.source_tp
         or get_omni_replica_id() != 0
-        or getattr(runner, "kv_transfer_manager", None) is not None
     ):
         raise RuntimeError("Invalid native AR request ownership")
     if edge.image_priors:
         images = getattr(runner, "_native_glm_images", None)
         if type(images) is not native.GlmImagePriors or runner.get_model()._native_glm_images is not images:
             raise RuntimeError("Missing native image prior owner")
-    return _header(edge, rank, native)
+    cache = manager.request_report() if manager is not None else None
+    return dict(_header(edge, rank, native), cache=cache)
 
 
 def _request_report(worker: Any) -> dict[str, Any]:
     runner = getattr(worker, "worker", worker).model_runner
     edge = runner._native_request_edge
+    if edge.cache:
+        runner._ensure_kv_transfer_manager()
     if edge.image_priors and getattr(runner, "_native_glm_images", None) is None:
         model = runner.get_model()
         images = edge.new_image_priors()
@@ -110,21 +121,71 @@ def _request_report(worker: Any) -> dict[str, Any]:
     return request_coverage(runner)
 
 
-def check_request_ranks(edge: Any, config: Any, reports: Any) -> None:
+def _retire(worker: Any) -> None:
+    runner = getattr(worker, "worker", worker).model_runner
+    manager = getattr(runner, "kv_transfer_manager", None)
+    if type(manager) is _extension().KVTransfer:
+        manager.close()
+
+
+def _cache_report(edge: Any, spec: dict[str, Any], report: Any, stage: int, rank: int) -> str | None:
+    if not edge.cache:
+        if report is not None or spec:
+            raise RuntimeError("Unexpected cache endpoint on a prompt-only edge")
+        return None
+    if not isinstance(report, dict):
+        raise RuntimeError("Missing native request KV rank")
+    identity = report.get("identity")
+    expected = {
+        "source": 0,
+        "target": 1,
+        "edge": edge.signature,
+        "stage": stage,
+        "rank": rank,
+        "source_tp": edge.source_tp,
+        "target_tp": edge.target_tp,
+        "role": "receiver" if stage else "sender",
+        "send": stage == 0,
+        "receive": stage == 1,
+        "collector": stage == 1 and edge.collector is not None,
+        "scope": spec.get("wakeup_scope"),
+        "provider": spec.get("type"),
+        "identity": identity,
+    }
+    if stage == 0 and expected["provider"] == "NixlConnector":
+        contact = report.get("contact")
+        if not isinstance(contact, dict) or set(contact) != {"host", "zmq_port"}:
+            raise RuntimeError("Missing bound NIXL KV sender")
+        expected["contact"] = contact
+    if (
+        not expected["scope"]
+        or not isinstance(identity, str)
+        or len(identity) != 64
+        or any(c not in "0123456789abcdef" for c in identity)
+        or not same_topology(expected, report)
+    ):
+        raise RuntimeError("Conflicting native request KV report")
+    return identity
+
+
+def check_request_ranks(edge: Any, config: Any, reports: Any) -> list[dict[str, Any]]:
     native = _extension()
     resolved = request_edge(config)
     if resolved is None or edge.signature != resolved.signature:
         raise RuntimeError("Mismatched AR request edge")
     if not isinstance(reports, list) or len(reports) != edge.source_tp:
         raise RuntimeError("Incomplete AR request rank reports")
+    spec = (getattr(config.model_config, "omni_kv_config", None) or {}).get("connector_config") or {}
     pending = set(range(edge.source_tp))
     for row in reports:
         rank = row.get("rank") if isinstance(row, dict) else None
         if type(rank) is not int or rank not in pending:
             raise RuntimeError("Invalid or duplicate AR request rank")
         pending.remove(rank)
-        if not same_topology(_header(edge, rank, native), row):
+        if not same_topology(dict(_header(edge, rank, native), cache=row.get("cache")), row):
             raise RuntimeError(f"AR request owner disagrees with stage 0 rank {rank}")
+        _cache_report(edge, spec, row["cache"], 0, rank)
+    return sorted(reports, key=lambda row: row["rank"])
 
 
 def bind_request_ranks(executor: Any, edge: Any) -> None:
@@ -140,5 +201,84 @@ def bind_request_ranks(executor: Any, edge: Any) -> None:
             raise RuntimeError("Native request edges require local TP with output rank zero")
     elif not isinstance(executor, UniProcExecutor) or edge.source_tp != 1:
         raise RuntimeError("Native request edges require a local executor")
-    reports = executor.collective_rpc(_request_report, timeout=45)
-    check_request_ranks(edge, executor.vllm_config, reports)
+    try:
+        reports = executor.collective_rpc(_request_report, timeout=45)
+        check_request_ranks(edge, executor.vllm_config, reports)
+    except BaseException:
+        if edge.cache:
+            try:
+                executor.collective_rpc(_retire, timeout=15)
+            except Exception:
+                logger.warning("Unable to retire native KV after request binding failed", exc_info=True)
+        raise
+
+
+def verify_request(
+    edge: Any, source: Any, target: Any, senders: list[dict[str, Any]], receivers: list[dict[str, Any]]
+) -> tuple[str, tuple[str, int] | None]:
+    """Reconcile the controller's transform and device scope with every live owner."""
+    from vllm_omni.distributed.omni_connectors.utils.initialization import KV_RANK_PORT_STRIDE
+
+    spec = (target.connector_config.omni_kv_config or {}).get("connector_config") or {}
+    identity = senders[0]["cache"]["identity"]
+    for rank, row in enumerate(receivers):
+        if _cache_report(edge, spec, row.get("cache"), 1, rank) != identity:
+            raise RuntimeError("Request KV provider identities disagree")
+    for row in senders:
+        if row["cache"]["identity"] != identity:
+            raise RuntimeError("Request KV sender identities disagree")
+    if spec.get("type") != "NixlConnector":
+        return identity, None
+    info = source.stage_client.get_kv_sender_info()
+    if not isinstance(info, dict) or not isinstance(info.get("host"), str) or type(info.get("zmq_port")) is not int:
+        raise RuntimeError("Missing native KV sender address")
+    host, port = info["host"], info["zmq_port"]
+    if not host or host in {"0.0.0.0", "*", "::", "auto"} or not 0 < port < 65536:
+        raise RuntimeError("Invalid native KV sender address")
+    for rank, row in enumerate(senders):
+        expected = {"host": host, "zmq_port": port + rank * KV_RANK_PORT_STRIDE}
+        if not same_topology(row["cache"]["contact"], expected):
+            raise RuntimeError("NIXL KV sender does not match the live listener")
+    return identity, (host, port)
+
+
+def cache_handoff(
+    binding: Any, source: Any, request: str, state: Any, output: Any, prompt: Any, companions: dict[str, str]
+) -> Any:
+    """Issue generation-specific authority only to this verified local diffusion replica."""
+    from vllm_omni.engine.worker_stream import WorkerStream, check_sample_owners
+
+    if (
+        state.request_id != request
+        or state.yield_stage_id is not None
+        or state.native_kv_transfer_id is not None
+        or getattr(output, "stage_payload_receipt", None) is not None
+        or not isinstance(prompt, (dict, str))
+        or isinstance(prompt, dict)
+        and ("_stage_payload_transfer" in prompt or "_stage_receipt_transfer" in prompt)
+    ):
+        raise ValueError("unexpected native cache handoff")
+    streams = source._admission_streams(request, state)
+    n = getattr(state.sampling_params_list[source.stage_id], "n", 1) or 1
+    check_sample_owners(streams, request, n)
+    samples = [(s.owner, s.wire) for s in streams]
+    if set(companions.values()) != set(state.admitted_cfg_branches):
+        raise ValueError("incomplete native cache companions")
+    branches = {}
+    for role, branch in companions.items():
+        stream = state.admitted_cfg_branches[branch]
+        if not isinstance(stream, WorkerStream) or stream.owner != branch:
+            raise ValueError("mismatched native cache companion")
+        branches[role] = (stream.owner, stream.wire)
+    sender = None
+    if binding.cache_contact is not None:
+        live = source.get_bound_client(request)
+        info = live.get_kv_sender_info() if live is not None else None
+        host, port = binding.cache_contact
+        if not isinstance(info, dict) or info.get("host") != host or info.get("zmq_port") != port:
+            raise ValueError("changed native cache sender")
+        sender = {0: {"host": host, "zmq_port": port}}
+    receipt = _extension().KVTransfer._issue_cache(
+        binding.request_edge, binding.cache_identity, request, samples, branches, binding.cache_contact
+    )
+    return {"stage_payload_receipt": receipt, "kv_sender_info": sender}

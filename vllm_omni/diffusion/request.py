@@ -98,15 +98,14 @@ class OmniDiffusionRequest:
     def _from_stage_message(cls, **fields: Any) -> OmniDiffusionRequest:
         """Bind a connector handoff arriving on an internal stage channel."""
         request = cls(**fields)
-        if isinstance(request.prompt, dict) and (
-            "_stage_payload_transfer" in request.prompt or request.stage_payload_receipt is not None
-        ):
+        prompt = request.prompt if isinstance(request.prompt, dict) else {}
+        if "_stage_payload_transfer" in prompt or request.stage_payload_receipt is not None:
             from vllm_omni.distributed.omni_connectors.factory import native_connector_module
             from vllm_omni.distributed.omni_connectors.native_kv import native_kv_requested
 
             if native_kv_requested():
                 request._stage_payload_tag = native_connector_module("").StageTransfer._bind(
-                    request.request_id, request.prompt.get("_stage_payload_transfer", request.stage_payload_receipt)
+                    request.request_id, prompt.get("_stage_payload_transfer", request.stage_payload_receipt)
                 )
         return request
 

@@ -54,13 +54,13 @@ def rank_coverage(worker: Any) -> dict[str, Any]:
             edge is None
             or edge.target != cfg.model_stage
             or edge.target_tp != size
-            or model.kv_transfer_manager.connector is not None
-            or model.kv_transfer_manager.config.need_recv_cache
+            or (model.kv_transfer_manager.connector is not None) != edge.cache
+            or model.kv_transfer_manager.config.need_recv_cache is not edge.cache
             or model.kv_transfer_manager.config.need_send_cache
             or (edge.image_priors and (cfg.max_num_seqs != 1 or cfg.enable_prefix_caching))
         ):
             raise RuntimeError("Native diffusion request deployment mismatch")
-        request = {"edge": edge.signature}
+        request = {"edge": edge.signature, "cache": model.kv_transfer_manager.request_report()}
     return {
         **request,
         "rank": rank,
@@ -129,6 +129,8 @@ class DiffusionBinding:
     outputs: tuple[str, ...]
     worker_origin: bytes | None
     request_edge: Any = None
+    cache_identity: str | None = None
+    cache_contact: tuple[str, int] | None = None
 
     @property
     def request_signature(self) -> str | None:
@@ -166,12 +168,22 @@ class DiffusionBinding:
         state: OrchestratorRequestState,
         output: Any,
         prompt: Any,
+        companions: dict[str, str] | None = None,
     ) -> tuple[Any, DiffusionSubmitKwargs]:
         """Forward only evidence issued by the verified source of this edge."""
         from vllm_omni.engine.errors import NativeKVHandoffError
         from vllm_omni.engine.worker_stream import WorkerStream
 
-        if source.stage_id != self.stage - 1 or replica not in (0, None) or not isinstance(prompt, dict):
+        if source.stage_id != self.stage - 1 or replica not in (0, None):
+            raise NativeKVHandoffError("unexpected native diffusion source or prompt")
+        if self.cache_identity is not None:
+            from vllm_omni.worker.rust_request import cache_handoff
+
+            try:
+                return prompt, cache_handoff(self, source, request, state, output, prompt, companions or {})
+            except (ValueError, TypeError, RuntimeError, KeyError, AttributeError, OverflowError) as exc:
+                raise NativeKVHandoffError(str(exc)) from exc
+        if not isinstance(prompt, dict):
             raise NativeKVHandoffError("unexpected native diffusion source or prompt")
         yielded = state.yield_stage_id == source.stage_id
         if self.worker_origin is not None:
@@ -222,6 +234,8 @@ class DiffusionBinding:
         return record
 
     def _external_frame(self, msg: NextStageInputMessage) -> bytes | None:
+        if self.cache_identity is not None:
+            raise ValueError("external stage input cannot authorize native KV reads")
         submit = msg.submit_kwargs or {}
         worker = self.worker_origin is not None
         frame = submit.get("payload_sender_info")
@@ -332,8 +346,8 @@ def _deployment(stage: Any, rank: int, request: Any = None) -> dict[str, Any]:
     index = stage.stage_id
     size = int(stage.parallel_config.world_size)
     active = bool(spec)
-    if request is not None and active:
-        raise ValueError("Unexpected cache provider on a prompt-only edge")
+    if request is not None and active != request.cache:
+        raise ValueError("Unexpected or missing cache provider on a request edge")
     inputs = list(topology.stage_input_payload_keys)
     outputs = list(topology.stage_output_payload_keys)
     if (inputs or outputs) and (not active or not spec.get("wakeup_scope")):
@@ -351,7 +365,7 @@ def _deployment(stage: Any, rank: int, request: Any = None) -> dict[str, Any]:
         "outputs": outputs,
         "optional": sorted(topology.stage_input_optional_payload_keys),
         "active": active,
-        "endpoint": active and rank == 0,
+        "endpoint": active and (rank == 0 or (request is not None and request.cache)),
         "provider": spec.get("type"),
         "scope": spec.get("wakeup_scope"),
         "source": index - 1 if inputs or (request is not None and config.get("engine_input_source")) else None,
@@ -377,7 +391,7 @@ def _check_diffusion_worker(
         expected = _deployment(stage, rank, request)
         expected["authorized"] = deployment["authorized"]
         for edge, field in (("source", "inbound_identity"), ("target", "outbound_identity")):
-            required = expected["endpoint"] and expected[edge] is not None
+            required = rank == 0 and expected["endpoint"] and expected[edge] is not None
             identity = deployment.get(field)
             if required and (
                 not isinstance(identity, str)
@@ -445,6 +459,7 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
     routes = diffusion_routes(stages) if edge is None else [None, None]
     hooks = native.engine_edge_counts()
     senders: dict[int, dict[str, Any]] = {}
+    cache_ranks: list[dict[str, Any]] = []
     workers: dict[int, list[dict[str, Any]]] = {}
     for index, (pool, stage, route) in enumerate(zip(pools, stages, routes, strict=True)):
         if (
@@ -486,7 +501,7 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
         elif edge is not None:
             from vllm_omni.worker.rust_request import check_request_ranks
 
-            check_request_ranks(edge, pool.stage_vllm_config, reports)
+            cache_ranks = check_request_ranks(edge, pool.stage_vllm_config, reports)
         else:
             actual, width, runtime, providers = sender_settings(native, pool.stage_vllm_config)
             if (
@@ -527,6 +542,13 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
                 or workers[index - 1][0]["atomic"] != rows[0]["atomic"]
             ):
                 raise ValueError(f"Conflicting diffusion providers or payload fields at stage {index}")
+        identity, contact = None, None
+        if edge is not None and edge.cache:
+            from vllm_omni.worker.rust_request import verify_request
+
+            identity, contact = verify_request(edge, pools[index - 1], stages[index], cache_ranks, rows)
+            if local["inbound_identity"] != identity:
+                raise RuntimeError("Native KV identity disagrees with diffusion owner")
         binding = DiffusionBinding(
             index,
             tuple(local["inputs"]),
@@ -534,6 +556,8 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
             tuple(local["outputs"]),
             origin,
             edge,
+            identity,
+            contact,
         )
         existing = getattr(pools[index], "_native_diffusion_binding", None)
         if existing is not None and binding != existing:
@@ -542,3 +566,5 @@ async def verify_diffusion_stages(pools: Sequence[Any], stages: Sequence[Any]) -
     # No local admissions see an incomplete set of validated rank reports.
     for index, binding in bindings.items():
         pools[index]._native_diffusion_binding = binding
+        if binding.cache_identity is not None:
+            pools[index - 1]._native_request_cache = True

@@ -9,7 +9,7 @@ mod graph;
 mod request;
 use super::*;
 use graph::Projection;
-pub(super) use request::RequestEdge;
+pub(crate) use request::RequestEdge;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 type Role = (&'static str, &'static str);

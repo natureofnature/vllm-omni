@@ -485,7 +485,7 @@ impl NativeEndpoint {
     }
 
     #[cfg(feature = "control-zmq")]
-    fn get_connection_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    pub(crate) fn get_connection_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         match &*self.lease(py)? {
             Provider::Nixl(endpoint) => endpoint.info(py),
             Provider::Registered(endpoint) => endpoint.info(py),

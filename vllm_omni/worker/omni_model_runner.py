@@ -572,6 +572,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         return output
 
     def release_omni_shm_resources(self, request_ids: list[str]) -> int:
+        edge = getattr(self, "_native_request_edge", None)
+        if edge is not None and edge.cache:
+            from vllm_omni.distributed.omni_connectors.native_kv import owns_native_kv
+
+            manager = getattr(self, "kv_transfer_manager", None)
+            if not owns_native_kv(manager):
+                raise RuntimeError("missing native KV sender")
+            return manager.release_cache_streams(request_ids)
         plane = getattr(self, "_omni_data_plane", None)
         return 0 if plane is None else plane.release_shm_resources(request_ids)
 

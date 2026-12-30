@@ -3439,6 +3439,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 block_ids = []
 
             self.requests_needing_kv_transfer[req_id] = {"seq_len": seq_len, "block_ids": block_ids}
+            if getattr(self, "_native_request_cache", False):
+                self.requests_needing_kv_transfer[req_id]["_native_kv_stream"] = getattr(
+                    self.requests.get(req_id), "external_req_id", None
+                )
             logger.debug(f"Marked request {req_id} for KV cache transfer (len={seq_len}, blocks={len(block_ids)})")
 
     def _should_transfer_kv_for_request(self, req_id: str) -> bool:

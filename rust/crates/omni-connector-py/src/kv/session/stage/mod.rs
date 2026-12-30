@@ -294,6 +294,9 @@ impl StageTransfer {
             !outputs.is_empty(),
         )?;
         if !inputs.is_empty() || !outputs.is_empty() {
+            if owner.binding.is_some() {
+                return Err(invalid("KV request cannot carry separate stage payloads"));
+            }
             if owner.cfg.connector.is_none() {
                 return Err(invalid("native diffusion stage requires a connector"));
             }
@@ -353,7 +356,7 @@ impl StageTransfer {
     /// detects a changed descriptor across the worker handoff. Admission
     /// depends on the trusted request field, never on prompt contents.
     #[staticmethod]
-    fn _bind(request_id: &str, handle: &Bound<'_, PyAny>) -> PyResult<String> {
+    pub(super) fn _bind(request_id: &str, handle: &Bound<'_, PyAny>) -> PyResult<String> {
         Ok(format!("{}:{}", request_id, digest(handle)?))
     }
 
@@ -460,6 +463,11 @@ impl StageTransfer {
         device: Option<&Bound<'_, PyAny>>,
         retry_seconds: f64,
     ) -> PyResult<()> {
+        // A cache-only receipt is verified at the KV collective. No
+        // participant may return early with a local descriptor error.
+        if self.owner.binding.is_some() {
+            return Ok(());
+        }
         if request::id(request)
             .ok()
             .flatten()

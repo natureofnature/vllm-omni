@@ -15,6 +15,9 @@ mod wire;
 
 use packet::Packet;
 
+pub(crate) const BAGEL_COLLECTOR: &str =
+    "vllm_omni.model_executor.stage_input_processors.bagel.collect_cfg_kv_caches";
+
 fn required<'py>(dict: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
     dict.get_item(key)?
         .ok_or_else(|| PyValueError::new_err(format!("missing KV field {key}")))

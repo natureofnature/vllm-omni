@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-//! Sender-side model handoff. Resolve the global ID from the two borrowed
-//! MRv2 buffers while the caller still owns the block lease.
+//! Sender-side model handoff. A bound request uses the producer's internal
+//! admission. Standalone sessions keep their caller-supplied global IDs.
 use super::*;
 
 fn resolve(request: &str, sources: Option<&Bound<'_, PyTuple>>) -> PyResult<String> {
@@ -69,13 +69,29 @@ struct Row {
     published: Vec<String>,
     attempted: bool,
     error: Option<String>,
+    admission: Option<outbox::Token>,
 }
 
 impl Row {
-    fn new(id: String, sources: Option<&Bound<'_, PyTuple>>) -> Self {
-        let (wire, error) = match resolve(&id, sources) {
-            Ok(wire) => (wire, None),
-            Err(e) => (id.clone(), Some(e.to_string())),
+    fn new(
+        session: &Session,
+        id: String,
+        finished: &Bound<'_, PyDict>,
+        sources: Option<&Bound<'_, PyTuple>>,
+    ) -> Self {
+        let prepare = || -> PyResult<_> {
+            if let Some(binding) = &session.binding {
+                let row = required(finished, &id)?.cast_into::<PyDict>()?;
+                let stream = required(&row, "_native_kv_stream")?.extract::<String>()?;
+                let wire = binding.wire(&id, &stream);
+                Ok((wire, Some(session.start_send(&id, stream)?)))
+            } else {
+                Ok((resolve(&id, sources)?, None))
+            }
+        };
+        let (wire, admission, error) = match prepare() {
+            Ok((wire, token)) => (wire, token, None),
+            Err(e) => (id.clone(), None, Some(e.to_string())),
         };
         Self {
             local: id,
@@ -83,6 +99,7 @@ impl Row {
             published: Vec::new(),
             attempted: false,
             error,
+            admission,
         }
     }
 }
@@ -214,10 +231,19 @@ impl Session {
         Ok(packets)
     }
 
-    fn publish(&self, py: Python<'_>, key: &str, frame: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn publish(
+        &self,
+        py: Python<'_>,
+        key: &str,
+        frame: &Bound<'_, PyAny>,
+        token: Option<&outbox::Token>,
+    ) -> PyResult<()> {
         let (from, to) = self.cfg.edge()?;
         for attempt in 0..3 {
             self.check()?;
+            if token.is_some_and(|t| !self.send_live(t, None)) {
+                return Err(failed("KV source admission was retired"));
+            }
             // An exception may follow publication. Retry only an explicit
             // negative receipt, which the provider guarantees is definite.
             if self.endpoint()?.put_strict(py, &from, &to, key, frame)?.0 {
@@ -236,12 +262,14 @@ impl Session {
             if failures.is_some_and(|failed| !failed.contains_key(&row.local)) {
                 continue;
             }
-            self.state
-                .lock()
-                .unwrap()
-                .failed_sends
-                .entry(row.wire.clone())
-                .or_insert_with(|| (!row.attempted).then(|| row.local.clone()));
+            if self.binding.is_none() {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .failed_sends
+                    .entry(row.wire.clone())
+                    .or_insert_with(|| (!row.attempted).then(|| row.local.clone()));
+            }
             for key in &row.published {
                 // Only our own definite puts qualify. SHM cleanup checks
                 // inode identity under the claim lock. Object stores lack
@@ -277,7 +305,7 @@ impl Session {
             let local = finished.keys().extract::<Vec<String>>()?;
             let mut names = HashMap::new();
             for id in local {
-                let row = Row::new(id, sources);
+                let row = Row::new(self, id, finished, sources);
                 *names.entry(row.wire.clone()).or_insert(0usize) += 1;
                 rows.push(row);
             }
@@ -340,13 +368,23 @@ impl Session {
                 };
                 for (key, frame) in packets {
                     row.attempted = true;
-                    match self.publish(py, &key, &frame) {
+                    match self.publish(py, &key, &frame, row.admission.as_ref()) {
                         Ok(()) => row.published.push(key),
                         Err(e) => {
                             row.error = Some(e.to_string());
                             break;
                         }
                     }
+                }
+            }
+            for row in &mut rows {
+                if row.error.is_none()
+                    && row
+                        .admission
+                        .as_ref()
+                        .is_some_and(|token| !self.send_live(token, Some(&row.published)))
+                {
+                    row.error = Some("KV source admission was retired".to_owned());
                 }
             }
             self.check()

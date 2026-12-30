@@ -139,6 +139,7 @@ def _bind_native_data_plane_ready_sink(model_executor: Any, scheduler: Any, inpu
             ):
                 raise RuntimeError("A native request edge cannot own a scheduler data plane or input coordinator")
             bind_request_ranks(model_executor, edge)
+            scheduler._native_request_cache = edge.cache
             return False
     driver_worker = getattr(model_executor, "driver_worker", None)
     worker = getattr(driver_worker, "worker", None)
@@ -297,7 +298,10 @@ class StageEngineCoreProc(EngineCoreProc):
         Invoked over the UTILITY channel by the orchestrator once every stage
         has finished with the request. Idempotent and safe for unknown ids.
         """
-        if request_ids and getattr(self.scheduler, "_native_data_plane", False):
+        if request_ids and (
+            getattr(self.scheduler, "_native_data_plane", False)
+            or getattr(self.scheduler, "_native_request_cache", False)
+        ):
             try:
                 self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
             except Exception as e:

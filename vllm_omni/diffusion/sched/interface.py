@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
+from typing_extensions import NotRequired
+
 from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 
@@ -275,6 +277,8 @@ class KVPrefetchJob(TypedDict):
 
     request_id: str
     kv_sender_info: dict[str, Any]
+    stage_payload_receipt: NotRequired[bytes]
+    _stage_payload_tag: NotRequired[str]
 
 
 @dataclass

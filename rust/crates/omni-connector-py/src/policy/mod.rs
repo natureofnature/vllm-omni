@@ -14,7 +14,7 @@ mod omni;
 pub(crate) mod ops;
 mod qwen25;
 mod registry;
-pub(crate) use registry::{Readiness, StageRoute};
+pub(crate) use registry::{Readiness, RequestEdge, StageRoute};
 mod rows;
 pub(crate) use rows::Rows;
 mod tts;
@@ -29,7 +29,7 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     bridge::aura::judge::register(module)?;
     minicpm::register(module)?;
     module.add_class::<registry::StageRoute>()?;
-    module.add_class::<registry::RequestEdge>()?;
+    module.add_class::<RequestEdge>()?;
     module.add_class::<diffusion::inputs::glm::images::GlmImagePriors>()?;
     module.add_class::<Compiled>()?;
     module.add_class::<InputPolicy>()?;

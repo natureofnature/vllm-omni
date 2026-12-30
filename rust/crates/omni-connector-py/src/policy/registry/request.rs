@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 //! Request-level AR handoffs have no frame producer, receiver or ordered
-//! endpoint. They require a registered engine transform at both ends.
+//! endpoint. A KV prefix, when required, follows its own rank mapping.
 use super::*;
+use crate::kv::BAGEL_COLLECTOR;
 use graph::Node;
 use sha2::{Digest, Sha256};
 
@@ -21,13 +22,16 @@ struct Options {
 
 #[derive(PartialEq, Eq, Hash)]
 #[pyclass(frozen, get_all, eq, hash, module = "_omni_shm")]
-pub(in crate::policy) struct RequestEdge {
-    source: String,
-    target: String,
-    processor: String,
-    source_tp: usize,
-    target_tp: usize,
-    signature: String,
+pub(crate) struct RequestEdge {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) processor: Option<String>,
+    pub(crate) collector: Option<String>,
+    pub(crate) cache: bool,
+    pub(crate) per_sample: bool,
+    pub(crate) source_tp: usize,
+    pub(crate) target_tp: usize,
+    pub(crate) signature: String,
 }
 
 fn invalid() -> PyErr {
@@ -38,7 +42,7 @@ fn invalid() -> PyErr {
 impl RequestEdge {
     #[getter]
     fn image_priors(&self) -> bool {
-        self.processor == GLM.path
+        self.processor.as_deref() == Some(GLM.path)
     }
 
     fn new_image_priors(&self) -> PyResult<diffusion::inputs::glm::images::GlmImagePriors> {
@@ -143,14 +147,27 @@ impl RequestEdge {
         {
             return Err(invalid());
         }
-        let edge = prompt.ok_or_else(invalid)?;
-        if collector.is_some()
-            || !target.accepts(&source, edge)
-            || left.send
-            || right.receive
-            || left.per_sample
-            || matches!(path.as_deref(),Some(v) if v==ALPAMAYO.path || v==HUNYUAN.path)
-        {
+        let (cache, per_sample) = if let Some(edge) = prompt {
+            if collector.is_some() || !target.accepts(&source, edge) {
+                return Err(invalid());
+            }
+            let per_sample = path.as_deref() == Some(ALPAMAYO.path);
+            (
+                per_sample || path.as_deref() == Some(HUNYUAN.path),
+                per_sample,
+            )
+        } else {
+            if collector.as_deref() != Some(BAGEL_COLLECTOR)
+                || path.is_some()
+                || target.multimodal
+                || (source.model_stage.as_str(), source.worker_type.as_str()) != THINKER
+                || (target.model_stage.as_str(), target.worker_type.as_str()) != DIT
+            {
+                return Err(invalid());
+            }
+            (true, false)
+        };
+        if cache != left.send || cache != right.receive || per_sample != left.per_sample {
             return Err(invalid());
         }
         let encoded =
@@ -158,7 +175,10 @@ impl RequestEdge {
         Ok(Some(Self {
             source: source.model_stage,
             target: target.model_stage,
-            processor: path.ok_or_else(invalid)?,
+            processor: path,
+            collector,
+            cache,
+            per_sample,
             source_tp: left.tp,
             target_tp: right.tp,
             signature: format!("{:x}", Sha256::digest(encoded)),

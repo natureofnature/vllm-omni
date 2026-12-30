@@ -402,7 +402,7 @@ class OrchestratorRequestState:
     # One opaque stream per sample. rust_full uses the same admission
     # identity for SHM, ordered providers and engine handoffs.
     shm_stream_ids: tuple[str | WorkerStream, ...] = ()
-    admitted_cfg_branches: set[str] = field(default_factory=set)
+    admitted_cfg_branches: dict[str, WorkerStream] = field(default_factory=dict)
     cfg_admission: str | None = None
     native_reserved_ids: tuple[str, ...] = ()
 
@@ -3809,6 +3809,7 @@ class OrchestratorBase:
                     req_state,
                     output,
                     diffusion_prompt,
+                    self._cfg_tracker.get_companion_request_ids(req_id) if binding.cache_identity is not None else None,
                 )
                 if binding.image_priors:
                     try:
@@ -4916,6 +4917,18 @@ class Orchestrator(OrchestratorBase):
                         break
             if await self._native_id_conflict(request_id, stage_id, names, artifact_dirs):
                 return
+            # The source leases unpublished and live KV until this internal
+            # two-stage request terminates. Public run() cannot carry its
+            # authority across runs or skip the source admission.
+            binding = getattr(self.stage_pools[stage_id], "_native_diffusion_binding", None)
+            if getattr(binding, "cache_identity", None) is not None or (
+                msg.yield_stage_id is not None and getattr(self.stage_pools[stage_id], "_native_request_cache", False)
+            ):
+                cleanup_request_artifact_dirs(artifact_dirs)
+                await self._fail_request_client_error(
+                    request_id, stage_id, "native cache requires an internal stage handoff"
+                )
+                return
         if msg.requested_replica_id is not None:
             try:
                 self.stage_pools[stage_id].reserve_requested_replica(request_id, msg.requested_replica_id)
@@ -5237,8 +5250,9 @@ class Orchestrator(OrchestratorBase):
             ):
                 await self._fail_request_client_error(parent_id, 0, "conflicting native CFG companion admission")
                 return
-            companion_streams = (streams[0].companion(role, companion_id),)
-            parent_state.admitted_cfg_branches.add(companion_id)
+            branch = streams[0].companion(role, companion_id)
+            companion_streams = (branch,)
+            parent_state.admitted_cfg_branches[companion_id] = branch
         elif streams and isinstance(streams[0], str):
             suffix = companion_id.removeprefix(parent_id)
             companion_streams = (

@@ -389,11 +389,13 @@ class RustFullDataPlane:
         if any(not is_warmup_request(req_id) and not req_id.startswith("_context_warmup_") for req_id in req_ids):
             raise RuntimeError("rust_full cannot admit requests before scheduler binding")
 
-    def check_warmup_step(self, schedule: Any) -> None:
+    @classmethod
+    def check_warmup_step(cls, schedule: Any) -> None:
         """Only vLLM's synthetic kernel schedules can run before sink binding."""
         if any(
             getattr(schedule, field, None)
             for field in (
+                "finished_requests_needing_kv_transfer",
                 "pending_input_registrations",
                 "pending_request_prewarms",
                 "chunk_commits",
@@ -403,10 +405,10 @@ class RustFullDataPlane:
             )
         ):
             raise RuntimeError("rust_full cannot accept connector work before scheduler binding")
-        self.check_warmup_ids(request.req_id for request in schedule.scheduled_new_reqs)
-        self.check_warmup_ids(getattr(getattr(schedule, "scheduled_cached_reqs", None), "req_ids", ()))
-        self.check_warmup_ids(schedule.num_scheduled_tokens)
-        self.check_warmup_ids(schedule.finished_req_ids)
+        cls.check_warmup_ids(request.req_id for request in schedule.scheduled_new_reqs)
+        cls.check_warmup_ids(getattr(getattr(schedule, "scheduled_cached_reqs", None), "req_ids", ()))
+        cls.check_warmup_ids(schedule.num_scheduled_tokens)
+        cls.check_warmup_ids(schedule.finished_req_ids)
 
     def start(self) -> None:
         """Acquire native resources only once model and KV initialization succeeded."""

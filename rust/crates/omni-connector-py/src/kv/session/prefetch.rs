@@ -33,6 +33,8 @@ impl State {
         let pending = self.prefetch.take_if(|p| !p.running())?;
         if !self.closed && !pending.aborted && !matches!(pending.result, Some(Ok((None, 0)))) {
             self.poisoned.insert(pending.request.to_string());
+        } else {
+            self.receive_owners.remove(pending.request.as_ref());
         }
         Some(pending)
     }
@@ -140,17 +142,42 @@ impl Session {
         job: Option<&Bound<'_, PyDict>>,
         device: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
-        self.check()?;
-        if !self.cfg.prefetch || !self.groups.reader(self.cfg.topo) {
-            return Ok(());
+        let reader = self.groups.reader(self.cfg.topo);
+        if !self.cfg.prefetch || (!reader && self.binding.is_none()) {
+            return self.check();
         }
-        let Some(job) = job.filter(|d| !d.is_empty()) else {
+        // A bound prefetch has the same destructive claim as the next
+        // forward. Vote on its admission before any reader starts I/O.
+        let _turn = self.binding.as_ref().map(|_| self.collective(py));
+        let preparation: PyResult<_> = (|| {
+            self.check()?;
+            let Some(job) = job.filter(|d| !d.is_empty()) else {
+                return Ok(None);
+            };
+            let logical = required(job, "request_id")?.extract::<String>()?;
+            if logical.is_empty() || request::dummy(&logical) {
+                return Ok(None);
+            }
+            let mut plan = Plan::single(&logical)?;
+            if let Some(binding) = &self.binding {
+                plan.authorize(job.as_any(), binding)?;
+            }
+            Ok(Some((logical, plan, job)))
+        })();
+        if self.binding.is_some() {
+            let local = preparation
+                .as_ref()
+                .map(|p| p.as_ref().map(|(_, plan, _)| plan))
+                .map_err(|e| e.clone_ref(py));
+            self.groups.admit(py, self.cfg.topo, local)?;
+        }
+        let Some((logical, plan, job)) = preparation? else {
             return Ok(());
         };
-        let request = required(job, "request_id")?.extract::<String>()?;
-        if request.is_empty() || request::dummy(&request) {
+        if !reader {
             return Ok(());
         }
+        let request = plan.request.clone();
         // Serial scheduling can skip an aborted next request. A completed
         // orphan must not occupy the sole slot indefinitely. Never spawn a
         // second reader while a cancelled get is inside the provider.
@@ -202,7 +229,10 @@ impl Session {
             .filter(|s| !s.is_none())
             .map(|v| v.cast_into::<PyDict>())
             .transpose()?;
-        let address = Address::resolve(sender.as_ref(), self.cfg.source)?;
+        let address = match &plan.admission {
+            Some(claim) => claim.address.clone(),
+            None => Address::resolve(sender.as_ref(), self.cfg.source)?,
+        };
         if address.is_none() && self.cfg.connector.as_deref() != Some("SharedMemoryConnector") {
             return Ok(());
         }
@@ -212,7 +242,7 @@ impl Session {
             Task(Mutex::new(Some(Job {
                 session: self.clone(),
                 owner: owner.clone(),
-                plan: Plan::single(&request)?,
+                plan,
                 address,
                 device: device.map(|v| v.clone().unbind()),
                 end: deadline(self.cfg.timeout)?,
@@ -237,6 +267,9 @@ impl Session {
             {
                 return Ok(());
             }
+            if self.binding.is_some() {
+                s.receive_owners.insert(request.clone(), logical);
+            }
             s.prefetch = Some(Pending {
                 request: owner.clone(),
                 lease: Arc::new(ReadLease::default()),
@@ -251,6 +284,9 @@ impl Session {
             let not_started = task.get().0.lock().unwrap().take();
             if not_started.is_some() {
                 let mut s = self.state.lock().unwrap();
+                if self.binding.is_some() {
+                    s.receive_owners.remove(&request);
+                }
                 if s.prefetch.as_ref().is_some_and(|p| p.owns(&owner)) {
                     s.prefetch = None;
                     s.prefetched -= 1;
@@ -393,6 +429,8 @@ impl Session {
                 wake.push(p.lease.revoke());
             }
             if close {
+                state.outbox.clear();
+                state.receive_owners.clear();
                 wake.extend(state.foreground.values().map(|lease| lease.revoke()));
             }
             self.changed.notify_all();

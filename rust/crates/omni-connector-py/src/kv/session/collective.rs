@@ -345,6 +345,9 @@ impl Groups {
             Ok(Some(plan)) => {
                 let mut fields = vec![format!("primary={} roles={:?}", plan.primary, plan.roles)];
                 fields.extend(plan.ids.iter().cloned());
+                if let Some(tag) = &plan.admission {
+                    fields.push(tag.tag.clone());
+                }
                 (plan.request.clone(), 1, fields)
             }
             Ok(None) => (String::new(), 0, vec![]),
@@ -380,7 +383,7 @@ impl Groups {
         device: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<bool> {
         let py = req.py();
-        let request = flight.request;
+        let request = flight.request.as_str();
         let active = tp_active(topology);
         if active {
             if self.reader(topology) && self.tp.size > 1 {
@@ -408,8 +411,12 @@ impl Groups {
                 Some(batch) => {
                     batch.verify(plan, self.cfg.rank, if active { self.cfg.size } else { 1 })?;
                     let applied = batch.install(req)?;
+                    plan.check_tag(req)?;
                     flight.check()?;
                     Ok(Some(applied))
+                }
+                None if plan.admission.is_some() => {
+                    Err(failed("required native KV prefix not received"))
                 }
                 None => Ok(None),
             }

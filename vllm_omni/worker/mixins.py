@@ -161,8 +161,18 @@ class OmniWorkerMixin:
         load_omni_general_plugins()
 
     def compile_or_warm_up_model(self):
-        result = super().compile_or_warm_up_model()  # type: ignore[misc]
         runner = getattr(self, "model_runner", None)
+        cache_warmup = (
+            getattr(getattr(runner, "_native_request_edge", None), "cache", False)
+            and getattr(runner, "kv_transfer_manager", None) is None
+        )
+        if cache_warmup and runner is not None:
+            runner._native_cache_warmup = True
+        try:
+            result = super().compile_or_warm_up_model()  # type: ignore[misc]
+        finally:
+            if cache_warmup and runner is not None:
+                runner._native_cache_warmup = False
         release = getattr(getattr(runner, "model", None), "release_idle_weights", None)
         if callable(release):
             release()

@@ -130,6 +130,7 @@ class ResolvedEdges:
 
     workers: tuple[tuple[int, int, bool], ...]
     logical: frozenset[tuple[str, str]]
+    cache_only: bool = False
 
     def checked_workers(
         self, connectors: Mapping[tuple[str, str], ConnectorSpec], *, complete: bool
@@ -141,10 +142,15 @@ class ResolvedEdges:
                 raise ValueError("runtime_links is reserved for stage-local projection")
             if edge not in self.logical:
                 raise ValueError(f"Unexpected rust_full connector edge {edge}")
+            if self.cache_only:
+                from .ordered import SHM
+
+                if spec.name not in {SHM, "NixlConnector"}:
+                    raise ValueError(f"Unsupported rust_full KV provider {spec.name!r} on a request route")
             if edge not in workers and spec.name != "SharedMemoryConnector":
                 raise ValueError(f"rust_full transport-free edge {edge} cannot use an explicit store or device")
         missing = workers.difference(connectors)
-        if complete and missing:
+        if (complete or self.cache_only) and missing:
             raise ValueError(f"Missing rust_full physical connectors for {sorted(missing)}")
         # An explicit SHM declaration can belong to a transport-free full
         # mode. It must not supply options or a role to a worker edge.
@@ -173,7 +179,7 @@ def _request_node(stage: Any) -> dict[str, Any]:
 
 
 def request_graph(stages: Sequence[Any]) -> tuple[Any, list[dict[str, Any]]] | None:
-    """Identify request-level transforms independently of ordered worker links."""
+    """Keep engine prompts and optional KV transfers independent of ordered worker links."""
     if len(stages) != 2 or _get(stages[0], "stage_type") != "llm" or _get(stages[1], "stage_type") != "diffusion":
         return None
     if not all(_get(s, "stage_pipeline_config") is not None for s in stages):
@@ -229,8 +235,9 @@ def physical_edges(local_stages: Sequence[Any]) -> ResolvedEdges | None:
         if all(s.stage_type == "diffusion" for s in local_stages):
             return None
         validate_declarations({}, local_stages)
-        if request_graph(local_stages) is not None:
-            return ResolvedEdges((), frozenset({("0", "1")}))
+        if request := request_graph(local_stages):
+            edge, _ = request
+            return ResolvedEdges(((0, 1, False),) if edge.cache else (), frozenset({("0", "1")}), cache_only=edge.cache)
         routes = diffusion_routes(local_stages)
         workers = tuple(
             (source, target, False)
@@ -264,7 +271,9 @@ def worker_transfer(transfer: OmniTransferConfig | None, local_stages: Sequence[
     if edges is None:
         return None
     connectors = edges.checked_workers(transfer.connectors if transfer is not None else {}, complete=True)
-    return OmniTransferConfig(connectors=connectors)
+    # KV configuration is resolved separately from the original transfer.
+    # Never turn its provider into a second ordered endpoint.
+    return OmniTransferConfig(connectors={} if edges.cache_only else connectors)
 
 
 def verify_stage_hook(

@@ -27,6 +27,20 @@ def uses_native_mrv2_data_plane(
 ) -> bool:
     if not getattr(model_config, "use_v2_model_runner", True):
         return False
+    # A model may support worker delivery on other pipelines (Hunyuan).
+    # A verified request-only graph carries a separate rank-mapped KV
+    # service and must never install a second, ordered input coordinator.
+    if getattr(model_config, "supports_native_mrv2_data_plane", False):
+        from vllm_omni.distributed.omni_connectors.native_kv import native_kv_requested
+
+        if native_kv_requested():
+            from vllm_omni.distributed.omni_connectors.factory import native_connector_module
+            from vllm_omni.distributed.omni_connectors.utils.topology import worker_graph
+
+            graph = worker_graph(model_config)
+            if isinstance(graph, list) and graph and "collector" in graph[-1]:
+                if native_connector_module("").RequestEdge.resolve(graph) is not None:
+                    return False
     return bool(
         getattr(model_config, "async_chunk", False) or getattr(model_config, "supports_native_mrv2_data_plane", False)
     )

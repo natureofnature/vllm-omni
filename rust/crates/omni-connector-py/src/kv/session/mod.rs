@@ -6,6 +6,7 @@
 //! output plane. Never enter Python, device code or an endpoint with the
 //! session mutex held. The only blocking lock waits detach from CPython.
 use super::*;
+use crate::policy::RequestEdge;
 use crate::provider::{NativeEndpoint, ReadLease};
 use omni_connector_shm::transfer::monotonic;
 use pyo3::exceptions::PyRuntimeError;
@@ -13,9 +14,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+mod admission;
 mod collective;
 mod fetch;
 mod lease;
+mod outbox;
 mod prefetch;
 mod request;
 mod send;
@@ -80,6 +83,8 @@ fn attr<'py>(object: &Bound<'py, PyAny>, name: &str) -> PyResult<Option<Bound<'p
 #[derive(Default)]
 struct State {
     stage: stage::Ownership,
+    outbox: HashMap<String, outbox::Lease>,
+    receive_owners: HashMap<String, String>,
     collective: bool,
     closed: bool,
     stopped: bool,
@@ -103,6 +108,7 @@ struct State {
 
 struct Session {
     cfg: Settings,
+    binding: Option<admission::Binding>,
     groups: Groups,
     endpoint: Option<Py<NativeEndpoint>>,
     state: Mutex<State>,
@@ -110,6 +116,14 @@ struct Session {
 }
 
 impl Session {
+    fn detached_api(&self) -> PyResult<()> {
+        if self.binding.is_some() {
+            return Err(invalid(
+                "activated KV transfer requires an admitted request",
+            ));
+        }
+        Ok(())
+    }
     fn endpoint(&self) -> PyResult<&NativeEndpoint> {
         self.endpoint
             .as_ref()
@@ -175,12 +189,13 @@ impl KVTransfer {
     }
 
     #[new]
-    #[pyo3(signature=(config, connector, groups, collector=None))]
+    #[pyo3(signature=(config, connector, groups, collector=None,*,request_edge=None))]
     fn new(
         config: &Bound<'_, PyDict>,
         connector: Option<Py<NativeEndpoint>>,
         groups: &Bound<'_, PyDict>,
         collector: Option<&Bound<'_, PyAny>>,
+        request_edge: Option<PyRef<'_, RequestEdge>>,
     ) -> PyResult<Self> {
         let pp = groups.get_item("pp")?.filter(|v| !v.is_none());
         let input_groups = groups;
@@ -240,8 +255,23 @@ impl KVTransfer {
                 endpoint.get().validate_pair(&expected)?;
             }
         }
+        let binding = request_edge
+            .map(|edge| {
+                admission::Binding::new(
+                    config.py(),
+                    &edge,
+                    &cfg,
+                    connector
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing activated cache endpoint"))?
+                        .get(),
+                    settings::flag(config, "per_sample_kv")?,
+                )
+            })
+            .transpose()?;
         Ok(Self(Arc::new(Session {
             cfg,
+            binding,
             groups,
             endpoint: connector,
             state: Mutex::default(),
@@ -252,6 +282,81 @@ impl KVTransfer {
     #[getter]
     fn config<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.0.cfg.snapshot(py)
+    }
+
+    /// Inspect the initialized cache owner. Prompt-only routes and
+    /// standalone stage-payload endpoints have no KV claim to report.
+    fn request_report<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        self.0.check()?;
+        let cfg = &self.0.cfg;
+        if !cfg.send && !cfg.recv {
+            return Ok(None);
+        }
+        let binding = self
+            .0
+            .binding
+            .as_ref()
+            .ok_or_else(|| invalid("missing KV request activation"))?;
+        let endpoint = self.0.endpoint()?;
+        let scope = cfg
+            .scope
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| invalid("request KV requires a deployment scope"))?;
+        let ((from, to), local) = cfg
+            .source
+            .zip(cfg.target)
+            .zip(cfg.stage)
+            .ok_or_else(|| invalid("missing request KV stage"))?;
+        let identity = endpoint
+            .payload_identity(py, (from, to), local, scope)?
+            .ok_or_else(|| invalid("unverified request KV provider"))?;
+        if binding.identity != identity {
+            return Err(failed("live KV endpoint changed after activation"));
+        }
+        let out = PyDict::new(py);
+        out.set_item("edge", &binding.edge)?;
+        let (source_tp, target_tp, rank) = cfg.topo.sizes();
+        out.set_item("stage", local)?;
+        out.set_item("source", from)?;
+        out.set_item("target", to)?;
+        out.set_item("source_tp", source_tp)?;
+        out.set_item("target_tp", target_tp)?;
+        out.set_item("rank", rank)?;
+        out.set_item("role", cfg.role.as_deref())?;
+        out.set_item("send", cfg.send)?;
+        out.set_item("receive", cfg.recv)?;
+        out.set_item("collector", cfg.collector)?;
+        out.set_item("scope", scope)?;
+        out.set_item("provider", endpoint.provider_name())?;
+        out.set_item("identity", identity)?;
+        #[cfg(feature = "control-zmq")]
+        if cfg.send && endpoint.provider_name() == "NixlConnector" {
+            out.set_item("contact", endpoint.get_connection_info(py)?)?;
+        }
+        Ok(Some(out))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(edge,identity,request,samples,companions,contact=None))]
+    fn _issue_cache<'py>(
+        py: Python<'py>,
+        edge: &RequestEdge,
+        identity: String,
+        request: String,
+        samples: Vec<(String, String)>,
+        companions: std::collections::BTreeMap<String, (String, String)>,
+        contact: Option<(String, u16)>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        admission::issue(py, edge, identity, request, samples, companions, contact)
+    }
+
+    fn register_cache_stream(&self, request: &str, stream: &str) -> PyResult<()> {
+        self.0.register(request, stream)
+    }
+
+    fn release_cache_streams(&self, py: Python<'_>, streams: Vec<String>) -> PyResult<usize> {
+        self.0.release(py, streams)
     }
 
     fn stage_transfer(
@@ -477,6 +582,7 @@ impl KVTransfer {
         timeout: Option<f64>,
     ) -> PyResult<Receipt> {
         self.0.check()?;
+        self.0.detached_api()?;
         if !self.0.cfg.recv || request::dummy(request_id) {
             return Ok((None, 0));
         }
@@ -508,6 +614,7 @@ impl KVTransfer {
         data: &Bound<'_, PyDict>,
     ) -> PyResult<()> {
         self.0.check()?;
+        self.0.detached_api()?;
         request::apply_single(req, data)
     }
 
@@ -562,6 +669,7 @@ impl KVTransfer {
     }
 
     fn consume_prefetched_kv(&self, req: &Bound<'_, PyAny>) -> PyResult<Receipt> {
+        self.0.detached_api()?;
         let Some(id) = request::id(req)? else {
             return Ok((None, 0));
         };
@@ -611,6 +719,8 @@ impl KVTransfer {
             s.settle_revocations();
             [
                 ("sent", s.sent),
+                ("cache_leases", s.outbox.len() as u64),
+                ("receive_owners", s.receive_owners.len() as u64),
                 ("failed_sends", s.failed_sends.len() as u64),
                 ("claimed", s.claimed),
                 ("decoded", s.decoded),

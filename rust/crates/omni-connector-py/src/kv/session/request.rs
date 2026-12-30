@@ -16,6 +16,7 @@ pub(super) fn id(req: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
 }
 
 pub(super) struct Plan {
+    pub admission: Option<admission::Claim>,
     pub request: String,
     pub ids: Vec<String>,
     pub primary: usize,
@@ -28,6 +29,7 @@ impl Plan {
             return Err(invalid("empty KV request ID"));
         }
         Ok(Self {
+            admission: None,
             request: request.to_owned(),
             ids: vec![request.to_owned()],
             primary: 1,
@@ -35,7 +37,7 @@ impl Plan {
         })
     }
 
-    fn read(req: &Bound<'_, PyAny>, request: &str, collector: bool) -> PyResult<Self> {
+    pub(super) fn read(req: &Bound<'_, PyAny>, request: &str, collector: bool) -> PyResult<Self> {
         let mut plan = Self::single(request)?;
         let Some(params) = attr(req, "sampling_params")? else {
             return Ok(plan);
@@ -336,6 +338,7 @@ impl Session {
         end: Duration,
     ) -> PyResult<Option<Batch<'py>>> {
         let py = req.py();
+        plan.check_tag(req)?;
         if plan.ids.len() == 1 {
             if let Some((Some(data), bytes)) = self.consume(py, &plan.ids[0], Some(end), device)? {
                 return Ok(Some(Batch {
@@ -346,6 +349,10 @@ impl Session {
                     bytes,
                 }));
             }
+        }
+        if let Some(claim) = &plan.admission {
+            plan.check_tag(req)?;
+            return self.fetch(py, plan, device, claim.address.clone(), end, None);
         }
         let sender = attr(req, "kv_sender_info")?
             .map(|v| v.cast_into::<PyDict>())
@@ -374,20 +381,41 @@ impl Session {
             .and_then(|id| id.as_deref())
             .unwrap_or_default();
         let prepared = (|| {
-            if identity.as_ref().map_err(|e| e.clone_ref(py))?.is_none() || dummy(request) {
+            let missing = identity.as_ref().map_err(|e| e.clone_ref(py))?.is_none();
+            if self.binding.is_some() && (missing || !multi || !distributed) {
+                return Err(invalid(
+                    "activated KV transfer requires its full distributed request",
+                ));
+            }
+            if missing
+                || (dummy(request)
+                    && (self.binding.is_none() || attr(req, "stage_payload_receipt")?.is_none()))
+            {
                 return Ok(None);
             }
-            let mut flight = self.begin(request)?;
-            flight.check()?;
-            if settings::bagel(collector)? && !self.cfg.collector {
-                return Err(invalid("KV collector was not configured at stage startup"));
-            }
-            let plan = if multi {
-                Plan::read(req, request, self.cfg.collector)?
+            let read_plan = || {
+                if settings::bagel(collector)? && !self.cfg.collector {
+                    return Err(invalid("KV collector was not configured at stage startup"));
+                }
+                if multi {
+                    Plan::read(req, request, self.cfg.collector)
+                } else {
+                    Plan::single(request)
+                }
+            };
+            let (mut flight, plan) = if let Some(binding) = &self.binding {
+                let mut plan = read_plan()?;
+                plan.authorize(req, binding)?;
+                (self.begin_owned(&plan.request, Some(request))?, plan)
             } else {
-                Plan::single(request)?
+                // Direct managers reserve the logical ID before reading
+                // aliases. A bound route reserves the verified generation.
+                let flight = self.begin(request)?;
+                flight.check()?;
+                (flight, read_plan()?)
             };
             flight.bind(&plan.ids)?;
+            flight.check()?;
             Ok(Some((flight, plan, deadline(self.cfg.timeout)?)))
         })();
         if distributed {

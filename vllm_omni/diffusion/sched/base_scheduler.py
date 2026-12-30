@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import fields
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -55,6 +56,9 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import absorb_attention_schedule_extra_args
 from vllm_omni.lora.utils import build_lora_batch_key
 
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+
 logger = init_logger(__name__)
 
 BatchSamplingParamsKey = StepBatchSamplingParamsKey | RequestBatchSamplingParamsKey
@@ -92,7 +96,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self._kv_connector = None
+        self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
         self._kv_loading_request_ids: set[str] = set()
@@ -196,6 +200,7 @@ class BaseScheduler(ABC):
             if not self._runs_denoising:
                 request.sampling_params.attention_schedule = None
                 request.sampling_params.attention_sigma_schedule = None
+            assert self.od_config is not None
             validate_request_attention_schedules(
                 request.sampling_params,
                 self.od_config.diffusion_attention_schedule,
@@ -330,6 +335,11 @@ class BaseScheduler(ABC):
                         "request_id": nxt.request_id,
                         "kv_sender_info": sender_info,
                     }
+                    receipt = getattr(nxt.req, "stage_payload_receipt", None)
+                    tag = getattr(nxt.req, "_stage_payload_tag", None)
+                    if tag is not None and receipt is not None:
+                        kv_prefetch_job["stage_payload_receipt"] = receipt
+                        kv_prefetch_job["_stage_payload_tag"] = tag
 
         scheduler_output = DiffusionSchedulerOutput(
             step_id=self._step_id,
@@ -355,6 +365,7 @@ class BaseScheduler(ABC):
             self._try_native_prefetch()
             prefetch_finished_ids = self._kv_finished_request_ids - scheduler_output.kv_finished_request_ids
             if self._kv_transfer_request_ids or prefetch_finished_ids:
+                assert self._kv_connector is not None
                 scheduler_output.kv_prefetch_connector_metadata = self._kv_connector.build_connector_meta(
                     scheduler_output
                 )
@@ -383,6 +394,7 @@ class BaseScheduler(ABC):
         if state is None or state.is_finished() or not state.diffusion_kv_requests:
             return
         manager = self._diffusion_kv_manager
+        assert manager is not None and self._kv_connector is not None
         if manager.has_request(request_id):
             return
         matched_tokens = []
@@ -695,6 +707,7 @@ class BaseScheduler(ABC):
                 if request.kv_transfer_params:
                     self._kv_finished_request_ids.add(request.request_id)
                 block_ids = []
+                assert self._diffusion_kv_manager is not None
                 if self._diffusion_kv_manager.has_request(request_id):
                     blocks = self._diffusion_kv_manager.native_manager.get_blocks(request.request_id)
                     block_ids = blocks.get_block_ids()[0]
@@ -811,6 +824,7 @@ class BaseScheduler(ABC):
         relaxed_key = relax_step_batch_key(request, key_kwargs, self.od_config, supported=self._mixfusion_supported)
         if relaxed_key is None:
             return None
+        assert self.od_config is not None
         return StepBatchSamplingParamsKey(
             attention_schedule=resolve_request_attention_schedule(
                 sampling, self.od_config.diffusion_attention_schedule

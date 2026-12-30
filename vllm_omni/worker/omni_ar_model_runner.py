@@ -171,6 +171,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._native_cache_warmup = False
         self.kv_transfer_manager: KVTransfer | None = None
         self._kv_extracted_req_ids: list[str] | None = None
         self._kv_failed_req_ids: dict[str, str] | None = None
@@ -321,6 +322,16 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
     def add_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().add_requests(scheduler_output)
+        edge = getattr(self, "_native_request_edge", None)
+        if edge is not None and edge.cache and not self._native_cache_warmup:
+            manager = self.kv_transfer_manager
+            if not owns_native_kv(manager):
+                raise RuntimeError("missing native KV sender")
+            for row in scheduler_output.scheduled_new_reqs:
+                stream = getattr(row, "external_req_id", None)
+                if not isinstance(stream, str):
+                    raise ValueError("missing native KV stream")
+                manager.register_cache_stream(row.req_id, stream)
         self._cache_mamba_block_ids(scheduler_output)
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
@@ -1114,6 +1125,14 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
 
     def _handle_kv_transfer_pre(self, scheduler_output: SchedulerOutput) -> None:
+        if getattr(self, "_native_cache_warmup", False):
+            from vllm_omni.worker.rust_full import RustFullDataPlane
+
+            # vLLM's JIT kernel warmup calls execute_model with ordinary
+            # schedules before a cache endpoint exists. No real admission
+            # or transfer may run during this interval.
+            RustFullDataPlane.check_warmup_step(scheduler_output)
+            return
         released = getattr(scheduler_output, "finished_req_ids", ())
         # The same scheduler output is broadcast to every TP worker. Only a
         # globally empty step can skip the sender collective. Once entered,

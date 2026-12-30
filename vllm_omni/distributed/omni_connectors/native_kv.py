@@ -101,6 +101,12 @@ class NativeStageTransfer(Protocol):
 class NativeKVTransfer(KVTransfer, Protocol):
     def stage_transfer(self, config: Any, groups: dict[str, Any]) -> NativeStageTransfer: ...
 
+    def request_report(self) -> dict[str, Any] | None: ...
+
+    def register_cache_stream(self, request: str, stream: str) -> None: ...
+
+    def release_cache_streams(self, streams: list[str]) -> int: ...
+
     def send_outcomes(
         self,
         finished_reqs: dict[str, dict[str, Any]],
@@ -192,6 +198,18 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any, *, stage_config: 
     module = native_connector_module(name)
     if getattr(module, "KV_TRANSFER_API_VERSION", None) != 1:
         raise RuntimeError("rust_full requires native KV transfer API version 1")
+    from .utils.topology import worker_graph
+
+    graph = getattr(stage_config, "_native_request_graph", None)
+    if graph is None:
+        graph = worker_graph(stage_config)
+    binding = {}
+    if isinstance(graph, list) and graph and "collector" in graph[-1]:
+        edge = module.RequestEdge.resolve(graph)
+        if edge is None or edge.cache != bool(connector):
+            raise ValueError("Missing or unexpected native request KV endpoint")
+        if edge.cache:
+            binding["request_edge"] = edge
     groups = _groups() if connector is not None else {}
     endpoint = None
     if connector is not None and module.KVTransfer.needs_endpoint(cfg, groups):
@@ -205,7 +223,7 @@ def open_native_kv(cfg: dict[str, Any] | None, collector: Any, *, stage_config: 
             extra = module.KVTransfer.endpoint_config(cfg, groups, extra, get_omni_replica_id(), **options)
         endpoint = OmniConnectorFactory.create_connector(ConnectorSpec(name=name, extra=extra))
     try:
-        return cast(KVTransfer, module.KVTransfer(cfg, endpoint, groups, collector))
+        return cast(KVTransfer, module.KVTransfer(cfg, endpoint, groups, collector, **binding))
     except BaseException:
         if endpoint is not None:
             endpoint.close()
