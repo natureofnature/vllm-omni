@@ -1,5 +1,8 @@
 # Rust connectors for vLLM-Omni
 
+**[Measurement results and limits](../benchmarks/distributed/omni_connectors/results/README.md)**
+cover host replay, KV transfer and two-GPU inference.
+
 This fork adds an opt-in Rust data path for transfers between stages.
 Python is the default. Use the [worker check](#run-a-worker-check) to
 exercise two edges without downloading model weights. For a specific
@@ -86,7 +89,10 @@ the producer. Abort and retirement are covered below.
    Once the runtime claims a packet, decode and validation run before the
    receiver can publish input or report a terminal failure.
 3. `get_omni_connector_output` returns scheduler signals and metadata.
-   `pop_local_stage_payload` hands staged model data to the worker.
+   In `rust_full` (E), the runner calls `install_payloads` to merge scheduled rows into
+   the model buffer. `pop_local_stage_payload` remains a compatibility
+   path for callers taking one request at a time. See the
+   [worker handoff guide](docs/connector-handoff.md).
    In full mode `recv_full_payload_inputs` exposes whole-request inputs.
 4. On the second edge the [Talker policy](crates/omni-connector-py/src/qwen3/codec.rs)
    buffers acoustic frames. For an emitted window it flattens `codes.audio`
@@ -163,7 +169,8 @@ prefetch, receive, assembly and release. A provider miss and a successful
 destructive claim have different retry rules. A receiver that has already
 claimed a bad payload must surface the failure. It cannot safely fetch
 the same bytes again. The [Python adapter](../vllm_omni/distributed/omni_connectors/native_kv.py)
-is the entry point for the native path.
+is the entry point for the native path. For A and D with the default SHM
+provider, see [Python sender shutdown](docs/connector-handoff.md#shut-down-a-python-shm-kv-sender).
 
 **Diffusion.** Some stages exchange tensors through a provider and a
 receipt, some receive conditioning in the engine request, and some
